@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.51 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.52 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.51"
+SCRIPT_VERSION="3.20.52"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -9688,12 +9688,19 @@ mod_tailscale() {
                 if is_tailscale_authenticated; then
                     if prompt_yn "Узел уже находится в сети. Желаете выполнить повторную привязку?" "false"; then
                         local authkey=""
-                        prompt_clean "Ключ авторизации:" authkey
-                        if [ -n "$authkey" ]; then
-                            silent_run tailscale up --authkey="$authkey" --force-reauth
+                        prompt_clean "Ключ авторизации (Оставьте пустым для входа по ссылке)" authkey
+                        if [ "$MODULE_CANCELED" = true ]; then
+                            MODULE_CANCELED=false
+                        elif [ -n "$authkey" ]; then
+                            tailscale up --authkey="$authkey" --force-reauth || true
                         else
-                            silent_run tailscale up --force-reauth
-                            read -r -p "Нажмите Enter ПОСЛЕ подтверждения в браузере..." < /dev/tty || true
+                            echo -e "${C_BLUE} Запрос ссылки авторизации... Скопируйте ссылку ниже и подтвердите вход в браузере:${C_RESET}"
+                            tailscale up --force-reauth || true
+                        fi
+                        if is_tailscale_authenticated; then
+                            local new_ts_ip
+                            new_ts_ip=$(tailscale ip -4 2>/dev/null || echo "100.x.x.x")
+                            echo -e "${C_GREEN} Узел успешно авторизован в сети Tailscale (IP: $new_ts_ip).${C_RESET}"
                         fi
                     fi
                 else
@@ -9874,12 +9881,18 @@ mod_tailscale() {
             10)
                 if prompt_yn "Полностью сбросить все сетевые параметры к заводским значениям?" "false"; then
                     systemctl disable --now bobarev-tailscale-exit-restore.service 2>/dev/null || true
+                    remove_wan_exit_ipv6_nft "$(get_wan_if)" || true
                     tailscale up --reset 2>&1 | grep -v "accept-routes" || true
-                    rm -f /etc/default/bobarev-netfilter 2>/dev/null || true
+                    rm -f /etc/default/bobarev-netfilter /etc/default/bobarev-tailscale-state 2>/dev/null || true
                     if command -v ufw &>/dev/null; then
                         silent_run ufw delete allow in on tailscale0 to any port 5252 proto tcp
                     fi
-                    echo -e "${C_GREEN} Сетевые параметры очищены.${C_RESET}"
+                    if prompt_yn "Выйти из текущего аккаунта Tailscale (tailscale logout) для полной перепривязки узла?" "true"; then
+                        tailscale logout 2>/dev/null || true
+                        echo -e "${C_GREEN} Выход из аккаунта выполнен. Для новой авторизации выберите пункт 1.${C_RESET}"
+                    else
+                        echo -e "${C_GREEN} Сетевые параметры очищены (привязка к аккаунту сохранена).${C_RESET}"
+                    fi
                 fi
                 pause_enter
                 ;;

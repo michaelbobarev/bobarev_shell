@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.52 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.53 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.52"
+SCRIPT_VERSION="3.20.53"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -9794,8 +9794,19 @@ mod_tailscale() {
                             MODULE_CANCELED=false
                             prompt_default "Сетевой диапазон для трансляции:" "${sub}.0/24" r_input
                             if [ "$MODULE_CANCELED" = false ] && [ -n "$r_input" ]; then
-                                silent_run tailscale set --advertise-routes="$r_input"
-                                echo -e "${C_GREEN} Выбранный диапазон ($r_input) транслируется в общую сеть.${C_RESET}"
+                                sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+                                sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
+                                disable_ufw_strict_rpfilter
+                                silent_run tailscale set --advertise-routes="$r_input" --snat-subnet-routes=true
+                                if command -v ufw &>/dev/null; then
+                                    silent_run ufw route allow in on tailscale0 comment "Tailscale subnet in"
+                                    silent_run ufw route allow out on tailscale0 comment "Tailscale subnet out"
+                                    LC_ALL=C ufw status | grep -qw "active" && silent_run ufw reload
+                                else
+                                    iptables -C FORWARD -i tailscale0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i tailscale0 -j ACCEPT 2>/dev/null || true
+                                    iptables -C FORWARD -o tailscale0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o tailscale0 -j ACCEPT 2>/dev/null || true
+                                fi
+                                echo -e "${C_GREEN} Диапазон ($r_input) транслируется с активным SNAT и транзитом для tailscale0.${C_RESET}"
                             fi
                             pause_enter
                             ;;

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.53 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.55 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.53"
+SCRIPT_VERSION="3.20.55"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -8082,6 +8082,28 @@ get_interface_subnet() {
     ip -4 addr show dev "$iface" 2>/dev/null | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | head -n 1 | cut -d. -f1-3 || echo ""
 }
 
+# Split a /24 prefix into /24../28 LPM blocks for multi-router priority
+calc_tailscale_lpm_routes() {
+    local abc="$1"
+    local cidr="$2"
+    local step=256
+    case "$cidr" in
+        24) echo "${abc}.0/24"; return 0 ;;
+        25) step=128 ;;
+        26) step=64 ;;
+        27) step=32 ;;
+        28) step=16 ;;
+        *) echo "${abc}.0/24"; return 0 ;;
+    esac
+    local out="" i=0
+    while (( i < 256 )); do
+        [ -n "$out" ] && out="${out},"
+        out="${out}${abc}.${i}/${cidr}"
+        i=$((i + step))
+    done
+    echo "$out"
+}
+
 ensure_tailscale_installed() {
     if ! command -v tailscale &>/dev/null; then
         echo -e "${C_BLUE} Установка пакета Tailscale в систему...${C_RESET}"
@@ -9781,11 +9803,12 @@ mod_tailscale() {
                 ;;
             3)
                 local tr_choice
-                if smart_menu "Маршруты подсетей (Subnet Router)" "Управление трансляцией и приёмом локальных подсетей:" 14 $WT_WIDTH 5 "tr_choice" \
+                if smart_menu "Маршруты подсетей (Subnet Router)" "Управление трансляцией и приёмом локальных подсетей:" 15 $WT_WIDTH 6 "tr_choice" \
                 "1" " Включить раздачу локальной подсети (Advertise Routes)" \
                 "2" " Отключить раздачу локальной подсети" \
                 "3" " Разрешить приём маршрутов от других узлов (Accept Routes)" \
-                "4" " Отключить приём маршрутов от других узлов" \
+                "4" " Отключить приём маршрутов от других узлов (защита от петли)" \
+                "5" " Диагностика Subnet Router (таблица 52 + tcpdump ICMP)" \
                 "0" " ⬅ Назад"; then
                     case "$tr_choice" in
                         1)
@@ -9794,10 +9817,62 @@ mod_tailscale() {
                             MODULE_CANCELED=false
                             prompt_default "Сетевой диапазон для трансляции:" "${sub}.0/24" r_input
                             if [ "$MODULE_CANCELED" = false ] && [ -n "$r_input" ]; then
+                                if [[ "$r_input" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.0/24$ ]]; then
+                                    local r_prefix="${BASH_REMATCH[1]}"
+                                    local dev_cnt="" prio_choice=""
+                                    if smart_menu "Устройства в домашней сети" "Сколько устройств одновременно анонсируют ${r_prefix}.0/24?" 15 $WT_WIDTH 5 "dev_cnt" \
+                                    "1" " 1 устройство (только этот сервер — обычный /24)" \
+                                    "2" " 2 устройства (например, этот сервер + Apple TV)" \
+                                    "3" " 3 устройства (иерархия /26 -> /25 -> /24)" \
+                                    "4" " 4 устройства (иерархия /27 -> /26 -> /25 -> /24)" \
+                                    "0" " ⬅ Отмена"; then
+                                        if [ "$dev_cnt" = "0" ]; then
+                                            MODULE_CANCELED=true
+                                        elif [ "$dev_cnt" -ge 2 ] 2>/dev/null; then
+                                            local max_cidr=$((24 + dev_cnt - 1))
+                                            local prio_opts=()
+                                            local p=1
+                                            while (( p <= dev_cnt )); do
+                                                local p_cidr=$((max_cidr - p + 1))
+                                                local p_cnt=$((1 << (p_cidr - 24)))
+                                                local p_lbl=""
+                                                if (( p == 1 )); then
+                                                    p_lbl=" Приоритет 1 (Основной — /${p_cidr}, ${p_cnt} подсет.)"
+                                                elif (( p == dev_cnt )); then
+                                                    p_lbl=" Приоритет ${p} (Последний резерв / Apple TV — /24)"
+                                                else
+                                                    p_lbl=" Приоритет ${p} (Резерв $((p - 1)) — /${p_cidr}, ${p_cnt} подсет.)"
+                                                fi
+                                                prio_opts+=("$p" "$p_lbl")
+                                                p=$((p + 1))
+                                            done
+                                            prio_opts+=("0" " ⬅ Отмена")
+                                            if smart_menu "Приоритет этого устройства" "Роль этого сервера для ${r_prefix}.0/24 (Longest Prefix Match):" 15 $WT_WIDTH $((dev_cnt + 1)) "prio_choice" "${prio_opts[@]}"; then
+                                                if [ "$prio_choice" = "0" ]; then
+                                                    MODULE_CANCELED=true
+                                                else
+                                                    local chosen_cidr=$((max_cidr - prio_choice + 1))
+                                                    r_input=$(calc_tailscale_lpm_routes "$r_prefix" "$chosen_cidr")
+                                                    echo -e "${C_CYAN} Приоритет ${prio_choice} из ${dev_cnt} (/${chosen_cidr}): ${r_input}${C_RESET}"
+                                                fi
+                                            else
+                                                MODULE_CANCELED=true
+                                            fi
+                                        fi
+                                    else
+                                        MODULE_CANCELED=true
+                                    fi
+                                fi
+                            fi
+                            if [ "$MODULE_CANCELED" = false ] && [ -n "$r_input" ]; then
+                                local acc_flag=""
+                                if prompt_yn "Отключить прием чужих маршрутов (--accept-routes=false), чтобы избежать петли маршрутизации (Routing Loop)?" "true"; then
+                                    acc_flag="--accept-routes=false"
+                                fi
                                 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
                                 sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
                                 disable_ufw_strict_rpfilter
-                                silent_run tailscale set --advertise-routes="$r_input" --snat-subnet-routes=true
+                                silent_run tailscale set --advertise-routes="$r_input" --snat-subnet-routes=true $acc_flag
                                 if command -v ufw &>/dev/null; then
                                     silent_run ufw route allow in on tailscale0 comment "Tailscale subnet in"
                                     silent_run ufw route allow out on tailscale0 comment "Tailscale subnet out"
@@ -9806,7 +9881,13 @@ mod_tailscale() {
                                     iptables -C FORWARD -i tailscale0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i tailscale0 -j ACCEPT 2>/dev/null || true
                                     iptables -C FORWARD -o tailscale0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o tailscale0 -j ACCEPT 2>/dev/null || true
                                 fi
+                                if iptables -L DOCKER-USER -n >/dev/null 2>&1; then
+                                    iptables -C DOCKER-USER -i tailscale0 -j RETURN 2>/dev/null || iptables -I DOCKER-USER 1 -i tailscale0 -j RETURN 2>/dev/null || true
+                                    iptables -C DOCKER-USER -o tailscale0 -j RETURN 2>/dev/null || iptables -I DOCKER-USER 1 -o tailscale0 -j RETURN 2>/dev/null || true
+                                fi
                                 echo -e "${C_GREEN} Диапазон ($r_input) транслируется с активным SNAT и транзитом для tailscale0.${C_RESET}"
+                                [ -n "$acc_flag" ] && echo -e "${C_BLUE} Прием чужих маршрутов отключен (--accept-routes=false) для защиты от петли.${C_RESET}"
+                                echo -e "${C_YELLOW} Не забудьте одобрить маршруты ($r_input) в админке Tailscale: Machines -> Edit route settings!${C_RESET}"
                             fi
                             pause_enter
                             ;;
@@ -9823,6 +9904,27 @@ mod_tailscale() {
                         4)
                             silent_run tailscale set --accept-routes=false
                             echo -e "${C_BLUE} Принятие маршрутов отключено.${C_RESET}"
+                            pause_enter
+                            ;;
+                        5)
+                            echo -e "${C_CYAN} === ДИАГНОСТИКА SUBNET ROUTER ===${C_RESET}"
+                            echo -e "${C_BLUE} Текущие флаги Tailscale:${C_RESET}"
+                            echo "   advertise-routes: $(tailscale get advertise-routes 2>/dev/null || echo 'n/a')"
+                            echo "   accept-routes:    $(tailscale get accept-routes 2>/dev/null || echo 'n/a')"
+                            echo "   snat-subnet:      $(tailscale get snat-subnet-routes 2>/dev/null || echo 'n/a')"
+                            echo -e "${C_BLUE} Проверка петли в таблице 52 (локальные подсети через tailscale0):${C_RESET}"
+                            local t52_lan
+                            t52_lan=$(ip route show table 52 2>/dev/null | grep -E "^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)" || true)
+                            if [ -n "$t52_lan" ]; then
+                                echo -e "${C_RED} Обнаружены маршруты LAN в таблице 52 (возможна петля при --accept-routes=true):${C_RESET}"
+                                echo "$t52_lan"
+                            else
+                                echo -e "${C_GREEN} Петли в таблице 52 не обнаружено.${C_RESET}"
+                            fi
+                            if command -v tcpdump &>/dev/null && prompt_yn "Запустить перехват ICMP (tcpdump -i any icmp -n) на 15 секунд для проверки пинга с iPhone?" "false"; then
+                                echo -e "${C_YELLOW} Пингуйте внутренний IP роутера с iPhone (через сотовую сеть)...${C_RESET}"
+                                timeout 15 tcpdump -i any icmp -n 2>/dev/null || true
+                            fi
                             pause_enter
                             ;;
                     esac

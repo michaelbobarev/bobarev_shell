@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.61 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.63 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.61"
+SCRIPT_VERSION="3.20.63"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -780,6 +780,7 @@ load_global_vless_credentials() {
         XRAY_SNI="${XRAY_SNI:-www.microsoft.com}"
         XRAY_REALITY_DEST="${XRAY_REALITY_DEST:-${XRAY_SNI}:443}"
         XRAY_XHTTP_PATH="${XRAY_XHTTP_PATH:-/xhttp-stream}"
+        XRAY_UPSTREAM_DNS="${XRAY_UPSTREAM_DNS:-}"
         if [ -z "${XRAY_SEC_MODE:-}" ]; then
             if [ "$XRAY_REALITY_DEST" = "TLS_DIRECT" ]; then
                 XRAY_SEC_MODE="tls"
@@ -828,6 +829,7 @@ XRAY_SNI="${p_sni}"
 XRAY_REALITY_DEST="${p_dest}"
 XRAY_XHTTP_PATH="${p_path}"
 XRAY_SEC_MODE="${p_sec}"
+XRAY_UPSTREAM_DNS="${XRAY_UPSTREAM_DNS:-}"
 EOF
     chmod 600 "$GLOBAL_VLESS_ENV"
 
@@ -934,6 +936,8 @@ apply_global_vless_to_active_xray() {
         render_xray_cascade_s1_config "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$XRAY_SNI" "$S2_XRAY_IP" "$S2_XRAY_PORT" "$S2_XRAY_UUID" "$S2_XRAY_PUB" "$S2_XRAY_SHORT_ID" "$S2_XRAY_SNI" "$XRAY_XHTTP_PATH" "${S2_XRAY_PATH:-/xhttp-stream}" "$XRAY_REALITY_DEST" "${S2_XRAY_IPV6:-}" "${CASCADE_TRANSPORT_MODE:-dualstack}"
     elif [ "${CASCADE_ROLE:-}" = "ru_hysteria_entry" ]; then
         render_xray_server_config "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$XRAY_SNI" "hysteria_local" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST"
+    elif [ "${CASCADE_ROLE:-}" = "ru_ygg_entry" ] && [ -n "${S2_YGG_IPV6:-}" ] && [ -n "${S2_YGG_ENC_KEY:-}" ]; then
+        render_xray_ygg_entry_config "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST" "$S2_YGG_IPV6" "${S2_YGG_XRAY_PORT:-10444}" "$S2_YGG_ENC_KEY" "${YGG_DIRECT_200:-true}"
     elif [ "${CASCADE_ROLE:-}" = "ru_entry" ]; then
         render_xray_server_config "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$XRAY_SNI" "tailscale_exit" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST"
     elif [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_vless" ]; then
@@ -956,6 +960,7 @@ apply_global_vless_to_active_xray() {
     if [ -s /etc/xray/vless_users.list ]; then
         rebuild_xray_inbound_clients
     fi
+    ensure_xray_200_direct_if_ygg || true
     write_xray_service
     safe_restart_systemd_service bobarev-xray.service
     if command -v ufw &>/dev/null; then
@@ -1023,6 +1028,58 @@ rotate_vless_credentials_interactive() {
     print_vless_shadowrocket_links
 }
 
+configure_xray_upstream_dns_interactive() {
+    load_global_vless_credentials || true
+    local gw_ip=""
+    gw_ip=$(ip -4 route show table main default 2>/dev/null | grep -vE "tailscale0|wg[0-9]*|tun[0-9]*" | awk '{for(i=1;i<=NF;i++) if($i=="via") print $(i+1)}' | head -n 1 || true)
+    [ -z "$gw_ip" ] && gw_ip="192.168.2.1"
+
+    local cur_dns="${XRAY_UPSTREAM_DNS:-не задан (системный)}"
+    local d_choice=""
+    if ! smart_menu "Маршрутизация DNS-запросов клиентов VLESS (Keenetic DoH)" "
+Текущий DNS-сервер Xray: ${cur_dns}
+Обнаруженный шлюз роутера: ${gw_ip}
+
+Если сервер стоит дома за роутером Keenetic с настроенным DoH, перехват порта 53 и отправка на ${gw_ip} заставит все DNS-запросы клиентов (iPhone) резолвиться через защищённые DoH-серверы роутера, даже если сам трафик уходит в Tailscale Exit Node:" 20 "$WT_WIDTH" 3 "d_choice" \
+        "1" " Завернуть весь DNS (53/tcp+udp) в роутер ${gw_ip} (Keenetic DoH)" \
+        "2" " Указать другой локальный IP DNS-сервера / роутера вручную" \
+        "3" " Отключить перехват DNS (резолвить через выходной сервер / Tailscale)"; then
+        return 0
+    fi
+
+    local target_dns=""
+    case "$d_choice" in
+        1) target_dns="$gw_ip" ;;
+        2)
+            prompt_default "Введите локальный IP-адрес роутера или DNS-сервера:" "$gw_ip" target_dns
+            [ "$MODULE_CANCELED" = true ] && return 0
+            target_dns=$(printf '%s' "$target_dns" | tr -d '[:space:]')
+            [ -z "$target_dns" ] && return 0
+            ;;
+        3) target_dns="" ;;
+    esac
+
+    XRAY_UPSTREAM_DNS="$target_dns"
+    if load_global_vless_credentials; then
+        XRAY_UPSTREAM_DNS="$target_dns"
+        save_global_vless_credentials "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_REALITY_DEST" "$XRAY_XHTTP_PATH" "${XRAY_SEC_MODE:-reality}"
+        apply_global_vless_to_active_xray || true
+    else
+        mkdir -p /etc/xray
+        touch "$GLOBAL_VLESS_ENV"
+        sed -i '/^XRAY_UPSTREAM_DNS=/d' "$GLOBAL_VLESS_ENV" 2>/dev/null || true
+        printf 'XRAY_UPSTREAM_DNS="%s"
+' "$target_dns" >> "$GLOBAL_VLESS_ENV"
+        chmod 600 "$GLOBAL_VLESS_ENV"
+    fi
+
+    if [ -n "$target_dns" ]; then
+        echo -e "${C_GREEN} ✔ Все DNS-запросы (порт 53 TCP/UDP) клиентов VLESS теперь направляются в роутер ${C_BOLD}${target_dns}${C_RESET}${C_GREEN} (Keenetic DoH)!${C_RESET}"
+    else
+        echo -e "${C_GREEN} ✔ Перехват DNS на локальный роутер отключен (используется стандартный маршрут выхода).${C_RESET}"
+    fi
+}
+
 manage_vless_users_menu() {
     while true; do
         MODULE_CANCELED=false
@@ -1030,14 +1087,18 @@ manage_vless_users_menu() {
         if load_global_vless_credentials; then
             g_status="Активна (Порт: ${XRAY_PORT}/tcp | SNI: ${XRAY_SNI} | Path: ${XRAY_XHTTP_PATH})"
         fi
+        local dns_badge="Системный / Выходной сервер (по умолчанию)"
+        [ -n "${XRAY_UPSTREAM_DNS:-}" ] && dns_badge="Локальный шлюз / DoH роутера (${XRAY_UPSTREAM_DNS})"
         local u_choice=""
         if ! smart_menu "Глобальная учетная запись VLESS-XHTTP (Единая для всего сервера)" "
 Статус глобального профиля: ${g_status}
+Маршрутизация DNS Xray: ${dns_badge}
 
-Эта учетная запись и ее ссылки едины для всех режимов и каскадов (2-1 .. 2-6) на этом сервере. Любое изменение здесь применяется глобально:" 18 "$WT_WIDTH" 4 "u_choice" \
+Эта учетная запись и ее ссылки едины для всех режимов и каскадов (2-1 .. 2-6) на этом сервере. Любое изменение здесь применяется глобально:" 20 "$WT_WIDTH" 5 "u_choice" \
             "1" " Показать глобальные ссылки и QR-коды VLESS-XHTTP для Shadowrocket" \
             "2" " Изменить порт, SNI или Path (с сохранением или сменой ключей)" \
             "3" " Перевыпустить ключи (UUID / x25519 / ShortId) глобально" \
+            "4" " Настроить DNS Xray: Завернуть в роутер (Keenetic DoH) / Сбросить" \
             "0" " Назад" || [ "$u_choice" = "0" ]; then
             break
         fi
@@ -1053,6 +1114,10 @@ manage_vless_users_menu() {
                 ;;
             3)
                 rotate_vless_credentials_interactive "keys_only"
+                pause_enter
+                ;;
+            4)
+                configure_xray_upstream_dns_interactive
                 pause_enter
                 ;;
         esac
@@ -6287,6 +6352,9 @@ get_cascade_role_human() {
         ru_entry)              echo "Каскад / Шлюз 2 -> 4: Сервер 1 (VLESS-XHTTP -> Tailscale / Mullvad)" ;;
         foreign_warp_exit)     echo "Каскад / Шлюз 2 -> 4: Сервер 2 (Зарубеж: Tailscale -> Выход)" ;;
         cloudflare_cdn_vless)  echo "Зарубежный VPS за Cloudflare CDN 2 -> 5 (VLESS-XHTTP + Nginx TLS)" ;;
+        ru_ygg_entry)          echo "Каскад 2 -> 7: Сервер 1 (РФ/Дом: VLESS-XHTTP -> Yggdrasil TLS)" ;;
+        foreign_ygg_exit)      echo "Каскад 2 -> 7: Сервер 2 (Зарубеж: Yggdrasil TLS -> Xray Выход)" ;;
+        ygg_gateway)           echo "Одиночный шлюз 2 -> 7: Yggdrasil (ygg0 + Tailscale 200::/7)" ;;
         *)                     echo "Не активен (${1:-не задана})" ;;
     esac
 }
@@ -6800,6 +6868,40 @@ EOF
     }'
     fi
 
+    local dns_extra_outbound=""
+    local dns_extra_rule=""
+    local up_dns="${XRAY_UPSTREAM_DNS:-}"
+    if [ -n "$up_dns" ]; then
+        local lan_wan_dev lan_iface_line=""
+        lan_wan_dev=$(get_wan_if)
+        if [ -n "$lan_wan_dev" ] && [ -d "/sys/class/net/$lan_wan_dev" ]; then
+            lan_iface_line="\"interface\": \"${lan_wan_dev}\","
+        fi
+        dns_extra_outbound=",
+    {
+      \"tag\": \"keenetic-dns-out\",
+      \"protocol\": \"dns\",
+      \"settings\": {
+        \"address\": \"${up_dns}\",
+        \"port\": 53,
+        \"nonIPQuery\": \"skip\"
+      },
+      \"streamSettings\": {
+        \"sockopt\": {
+          ${lan_iface_line}
+          \"tcpNoDelay\": true
+        }
+      }
+    }"
+        dns_extra_rule="{
+        \"type\": \"field\",
+        \"inboundTag\": [\"vless-xhttp-in\"],
+        \"port\": 53,
+        \"outboundTag\": \"keenetic-dns-out\"
+      },
+      "
+    fi
+
     cat << EOF > /etc/xray/config.json
 {
   "log": {
@@ -6849,12 +6951,12 @@ EOF
     }
   ],
   "outbounds": [
-    ${outbound_json}
+    ${outbound_json}${dns_extra_outbound}
   ],
   "routing": {
     "domainStrategy": "AsIs",
     "rules": [
-      {
+      ${dns_extra_rule}{
         "type": "field",
         "inboundTag": ["vless-xhttp-in"],
         "outboundTag": "direct"
@@ -9314,6 +9416,22 @@ mod_ufw() {
         if [ -n "${MULLVAD_VLESS_PORT:-}" ]; then
             silent_run ufw allow "${MULLVAD_VLESS_PORT}/tcp" comment 'Xray VLESS REALITY Mullvad'
         fi
+        if [ -n "${YGG_PORT:-}" ] && [ "${CASCADE_ROLE:-}" = "foreign_ygg_exit" ]; then
+            silent_run ufw allow "${YGG_PORT}/tcp" comment 'Yggdrasil TLS Peer'
+        fi
+        if [ -n "${S2_YGG_XRAY_PORT:-}" ] && [ "${CASCADE_ROLE:-}" = "foreign_ygg_exit" ]; then
+            silent_run ufw allow in on ygg0 to any port "${S2_YGG_XRAY_PORT}" proto tcp comment 'Xray over ygg0'
+        fi
+    fi
+
+    if ip link show ygg0 >/dev/null 2>&1 || systemctl is-active --quiet yggdrasil.service 2>/dev/null; then
+        if command -v tailscale &>/dev/null; then
+            silent_run ufw route allow in on tailscale0 out on ygg0 comment 'Tailscale to ygg0'
+            silent_run ufw route allow in on ygg0 out on tailscale0 comment 'ygg0 to Tailscale'
+        fi
+        if systemctl is-enabled --quiet bobarev-ygg-net.service 2>/dev/null; then
+            silent_run systemctl restart bobarev-ygg-net.service
+        fi
     fi
 
     if [ -r /etc/bobarev-router-v2/config ]; then
@@ -11463,6 +11581,24 @@ mod_server_audit() {
                     cascade_status="${C_GREEN}Сервер 2 (VLESS-REALITY XTLS Vision -> Чистый IP активен)${C_RESET}"
                 fi
                 ;;
+            ru_ygg_entry)
+                local y_srv=$(awk -F= '$1=="S2_YGG_IPV6" {gsub(/["\047[:space:]]/,"",$2);print $2;exit}' /etc/default/bobarev-cascade 2>/dev/null || true)
+                if systemctl is-active --quiet yggdrasil.service 2>/dev/null; then
+                    cascade_status="${C_GREEN}Сервер 1 (VLESS-XHTTP -> Yggdrasil TLS${y_srv:+ [$y_srv]} активен)${C_RESET}"
+                else
+                    cascade_status="${C_YELLOW}VLESS-XHTTP запущен, но служба yggdrasil остановлена${C_RESET}"
+                fi
+                ;;
+            foreign_ygg_exit)
+                if is_usque_active; then
+                    cascade_status="${C_GREEN}Сервер 2 (Yggdrasil TLS -> Xray X25519 -> Cloudflare MASQUE активен)${C_RESET}"
+                else
+                    cascade_status="${C_GREEN}Сервер 2 (Yggdrasil TLS -> Xray X25519 -> Чистый IP активен)${C_RESET}"
+                fi
+                ;;
+            ygg_gateway)
+                cascade_status="${C_GREEN}Шлюз Yggdrasil (ygg0 + Tailscale 200::/7) + VLESS-XHTTP активен${C_RESET}"
+                ;;
             *)
                 if is_usque_active; then
                     cascade_status="${C_GREEN}VLESS-REALITY (XTLS Vision) -> Cloudflare MASQUE активен${C_RESET}"
@@ -12777,7 +12913,7 @@ mod_network_reset() {
  echo '--- NAT / MASQUERADE ---'
  iptables -t nat -S POSTROUTING 2>/dev/null | grep -E 'MASQUERADE|SNAT' || true
  echo '--- Активные сетевые службы ---'
- for unit in bobarev-router-v2 bobarev-router-dhcp bobarev-cascade-ru bobarev-xray hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
+ for unit in bobarev-router-v2 bobarev-router-dhcp bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
   [[ -f "/etc/systemd/system/$unit.service" ]] || continue
   printf '%-32s %s\n' "$unit" "$(systemctl is-active "$unit.service" 2>/dev/null || echo unknown)"
  done
@@ -12802,7 +12938,7 @@ mod_network_reset() {
    items+=('TS_ADV' 'Отключить анонсирование сервера как exit node' OFF)
   fi
  fi
- for unit in bobarev-cascade-ru bobarev-xray hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
+ for unit in bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
   [[ -f "/etc/systemd/system/$unit.service" ]] || continue
   local state
   state="$(systemctl is-active "$unit.service" 2>/dev/null || echo unknown)"
@@ -12866,7 +13002,9 @@ mod_backup_manager() {
             /usr/local/lib/bobarev-shell /etc/systemd/system/bobarev-shell-return.service \
             /etc/systemd/system/bobarev-shell-dns.service /etc/default/bobarev-netfilter \
             /etc/default/bobarev-derp /etc/default/bobarev-cascade /etc/derp /etc/wireguard \
-            /etc/caddy /etc/naiveproxy /etc/usque /etc/hysteria /etc/xray \
+            /etc/caddy /etc/naiveproxy /etc/usque /etc/hysteria /etc/xray /etc/yggdrasil \
+            /etc/systemd/system/bobarev-ygg-net.service /usr/local/bin/bobarev-ygg-net.sh \
+            /etc/sysctl.d/99-yggdrasil-forward.conf \
             /etc/systemd/system/usque.service /etc/systemd/system/hysteria-server.service \
             /etc/systemd/system/hysteria-client.service /etc/systemd/system/bobarev-xray.service \
             /etc/systemd/system/bobarev-router-v2.service /etc/systemd/system/bobarev-router-dhcp.service \
@@ -13947,7 +14085,7 @@ bobarev_cli_status() {
     echo "=== BOBAREV CLI STATUS ==="
     echo "Версия: $SCRIPT_VERSION"
     if command -v systemctl >/dev/null 2>&1; then
-        for u in bobarev-xray.service usque.service hysteria-server.service hysteria-client.service wg-quick@wg0 derper.service bobarev-router-v2.service; do
+        for u in bobarev-xray.service yggdrasil.service bobarev-ygg-net.service usque.service hysteria-server.service hysteria-client.service wg-quick@wg0 derper.service bobarev-router-v2.service; do
             if systemctl list-unit-files "$u" >/dev/null 2>&1; then
                 printf '%-32s %s
 ' "$u" "$(systemctl is-active "$u" 2>/dev/null || echo unknown)"
@@ -14376,17 +14514,858 @@ manage_amneziawg_31_menu() {
     done
 }
 
+# ==============================================================================
+# МОДУЛЬ YGGDRASIL NETWORK (ygg0, TLS+SNI, X25519 КАСКАД И ШЛЮЗ 200::/7)
+# ==============================================================================
+
+ensure_yggdrasil_installed() {
+    if command -v yggdrasil &>/dev/null && command -v yggdrasilctl &>/dev/null; then
+        return 0
+    fi
+    echo -e "${C_BLUE} Установка Yggdrasil из официального репозитория Debian...${C_RESET}"
+    apt-get update -qq
+    apt-get install -y -qq curl gpg python3 iproute2 nftables ca-certificates
+    mkdir -p /usr/local/apt-keys /etc/yggdrasil
+    if ! curl -fsSL https://neilalexander.s3.dualstack.eu-west-2.amazonaws.com/deb/key.txt \
+        | gpg --yes --dearmor -o /usr/local/apt-keys/yggdrasil-keyring.gpg; then
+        echo -e "${C_RED} Ошибка загрузки GPG-ключа репозитория Yggdrasil.${C_RESET}"
+        return 1
+    fi
+    cat << 'EOF' > /etc/apt/sources.list.d/yggdrasil.list
+deb [signed-by=/usr/local/apt-keys/yggdrasil-keyring.gpg] http://neilalexander.s3.dualstack.eu-west-2.amazonaws.com/deb/ debian yggdrasil
+EOF
+    apt-get update -qq
+    apt-get install -y -qq yggdrasil
+}
+
+init_yggdrasil_conf_json() {
+    local regen="${1:-false}"
+    mkdir -p /etc/yggdrasil
+    local conf="/etc/yggdrasil/yggdrasil.conf"
+    if [ "$regen" = "true" ] || [ ! -s "$conf" ]; then
+        if [ -s "$conf" ]; then
+            cp "$conf" "${conf}.bak.$(date +%s)"
+        fi
+        yggdrasil -genconf -json > "$conf"
+    else
+        local tmp_json
+        tmp_json=$(mktemp)
+        if yggdrasil -useconffile "$conf" -normaliseconf -json > "$tmp_json" 2>/dev/null; then
+            mv "$tmp_json" "$conf"
+        else
+            rm -f "$tmp_json"
+            cp "$conf" "${conf}.bak.$(date +%s)"
+            yggdrasil -genconf -json > "$conf"
+        fi
+    fi
+    chmod 640 "$conf"
+}
+
+get_yggdrasil_ipv6() {
+    local addr=""
+    if command -v yggdrasilctl &>/dev/null; then
+        addr=$(yggdrasilctl -json getSelf 2>/dev/null \
+            | python3 -c "import sys,json; print(json.load(sys.stdin).get('address',''))" 2>/dev/null || true)
+        if [ -z "$addr" ]; then
+            addr=$(yggdrasilctl getSelf 2>/dev/null | awk '/IPv6 address:/ {print $NF; exit}' || true)
+        fi
+    fi
+    if [ -z "$addr" ] && ip link show ygg0 >/dev/null 2>&1; then
+        addr=$(ip -6 -o addr show dev ygg0 scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)
+    fi
+    echo "$addr"
+}
+
+apply_yggdrasil_net_nft() {
+    local enable_nat66="${1:-false}"
+    mkdir -p /usr/local/bin /etc/sysctl.d
+    cat << 'EOF' > /etc/sysctl.d/99-yggdrasil-forward.conf
+net.ipv6.conf.all.forwarding=1
+EOF
+    sysctl -p /etc/sysctl.d/99-yggdrasil-forward.conf >/dev/null 2>&1 || true
+
+    cat << EOF > /usr/local/bin/bobarev-ygg-net.sh
+#!/bin/bash
+set -euo pipefail
+ENABLE_NAT66="${enable_nat66}"
+sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
+nft delete table ip6 bobarev_ygg_opt 2>/dev/null || true
+nft add table ip6 bobarev_ygg_opt
+nft add chain ip6 bobarev_ygg_opt forward '{ type filter hook forward priority mangle; policy accept; }'
+nft add rule ip6 bobarev_ygg_opt forward oifname "ygg0" tcp flags syn / syn,rst counter tcp option maxseg size set 1220
+nft add rule ip6 bobarev_ygg_opt forward iifname "ygg0" tcp flags syn / syn,rst counter tcp option maxseg size set 1220
+if [ "\$ENABLE_NAT66" = "true" ]; then
+    nft add chain ip6 bobarev_ygg_opt postrouting '{ type nat hook postrouting priority srcnat; policy accept; }'
+    nft add rule ip6 bobarev_ygg_opt postrouting oifname "ygg0" ip6 saddr != 200::/7 counter masquerade
+fi
+EOF
+    chmod 755 /usr/local/bin/bobarev-ygg-net.sh
+
+    cat << 'EOF' > /etc/systemd/system/bobarev-ygg-net.service
+[Unit]
+Description=Bobarev Yggdrasil nftables MSS Clamping & NAT66
+After=network-online.target yggdrasil.service
+Wants=yggdrasil.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/bobarev-ygg-net.sh
+ExecStop=/bin/sh -c 'nft delete table ip6 bobarev_ygg_opt 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable bobarev-ygg-net.service >/dev/null 2>&1 || true
+    systemctl restart bobarev-ygg-net.service
+
+    if command -v ufw &>/dev/null && LC_ALL=C ufw status | grep -qw "active"; then
+        if command -v tailscale &>/dev/null; then
+            silent_run ufw route allow in on tailscale0 out on ygg0 comment 'Tailscale to ygg0'
+            silent_run ufw route allow in on ygg0 out on tailscale0 comment 'ygg0 to Tailscale'
+        fi
+    fi
+}
+
+remove_yggdrasil_net_nft() {
+    systemctl disable --now bobarev-ygg-net.service 2>/dev/null || true
+    rm -f /etc/systemd/system/bobarev-ygg-net.service /usr/local/bin/bobarev-ygg-net.sh
+    nft delete table ip6 bobarev_ygg_opt 2>/dev/null || true
+    systemctl daemon-reload 2>/dev/null || true
+}
+
+tailscale_advertise_yggdrasil_route() {
+    if ! command -v tailscale &>/dev/null || ! tailscale status >/dev/null 2>&1; then
+        echo -e "${C_YELLOW} Tailscale не активен — анонс подсети 200::/7 пропущен.${C_RESET}"
+        return 1
+    fi
+    local cur_routes new_routes
+    cur_routes=$(tailscale get advertise-routes 2>/dev/null | tr -d ' \n' || true)
+    new_routes=$(python3 - "$cur_routes" << 'PY_TS_ROUTES'
+import sys
+raw = sys.argv[1] if len(sys.argv) > 1 else ""
+items = [x.strip() for x in raw.split(",") if x.strip() and x.strip() != "none"]
+if "200::/7" not in items:
+    items.append("200::/7")
+print(",".join(items))
+PY_TS_ROUTES
+)
+    if tailscale set --advertise-routes="$new_routes" >/dev/null 2>&1; then
+        echo -e "${C_GREEN} ✔ Tailscale анонсирует маршруты: ${C_BOLD}${new_routes}${C_RESET}"
+        echo -e "${C_YELLOW}   Важно: подтвердите маршрут 200::/7 в Tailscale Admin Console -> Machines -> Edit route settings.${C_RESET}"
+        if type ensure_tailscale_cgnat_rule &>/dev/null; then
+            ensure_tailscale_cgnat_rule || true
+        fi
+        return 0
+    else
+        echo -e "${C_RED} Не удалось обновить advertise-routes в Tailscale.${C_RESET}"
+        return 1
+    fi
+}
+
+ensure_xray_200_direct_if_ygg() {
+    [ -s /etc/xray/config.json ] || return 0
+    if ! ip link show ygg0 >/dev/null 2>&1 && ! systemctl is-active --quiet yggdrasil.service 2>/dev/null; then
+        return 0
+    fi
+    local cascade_role=""
+    if [ -f /etc/default/bobarev-cascade ]; then
+        cascade_role=$(awk -F= '$1=="CASCADE_ROLE"{gsub(/["\\047[:space:]]/,"",$2);print $2;exit}' /etc/default/bobarev-cascade 2>/dev/null || true)
+    fi
+    if [ "$cascade_role" = "foreign_ygg_exit" ] || [ "$cascade_role" = "ru_ygg_entry" ]; then
+        return 0
+    fi
+    python3 - << 'PY_XRAY_200'
+import json, os
+p = "/etc/xray/config.json"
+if not os.path.exists(p):
+    raise SystemExit(0)
+with open(p, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+outbounds = cfg.setdefault("outbounds", [])
+has_direct = any(o.get("tag") == "direct" for o in outbounds)
+if not has_direct:
+    outbounds.append({
+        "tag": "direct",
+        "protocol": "freedom",
+        "streamSettings": {
+            "sockopt": {"domainStrategy": "UseIPv4v6", "tcpNoDelay": True}
+        }
+    })
+routing = cfg.setdefault("routing", {"domainStrategy": "AsIs", "rules": []})
+rules = routing.setdefault("rules", [])
+already = any(r.get("outboundTag") == "direct" and "200::/7" in r.get("ip", []) for r in rules)
+if not already:
+    insert_idx = 0
+    for idx, r in enumerate(rules):
+        if r.get("port") == 53 or r.get("outboundTag") == "keenetic-dns-out":
+            insert_idx = idx + 1
+    rules.insert(insert_idx, {
+        "type": "field",
+        "ip": ["200::/7"],
+        "outboundTag": "direct"
+    })
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+PY_XRAY_200
+}
+
+render_xray_ygg_exit_config() {
+    local ygg_ipv6="$1"
+    local ygg_xray_port="$2"
+    local x_uuid="$3"
+    local dec_key="$4"
+    local out_mode="${5:-direct}"
+    local x_path="${6:-/bbrv-stream}"
+    [[ "$x_path" != /* ]] && x_path="/${x_path}"
+
+    mkdir -p /etc/xray
+    [ -s /etc/xray/config.json ] && cp /etc/xray/config.json "/etc/xray/config.json.bak.$(date +%s)"
+
+    local outbounds_json=""
+    local default_rule_block=""
+    if [ "$out_mode" = "masque" ] || [ "$out_mode" = "warp" ]; then
+        outbounds_json='{
+      "tag": "masque-out",
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "dialerProxy": "usque-raw",
+          "domainStrategy": "UseIPv4",
+          "tcpNoDelay": true
+        }
+      }
+    },
+    {
+      "tag": "usque-raw",
+      "protocol": "socks",
+      "settings": {
+        "servers": [{ "address": "127.0.0.1", "port": 1080 }]
+      }
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": { "domainStrategy": "UseIPv4v6", "tcpNoDelay": true }
+      }
+    },
+    { "tag": "block", "protocol": "blackhole" }'
+        default_rule_block=',
+      {
+        "type": "field",
+        "inboundTag": ["yggdrasil-in"],
+        "outboundTag": "masque-out"
+      }'
+    else
+        outbounds_json='{
+      "tag": "direct",
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": { "domainStrategy": "UseIPv4v6", "tcpNoDelay": true }
+      }
+    },
+    { "tag": "block", "protocol": "blackhole" }'
+    fi
+
+    cat << EOF > /etc/xray/config.json
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "yggdrasil-in",
+      "listen": "${ygg_ipv6}",
+      "port": ${ygg_xray_port},
+      "protocol": "vless",
+      "settings": {
+        "clients": [{ "id": "${x_uuid}" }],
+        "decryption": "${dec_key}"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "none",
+        "xhttpSettings": {
+          "path": "${x_path}",
+          "mode": "stream-one"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"],
+        "routeOnly": true
+      }
+    }
+  ],
+  "outbounds": [
+    ${outbounds_json}
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "protocol": ["bittorrent"],
+        "outboundTag": "block"
+      }${default_rule_block}
+    ]
+  }
+}
+EOF
+    chmod 600 /etc/xray/config.json
+}
+
+render_xray_ygg_entry_config() {
+    local c_port="$1"
+    local c_uuid="$2"
+    local c_priv="$3"
+    local c_short_id="$4"
+    local c_sni="${5:-www.microsoft.com}"
+    local c_path="${6:-/xhttp-stream}"
+    local c_dest="${7:-${c_sni}:443}"
+    local exit_ygg_ipv6="$8"
+    local ygg_xray_port="$9"
+    local enc_key="${10}"
+    local ygg_direct_200="${11:-true}"
+    local ygg_path="${12:-/bbrv-stream}"
+    [[ "$c_path" != /* ]] && c_path="/${c_path}"
+    [[ "$ygg_path" != /* ]] && ygg_path="/${ygg_path}"
+
+    local sec_type="reality"
+    local srv_names_json="\"${c_sni}\", \"www.microsoft.com\""
+    if [[ "$c_dest" == 127.0.0.1:* ]] || [[ "$c_sni" == "www.microsoft.com" ]]; then
+        srv_names_json="\"${c_sni}\""
+    fi
+    local sec_settings_json="\"realitySettings\": {
+          \"show\": false,
+          \"dest\": \"${c_dest}\",
+          \"xver\": 0,
+          \"serverNames\": [${srv_names_json}],
+          \"privateKey\": \"${c_priv}\",
+          \"shortIds\": [\"${c_short_id}\", \"\"]
+        }"
+    if [ "$c_dest" = "TLS_DIRECT" ] || [ "${XRAY_SEC_MODE:-reality}" = "tls" ]; then
+        sec_type="tls"
+        sec_settings_json="\"tlsSettings\": {
+          \"serverName\": \"${c_sni}\",
+          \"alpn\": [\"h2\", \"http/1.1\"],
+          \"certificates\": [
+            {
+              \"certificateFile\": \"/etc/letsencrypt/live/${c_sni}/fullchain.pem\",
+              \"keyFile\": \"/etc/letsencrypt/live/${c_sni}/privkey.pem\"
+            }
+          ]
+        }"
+    fi
+
+    local ygg_200_rule=""
+    if [ "$ygg_direct_200" = "true" ]; then
+        ygg_200_rule='{
+        "type": "field",
+        "ip": ["200::/7"],
+        "outboundTag": "direct"
+      },
+      '
+    fi
+
+    mkdir -p /etc/xray
+    [ -s /etc/xray/config.json ] && cp /etc/xray/config.json "/etc/xray/config.json.bak.$(date +%s)"
+
+    cat << EOF > /etc/xray/config.json
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "vless-xhttp-in",
+      "port": ${c_port},
+      "protocol": "vless",
+      "settings": {
+        "clients": [{ "id": "${c_uuid}" }],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "${sec_type}",
+        "xhttpSettings": {
+          "path": "${c_path}",
+          "mode": "auto",
+          "extra": {
+            "xPaddingBytes": "100-1000",
+            "noGRPCHeader": true,
+            "scMaxEachPostBytes": 1000000,
+            "scMinPostsIntervalMs": "10-50",
+            "xmux": {
+              "maxConcurrency": "16-32",
+              "maxConnections": 0,
+              "cMaxReuseTimes": 0,
+              "hMaxRequestTimes": "600-900",
+              "hMaxReusableSecs": "1800-3000",
+              "hKeepAlivePeriod": 0
+            }
+          }
+        },
+        ${sec_settings_json}
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"],
+        "routeOnly": true
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "to-exit-yggdrasil",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "${exit_ygg_ipv6}",
+            "port": ${ygg_xray_port},
+            "users": [
+              {
+                "id": "${c_uuid}",
+                "encryption": "${enc_key}"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "none",
+        "xhttpSettings": {
+          "path": "${ygg_path}",
+          "mode": "stream-one"
+        }
+      }
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": { "domainStrategy": "UseIPv4v6", "tcpNoDelay": true }
+      }
+    },
+    { "tag": "block", "protocol": "blackhole" }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      ${ygg_200_rule}{
+        "type": "field",
+        "inboundTag": ["vless-xhttp-in"],
+        "outboundTag": "to-exit-yggdrasil"
+      }
+    ]
+  }
+}
+EOF
+    chmod 600 /etc/xray/config.json
+}
+
+manage_cascade_yggdrasil_menu() {
+    while true; do
+        MODULE_CANCELED=false
+        local cur_role="Не настроен"
+        if [ -f /etc/default/bobarev-cascade ]; then
+            local r_tmp
+            r_tmp=$(awk -F= '$1=="CASCADE_ROLE"{gsub(/["\\047[:space:]]/,"",$2);print $2;exit}' /etc/default/bobarev-cascade 2>/dev/null || true)
+            [ -n "$r_tmp" ] && cur_role=$(get_cascade_role_human "$r_tmp")
+        fi
+        local ygg_st="${C_RED}не активен${C_RESET}"
+        if systemctl is-active --quiet yggdrasil.service 2>/dev/null; then
+            local my_ygg
+            my_ygg=$(get_yggdrasil_ipv6)
+            ygg_st="активен (${my_ygg:-ygg0})"
+        fi
+
+        local y_choice=""
+        if ! smart_menu "🌐 YGGDRASIL (TLS + SNI) И XRAY КАСКАД / ШЛЮЗ" "Роль: ${cur_role} | ygg0: ${ygg_st}" 21 "$WT_WIDTH" 8 y_choice \
+            "1" "Сценарий 2 — Сервер 2 (Зарубежный Exit): Yggdrasil TLS + Xray X25519" \
+            "2" "Сценарий 2 — Сервер 1 (РФ / Дом со стат. IP): REALITY или Direct TLS -> Exit" \
+            "3" "Сценарий 1 — Одиночный шлюз: ygg0 + Tailscale 200::/7 + NAT66 + Xray" \
+            "4" "Показать токен Exit-узла / ссылки VLESS (Shadowrocket / Happ)" \
+            "5" "Переключить выход Сервера 2 (Direct <-> Cloudflare MASQUE)" \
+            "6" "Статус, пиры (getPeers) и диагностика Yggdrasil" \
+            "7" "Остановить и отключить Yggdrasil / каскад" \
+            "0" "⬅ Назад"; then
+            return 0
+        fi
+        [ -z "$y_choice" ] || [ "$y_choice" = "0" ] && return 0
+        clear
+
+        case "$y_choice" in
+            1)
+                echo -e "${C_CYAN} === СЦЕНАРИЙ 2: ЗАРУБЕЖНЫЙ ВЫХОДНОЙ УЗЕЛ (YGGDRASIL TLS + XRAY X25519) ===${C_RESET}\n"
+                ensure_yggdrasil_installed || { pause_enter; continue; }
+                ensure_xray_installed_modern || { pause_enter; continue; }
+
+                local y_port="9443" y_xport="10444" regen_y="false"
+                prompt_default "1/3. Внешний порт пиринга Yggdrasil TLS:" "9443" y_port
+                [ "$MODULE_CANCELED" = true ] && continue
+                prompt_default "2/3. Внутренний порт Xray внутри Yggdrasil (ygg0):" "10444" y_xport
+                [ "$MODULE_CANCELED" = true ] && continue
+
+                if [ -s /etc/yggdrasil/yggdrasil.conf ]; then
+                    if prompt_yn "Найден существующий конфиг Yggdrasil. Пересоздать ключи (сменится IPv6 200::/7)?" "false"; then
+                        regen_y="true"
+                    fi
+                fi
+                init_yggdrasil_conf_json "$regen_y"
+                python3 - "/etc/yggdrasil/yggdrasil.conf" "$y_port" << 'PY_YGG_EXIT_CONF'
+import json, sys
+p, port = sys.argv[1], sys.argv[2]
+with open(p, "r", encoding="utf-8") as f:
+    d = json.load(f)
+d["Peers"] = []
+d["Listen"] = [f"tls://0.0.0.0:{port}", f"tls://[::]:{port}"]
+d["IfName"] = "ygg0"
+d["IfMTU"] = 1280
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(d, f, indent=2)
+PY_YGG_EXIT_CONF
+                systemctl enable --now yggdrasil.service
+                systemctl restart yggdrasil.service
+                sleep 2
+
+                local exit_ygg_ip
+                exit_ygg_ip=$(get_yggdrasil_ipv6)
+                if [ -z "$exit_ygg_ip" ]; then
+                    echo -e "${C_RED} Ошибка: не удалось определить IPv6-адрес Yggdrasil (ygg0).${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+
+                local out_mode="direct"
+                if prompt_yn "3/3. Направить трафик Сервера 2 через Cloudflare MASQUE (usque)?" "false"; then
+                    if ensure_usque_installed_and_running; then
+                        out_mode="masque"
+                    else
+                        echo -e "${C_YELLOW} Usque не настроен — используется прямой выход (Direct).${C_RESET}"
+                    fi
+                fi
+
+                local y_uuid dec_key enc_key
+                y_uuid=$($XRAY_BIN uuid)
+                local enc_pair
+                enc_pair=$($XRAY_BIN vlessenc | python3 -c "
+import sys, re
+txt = sys.stdin.read()
+m = re.search(r'Authentication:\s*X25519.*?(?=Authentication:|\Z)', txt, re.S)
+blk = m.group(0) if m else txt
+dec = re.search(r'\"decryption\":\s*\"([^\"]+)\"', blk)
+enc = re.search(r'\"encryption\":\s*\"([^\"]+)\"', blk)
+print((dec.group(1) if dec else '') + '|' + (enc.group(1) if enc else ''))
+")
+                dec_key="${enc_pair%%|*}"
+                enc_key="${enc_pair##*|}"
+                if [ -z "$dec_key" ] || [ -z "$enc_key" ]; then
+                    echo -e "${C_RED} Ошибка генерации ключей VLESS Encryption (X25519) через xray vlessenc.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+
+                render_xray_ygg_exit_config "$exit_ygg_ip" "$y_xport" "$y_uuid" "$dec_key" "$out_mode" "/bbrv-stream"
+                if ! $XRAY_BIN run -test -c /etc/xray/config.json; then
+                    echo -e "${C_RED} Ошибка проверки /etc/xray/config.json.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                write_xray_service
+                safe_restart_systemd_service bobarev-xray.service
+
+                if command -v ufw &>/dev/null && LC_ALL=C ufw status | grep -qw "active"; then
+                    silent_run ufw allow "${y_port}/tcp" comment 'Yggdrasil TLS Peer'
+                    silent_run ufw allow in on ygg0 to any port "${y_xport}" proto tcp comment 'Xray over ygg0'
+                fi
+
+                local ext_ip4 ext_ip6 peer_host token_raw token_b64
+                ext_ip4=$(curl -4 -s --max-time 4 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
+                ext_ip6=$(curl -6 -s --max-time 4 https://api64.ipify.org 2>/dev/null || echo "")
+                peer_host="${ext_ip4:-$ext_ip6}"
+                token_raw="YGG|${peer_host}|${y_port}|${exit_ygg_ip}|${y_xport}|${y_uuid}|${enc_key}|${ext_ip6}"
+                token_b64=$(printf '%s' "$token_raw" | base64 | tr -d '\n')
+
+                cat << EOF > /etc/default/bobarev-cascade
+CASCADE_ROLE="foreign_ygg_exit"
+YGG_PORT="${y_port}"
+S2_YGG_IPV6="${exit_ygg_ip}"
+S2_YGG_XRAY_PORT="${y_xport}"
+S2_YGG_UUID="${y_uuid}"
+S2_YGG_ENC_KEY="${enc_key}"
+FOREIGN_EXIT_MODE="${out_mode}"
+VLESS_OUT_MODE="${out_mode}"
+YGG_TOKEN="${token_b64}"
+EOF
+                chmod 600 /etc/default/bobarev-cascade
+
+                echo -e "\n${C_GREEN} ✔ Зарубежный Exit-узел Yggdrasil + Xray X25519 готов!${C_RESET}"
+                echo -e "   Внешний IPv4 / IPv6  : ${C_BOLD}${ext_ip4:-нет}${C_RESET} / ${ext_ip6:-нет}"
+                echo -e "   Yggdrasil IPv6 (ygg0): ${C_BOLD}${exit_ygg_ip}${C_RESET}"
+                echo -e "   Порт Yggdrasil TLS   : ${C_BOLD}${y_port}/tcp${C_RESET}"
+                echo -e "   Внутренний Xray      : ${C_BOLD}[${exit_ygg_ip}]:${y_xport}${C_RESET} (Выход: ${out_mode})"
+                echo -e "\n${C_YELLOW} Скопируйте токен для Сервера 1 (Пункт 2):${C_RESET}"
+                echo -e "${C_WHITE}${token_b64}${C_RESET}\n"
+                pause_enter
+                ;;
+            2)
+                echo -e "${C_CYAN} === СЦЕНАРИЙ 2: ВХОДНОЙ УЗЕЛ (РФ VPS / ДОМАШНИЙ SBC -> YGGDRASIL TLS) ===${C_RESET}\n"
+                ensure_yggdrasil_installed || { pause_enter; continue; }
+                ensure_xray_installed_modern || { pause_enter; continue; }
+
+                local token_in="" s2_peer_ip="" y_port="9443" exit_ygg_ip="" y_xport="10444" s2_uuid="" enc_key=""
+                prompt_default "Вставьте токен Exit-узла (или оставьте пустым для ручного ввода):" "" token_in
+                [ "$MODULE_CANCELED" = true ] && continue
+                if [ -n "$token_in" ]; then
+                    local decoded
+                    decoded=$(printf '%s' "$token_in" | tr -d ' \n' | base64 -d 2>/dev/null || true)
+                    if [[ "$decoded" == YGG\|* ]]; then
+                        IFS='|' read -r _ s2_peer_ip y_port exit_ygg_ip y_xport s2_uuid enc_key _ <<< "$decoded"
+                        echo -e "${C_GREEN} ✔ Токен распознан: Exit=${s2_peer_ip}:${y_port}, ygg0=${exit_ygg_ip}${C_RESET}"
+                    else
+                        echo -e "${C_YELLOW} Токен не распознан — переходим к ручному вводу.${C_RESET}"
+                    fi
+                fi
+                if [ -z "$s2_peer_ip" ]; then
+                    prompt_default "Внешний IP выходного сервера (IPv4 или IPv6):" "" s2_peer_ip
+                    [ "$MODULE_CANCELED" = true ] || [ -z "$s2_peer_ip" ] && continue
+                    prompt_default "Порт Yggdrasil TLS на выходном сервере:" "9443" y_port
+                    prompt_default "Yggdrasil IPv6 выходного узла (2xx::/7):" "" exit_ygg_ip
+                    prompt_default "Внутренний порт Xray на выходном сервере:" "10444" y_xport
+                    prompt_default "Внутренний UUID с выходного сервера:" "" s2_uuid
+                    prompt_default "VLESS Encryption ключ (X25519) с выходного сервера:" "" enc_key
+                fi
+                s2_peer_ip=$(echo "$s2_peer_ip" | tr -d ' []')
+                exit_ygg_ip=$(echo "$exit_ygg_ip" | tr -d ' []')
+                local peer_uri_host="$s2_peer_ip"
+                [[ "$peer_uri_host" == *:* ]] && peer_uri_host="[${peer_uri_host}]"
+
+                if ! timeout 3 bash -c "</dev/tcp/${s2_peer_ip}/${y_port}" 2>/dev/null; then
+                    echo -e "${C_YELLOW} Предупреждение: ${s2_peer_ip}:${y_port} не ответил за 3с. Проверьте фаервол Exit-узла.${C_RESET}"
+                fi
+
+                ensure_or_init_global_vless_inbound_interactive "Входной клиентский VLESS-XHTTP (REALITY или Direct TLS)" || continue
+                load_global_vless_credentials || continue
+
+                local ygg_sni="${XRAY_SNI:-www.microsoft.com}"
+                if [ "${XRAY_SEC_MODE:-reality}" = "tls" ] || [ "${XRAY_REALITY_DEST:-}" = "TLS_DIRECT" ]; then
+                    echo -e "${C_BLUE} Режим входа: Direct TLS (Let's Encrypt) на домене ${C_BOLD}${ygg_sni}${C_RESET}"
+                else
+                    echo -e "${C_BLUE} Режим входа: VLESS-XHTTP REALITY (SNI: ${C_BOLD}${ygg_sni}${C_RESET})"
+                fi
+                prompt_default "SNI для маскировки пира Yggdrasil TLS:" "$ygg_sni" ygg_sni
+                [ "$MODULE_CANCELED" = true ] && continue
+
+                XRAY_UUID="$s2_uuid"
+                save_global_vless_credentials "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST" "${XRAY_SEC_MODE:-reality}"
+
+                init_yggdrasil_conf_json "false"
+                python3 - "/etc/yggdrasil/yggdrasil.conf" "tls://${peer_uri_host}:${y_port}?sni=${ygg_sni}" << 'PY_YGG_ENTRY_CONF'
+import json, sys
+p, peer_url = sys.argv[1], sys.argv[2]
+with open(p, "r", encoding="utf-8") as f:
+    d = json.load(f)
+d["Peers"] = [peer_url]
+d["Listen"] = []
+d["IfName"] = "ygg0"
+d["IfMTU"] = 1280
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(d, f, indent=2)
+PY_YGG_ENTRY_CONF
+                systemctl enable --now yggdrasil.service
+                systemctl restart yggdrasil.service
+
+                local adv_ts="false" nat66_ygg="false" ygg_dir_200="true"
+                if command -v tailscale &>/dev/null && tailscale status >/dev/null 2>&1; then
+                    if prompt_yn "Анонсировать подсеть Yggdrasil 200::/7 в Tailscale (для доступа с устройств без клиента)?" "true"; then
+                        adv_ts="true"
+                        nat66_ygg="true"
+                    fi
+                fi
+                apply_yggdrasil_net_nft "$nat66_ygg"
+                [ "$adv_ts" = "true" ] && tailscale_advertise_yggdrasil_route || true
+
+                render_xray_ygg_entry_config "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST" "$exit_ygg_ip" "$y_xport" "$enc_key" "$ygg_dir_200" "/bbrv-stream"
+                if ! $XRAY_BIN run -test -c /etc/xray/config.json; then
+                    echo -e "${C_RED} Ошибка проверки /etc/xray/config.json.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                write_xray_service
+                safe_restart_systemd_service bobarev-xray.service
+
+                if command -v ufw &>/dev/null && LC_ALL=C ufw status | grep -qw "active"; then
+                    silent_run ufw allow "${XRAY_PORT}/tcp" comment 'VLESS XHTTP Yggdrasil Entry'
+                fi
+
+                cat << EOF > /etc/default/bobarev-cascade
+CASCADE_ROLE="ru_ygg_entry"
+XRAY_PORT="${XRAY_PORT}"
+XRAY_SNI="${XRAY_SNI}"
+YGG_PEER_HOST="${s2_peer_ip}"
+YGG_PORT="${y_port}"
+S2_YGG_IPV6="${exit_ygg_ip}"
+S2_YGG_XRAY_PORT="${y_xport}"
+S2_YGG_UUID="${s2_uuid}"
+S2_YGG_ENC_KEY="${enc_key}"
+YGG_DIRECT_200="${ygg_dir_200}"
+VLESS_OUT_MODE="yggdrasil"
+EOF
+                chmod 600 /etc/default/bobarev-cascade
+
+                echo -e "\n${C_GREEN} ✔ Входной узел каскада Yggdrasil + Xray готов!${C_RESET}"
+                echo -e "${C_BLUE} Если это домашний одноплатник за роутером (статический IP): пробросьте TCP-порт ${C_BOLD}${XRAY_PORT}${C_RESET}${C_BLUE} на локальный IP этого устройства.${C_RESET}"
+                for _ in 1 2 3 4 5 6; do
+                    yggdrasilctl getPeers 2>/dev/null | grep -q "Up" && break
+                    sleep 1
+                done
+                yggdrasilctl getPeers 2>/dev/null || true
+                print_vless_shadowrocket_links
+                pause_enter
+                ;;
+            3)
+                echo -e "${C_CYAN} === СЦЕНАРИЙ 1: ОДИНОЧНЫЙ ШЛЮЗ YGGDRASIL (ygg0 + TAILSCALE 200::/7 + NAT66) ===${C_RESET}\n"
+                ensure_yggdrasil_installed || { pause_enter; continue; }
+                init_yggdrasil_conf_json "false"
+
+                local pub_peers_default="tls://193.107.20.145:7743,tls://94.130.203.208:7743,tls://45.147.200.202:1337"
+                local pub_peers_in=""
+                echo -e "${C_BLUE} Публичные пиры Yggdrasil можно указать через запятую (оставьте по умолчанию или введите свои):${C_RESET}"
+                prompt_default "Список Peers:" "$pub_peers_default" pub_peers_in
+                [ "$MODULE_CANCELED" = true ] && continue
+
+                python3 - "/etc/yggdrasil/yggdrasil.conf" "$pub_peers_in" << 'PY_YGG_GW_CONF'
+import json, sys
+p, raw = sys.argv[1], sys.argv[2]
+peers = [x.strip() for x in raw.split(",") if x.strip()]
+with open(p, "r", encoding="utf-8") as f:
+    d = json.load(f)
+d["Peers"] = peers
+d["IfName"] = "ygg0"
+d["IfMTU"] = 1280
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(d, f, indent=2)
+PY_YGG_GW_CONF
+                systemctl enable --now yggdrasil.service
+                systemctl restart yggdrasil.service
+                sleep 2
+
+                apply_yggdrasil_net_nft "true"
+                if command -v tailscale &>/dev/null && tailscale status >/dev/null 2>&1; then
+                    tailscale_advertise_yggdrasil_route || true
+                fi
+
+                if [ -s /etc/xray/config.json ]; then
+                    ensure_xray_200_direct_if_ygg || true
+                    if $XRAY_BIN run -test -c /etc/xray/config.json >/dev/null 2>&1; then
+                        safe_restart_systemd_service bobarev-xray.service
+                        echo -e "${C_GREEN} ✔ В активный Xray (/etc/xray/config.json) добавлено правило 200::/7 -> direct.${C_RESET}"
+                    fi
+                elif prompt_yn "Настроить на этом сервере также локальный/внешний VLESS-XHTTP (REALITY или Direct TLS)?" "false"; then
+                    setup_standalone_vless_unified || true
+                fi
+
+                if [ ! -f /etc/default/bobarev-cascade ]; then
+                    cat << 'EOF' > /etc/default/bobarev-cascade
+CASCADE_ROLE="ygg_gateway"
+EOF
+                    chmod 600 /etc/default/bobarev-cascade
+                fi
+
+                local my_ygg
+                my_ygg=$(get_yggdrasil_ipv6)
+                echo -e "\n${C_GREEN} ✔ Одиночный шлюз Yggdrasil готов!${C_RESET}"
+                echo -e "   Ваш адрес ygg0 (200::/7): ${C_BOLD}${my_ygg:-не определён}${C_RESET}"
+                echo -e "   NAT66 + TCPMSS 1220     : ${C_GREEN}активны (bobarev-ygg-net.service)${C_RESET}"
+                yggdrasilctl getPeers 2>/dev/null || true
+                pause_enter
+                ;;
+            4)
+                if [ -f /etc/default/bobarev-cascade ]; then
+                    # shellcheck disable=SC1091
+                    source /etc/default/bobarev-cascade
+                    if [ "${CASCADE_ROLE:-}" = "foreign_ygg_exit" ] && [ -n "${YGG_TOKEN:-}" ]; then
+                        echo -e "${C_CYAN} Токен Exit-узла Yggdrasil:${C_RESET}\n${C_WHITE}${YGG_TOKEN}${C_RESET}\n"
+                    fi
+                fi
+                if load_global_vless_credentials 2>/dev/null; then
+                    print_vless_shadowrocket_links
+                else
+                    echo -e "${C_YELLOW} Глобальный профиль VLESS-XHTTP еще не создан.${C_RESET}"
+                fi
+                pause_enter
+                ;;
+            5)
+                if [ ! -f /etc/default/bobarev-cascade ]; then
+                    echo -e "${C_YELLOW} Файл /etc/default/bobarev-cascade не найден.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                # shellcheck disable=SC1091
+                source /etc/default/bobarev-cascade
+                if [ "${CASCADE_ROLE:-}" != "foreign_ygg_exit" ]; then
+                    echo -e "${C_YELLOW} Переключение выхода доступно только на Сервере 2 (foreign_ygg_exit).${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                local new_out="masque"
+                [ "${FOREIGN_EXIT_MODE:-direct}" = "masque" ] && new_out="direct"
+                if [ "$new_out" = "masque" ]; then
+                    ensure_usque_installed_and_running || { pause_enter; continue; }
+                fi
+                local dec_key
+                dec_key=$(python3 -c "import json; print(json.load(open('/etc/xray/config.json'))['inbounds'][0]['settings']['decryption'])" 2>/dev/null || true)
+                if [ -z "$dec_key" ]; then
+                    echo -e "${C_RED} Не удалось прочитать ключ decryption из /etc/xray/config.json.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                render_xray_ygg_exit_config "$S2_YGG_IPV6" "${S2_YGG_XRAY_PORT:-10444}" "$S2_YGG_UUID" "$dec_key" "$new_out" "/bbrv-stream"
+                $XRAY_BIN run -test -c /etc/xray/config.json && safe_restart_systemd_service bobarev-xray.service
+                sed -i "s/^FOREIGN_EXIT_MODE=.*/FOREIGN_EXIT_MODE=\"${new_out}\"/" /etc/default/bobarev-cascade
+                sed -i "s/^VLESS_OUT_MODE=.*/VLESS_OUT_MODE=\"${new_out}\"/" /etc/default/bobarev-cascade
+                echo -e "${C_GREEN} ✔ Выход Сервера 2 переключен на: ${C_BOLD}${new_out}${C_RESET}"
+                pause_enter
+                ;;
+            6)
+                echo -e "${C_CYAN} === ДИАГНОСТИКА YGGDRASIL И XRAY ===${C_RESET}\n"
+                ip -br -6 addr show dev ygg0 2>/dev/null || echo "Интерфейс ygg0 не поднят."
+                echo ""
+                yggdrasilctl getSelf 2>/dev/null || echo "yggdrasilctl getSelf недоступен."
+                echo ""
+                yggdrasilctl getPeers 2>/dev/null || echo "yggdrasilctl getPeers недоступен."
+                echo ""
+                nft list table ip6 bobarev_ygg_opt 2>/dev/null || echo "Таблица nft ip6 bobarev_ygg_opt не активна."
+                echo ""
+                systemctl status yggdrasil.service bobarev-ygg-net.service bobarev-xray.service --no-pager 2>&1 | head -n 45 || true
+                pause_enter
+                ;;
+            7)
+                if prompt_yn "Остановить службы Yggdrasil (yggdrasil, bobarev-ygg-net) и очистить правила nft?" "false"; then
+                    systemctl disable --now yggdrasil.service 2>/dev/null || true
+                    remove_yggdrasil_net_nft
+                    echo -e "${C_GREEN} ✔ Службы Yggdrasil и NAT66/MSS отключены.${C_RESET}"
+                fi
+                pause_enter
+                ;;
+        esac
+    done
+}
+
 menu_connections_proxies() {
     while true; do
         MODULE_CANCELED=false
         local sub_choice=""
-        if ! smart_menu "🌍 ПРОКСИ, VPN И КАСКАДЫ (VLESS-XHTTP)" "Выберите топологию (без остановки активных сервисов и Tailscale):" 19 "$WT_WIDTH" 7 sub_choice \
+        if ! smart_menu "🌍 ПРОКСИ, VPN И КАСКАДЫ (VLESS-XHTTP)" "Выберите топологию (без остановки активных сервисов и Tailscale):" 20 "$WT_WIDTH" 8 sub_choice \
             "1" "Автономный сервер: VLESS-XHTTP (Чистый IP / MASQUE / WG)" \
             "2" "Каскад: VLESS-XHTTP + Finalmask (+ MASQUE)" \
             "3" "Каскад: VLESS-XHTTP + Hysteria 2 QUIC (+ MASQUE)" \
             "4" "Каскад / Шлюз: VLESS-XHTTP + Tailscale / Mullvad" \
             "5" "Зарубежный VPS за Cloudflare CDN: VLESS (WS / XHTTP) + TLS" \
             "6" "Резервный L3-VPN: AmneziaWG 3.1 (HeaderKey + RandomTrailers)" \
+            "7" "Каскад / Шлюз: VLESS-XHTTP + Yggdrasil (TLS + 200::/7)" \
             "0" "⬅ Назад"; then
             return 0
         fi
@@ -14399,6 +15378,7 @@ menu_connections_proxies() {
             4) manage_cascade_naive_ts_warp || true ;;
             5) manage_cloudflare_cdn_vless_menu || true ;;
             6) manage_amneziawg_31_menu || true ;;
+            7) manage_cascade_yggdrasil_menu || true ;;
         esac
     done
 }

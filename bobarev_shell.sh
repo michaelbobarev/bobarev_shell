@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.55 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.58 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.55"
+SCRIPT_VERSION="3.20.58"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -449,12 +449,47 @@ select_and_apply_routed_interfaces() {
     return 0
 }
 
+# Restore ts-postrouting/ts-forward jumps if ufw reload flushed them
+# Keep 100.64.0.0/10 -> table 52 above priority 100 policy rules
+ensure_tailscale_cgnat_rule() {
+    while ip -4 rule del to 100.64.0.0/10 lookup 52 priority 95 2>/dev/null; do :; done
+    ip -4 rule add to 100.64.0.0/10 lookup 52 priority 95 2>/dev/null || true
+    cat << 'RULE_EOF' > /etc/systemd/system/bobarev-ts-cgnat-rule.service
+[Unit]
+Description=Tailscale CGNAT table 52 priority 95 rule
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'ip -4 rule del to 100.64.0.0/10 lookup 52 priority 95 2>/dev/null || true; ip -4 rule add to 100.64.0.0/10 lookup 52 priority 95'
+
+[Install]
+WantedBy=multi-user.target
+RULE_EOF
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable bobarev-ts-cgnat-rule.service >/dev/null 2>&1 || true
+}
+
+ensure_tailscale_nat_jumps() {
+    command -v tailscale &>/dev/null || return 0
+    systemctl is-active --quiet tailscaled 2>/dev/null || return 0
+    [ "$(get_tailscale_netfilter_mode)" = "on" ] || return 0
+    if ! iptables -t nat -S POSTROUTING 2>/dev/null | grep -q -- "-j ts-postrouting"; then
+        silent_run systemctl restart tailscaled
+    elif ! iptables -S FORWARD 2>/dev/null | grep -q -- "-j ts-forward"; then
+        silent_run systemctl restart tailscaled
+    fi
+}
+
 flush_and_reload_nat() {
     local wan_dev=$(get_wan_if)
     # Preserve foreign NAT chains.
     :
     if command -v ufw &>/dev/null && LC_ALL=C ufw status | grep -qw "active"; then
         silent_run ufw reload
+        ensure_tailscale_nat_jumps
     fi
     if [ -n "$wan_dev" ]; then
         local fwd_pol=$(grep -E "^DEFAULT_FORWARD_POLICY=" /etc/default/ufw 2>/dev/null | cut -d= -f2 | tr -d '"' || echo "DROP")
@@ -9822,7 +9857,7 @@ mod_tailscale() {
                                     local dev_cnt="" prio_choice=""
                                     if smart_menu "Устройства в домашней сети" "Сколько устройств одновременно анонсируют ${r_prefix}.0/24?" 15 $WT_WIDTH 5 "dev_cnt" \
                                     "1" " 1 устройство (только этот сервер — обычный /24)" \
-                                    "2" " 2 устройства (например, этот сервер + Apple TV)" \
+                                    "2" " 2 устройства (иерархия /25 -> /24)" \
                                     "3" " 3 устройства (иерархия /26 -> /25 -> /24)" \
                                     "4" " 4 устройства (иерархия /27 -> /26 -> /25 -> /24)" \
                                     "0" " ⬅ Отмена"; then
@@ -9839,7 +9874,7 @@ mod_tailscale() {
                                                 if (( p == 1 )); then
                                                     p_lbl=" Приоритет 1 (Основной — /${p_cidr}, ${p_cnt} подсет.)"
                                                 elif (( p == dev_cnt )); then
-                                                    p_lbl=" Приоритет ${p} (Последний резерв / Apple TV — /24)"
+                                                    p_lbl=" Приоритет ${p} (Последний резерв — /24)"
                                                 else
                                                     p_lbl=" Приоритет ${p} (Резерв $((p - 1)) — /${p_cidr}, ${p_cnt} подсет.)"
                                                 fi
@@ -9872,11 +9907,15 @@ mod_tailscale() {
                                 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
                                 sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
                                 disable_ufw_strict_rpfilter
+                                ensure_tailscale_cgnat_rule
                                 silent_run tailscale set --advertise-routes="$r_input" --snat-subnet-routes=true $acc_flag
                                 if command -v ufw &>/dev/null; then
                                     silent_run ufw route allow in on tailscale0 comment "Tailscale subnet in"
                                     silent_run ufw route allow out on tailscale0 comment "Tailscale subnet out"
-                                    LC_ALL=C ufw status | grep -qw "active" && silent_run ufw reload
+                                    if LC_ALL=C ufw status | grep -qw "active"; then
+                                        silent_run ufw reload
+                                        ensure_tailscale_nat_jumps
+                                    fi
                                 else
                                     iptables -C FORWARD -i tailscale0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i tailscale0 -j ACCEPT 2>/dev/null || true
                                     iptables -C FORWARD -o tailscale0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o tailscale0 -j ACCEPT 2>/dev/null || true
@@ -12529,6 +12568,10 @@ for i in "${!LANS[@]}"; do
  ip -4 rule add pref "$((5100+i))" iif "${LANS[i]}" lookup "$((199+i))"
  ip -4 route get 1.1.1.1 from "${STARTS[i]}" iif "${LANS[i]}"
 done
+if ip link show tailscale0 >/dev/null 2>&1; then
+ while ip -4 rule del to 100.64.0.0/10 lookup 52 priority 95 2>/dev/null; do :; done
+ ip -4 rule add to 100.64.0.0/10 lookup 52 priority 95 2>/dev/null || true
+fi
 if ! /usr/local/sbin/bobarev-router-performance; then
  echo 'ВНИМАНИЕ: профиль производительности применён частично; основная маршрутизация настроена.' >&2
 fi

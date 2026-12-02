@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.60 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.61 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.60"
+SCRIPT_VERSION="3.20.61"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -607,6 +607,15 @@ audit_and_clean_stale_tunnel_processes() {
 
         if [ -n "$allowed_cmdline_regex" ] && [[ "$cmdline" =~ $allowed_cmdline_regex ]]; then
             continue
+        fi
+
+        # Не трогаем nginx, если он обслуживает активный локальный Self-steal SNI (127.0.0.1:8443)
+        if [ "$comm" = "nginx" ]; then
+            local active_dest=""
+            [ -f "$GLOBAL_VLESS_ENV" ] && active_dest=$(awk -F'=' '/^XRAY_REALITY_DEST=/{gsub(/"/, "", $2); print $2; exit}' "$GLOBAL_VLESS_ENV" 2>/dev/null || true)
+            if [[ "$active_dest" == 127.0.0.1:* ]] || [ -s /etc/nginx/conf.d/xray-selfsteal.conf ]; then
+                continue
+            fi
         fi
 
         unit=""
@@ -1555,7 +1564,15 @@ if [ "${CASCADE_ROLE:-}" = "ru_entry" ]; then
     ip rule add fwmark 0x80000/0xff0000 lookup main priority 97 2>/dev/null || true
     while ip -6 rule del fwmark 0x80000/0xff0000 lookup main priority 97 2>/dev/null; do :; done
     ip -6 rule add fwmark 0x80000/0xff0000 lookup main priority 97 2>/dev/null || true
-    if [ -n "$PUB_IP" ]; then
+    LOCAL_WAN_IP=""
+    if [ -n "$WAN_IF" ]; then
+        LOCAL_WAN_IP=$(ip -4 -o addr show dev "$WAN_IF" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 | tr -d '[:space:]' || true)
+    fi
+    if [ -n "$LOCAL_WAN_IP" ]; then
+        while ip rule del from "$LOCAL_WAN_IP" lookup main priority 99 2>/dev/null; do :; done
+        ip rule add from "$LOCAL_WAN_IP" lookup main priority 99 2>/dev/null || true
+    fi
+    if [ -n "$PUB_IP" ] && [ "$PUB_IP" != "$LOCAL_WAN_IP" ]; then
         while ip rule del from "$PUB_IP" lookup main priority 100 2>/dev/null; do :; done
         ip rule add from "$PUB_IP" lookup main priority 100 2>/dev/null || true
     fi

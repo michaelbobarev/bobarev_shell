@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.58 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.59 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.58"
+SCRIPT_VERSION="3.20.59"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -457,13 +457,13 @@ ensure_tailscale_cgnat_rule() {
     cat << 'RULE_EOF' > /etc/systemd/system/bobarev-ts-cgnat-rule.service
 [Unit]
 Description=Tailscale CGNAT table 52 priority 95 rule
-After=network-online.target tailscaled.service
+After=network-online.target tailscaled.service bobarev-router.service bobarev-router-v2.service bobarev-cascade-ru.service bobarev-tailscale-exit-restore.service NetworkManager.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'ip -4 rule del to 100.64.0.0/10 lookup 52 priority 95 2>/dev/null || true; ip -4 rule add to 100.64.0.0/10 lookup 52 priority 95'
+ExecStart=/bin/sh -c 'for _ in 1 2 3 4 5 6 7 8 9 10; do /sbin/ip -4 rule show | grep -q "lookup 52" && break; sleep 1; done; sleep 2; /sbin/ip -4 rule del to 100.64.0.0/10 lookup 52 priority 95 2>/dev/null || true; /sbin/ip -4 rule add to 100.64.0.0/10 lookup 52 priority 95'
 
 [Install]
 WantedBy=multi-user.target

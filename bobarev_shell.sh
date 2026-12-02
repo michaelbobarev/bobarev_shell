@@ -14534,7 +14534,7 @@ ensure_yggdrasil_installed() {
     cat << 'EOF' > /etc/apt/sources.list.d/yggdrasil.list
 deb [signed-by=/usr/local/apt-keys/yggdrasil-keyring.gpg] http://neilalexander.s3.dualstack.eu-west-2.amazonaws.com/deb/ debian yggdrasil
 EOF
-    apt-get update -qq
+    apt-get update -qq || true
     apt-get install -y -qq yggdrasil
 }
 
@@ -15000,7 +15000,7 @@ manage_cascade_yggdrasil_menu() {
             1)
                 echo -e "${C_CYAN} === СЦЕНАРИЙ 2: ЗАРУБЕЖНЫЙ ВЫХОДНОЙ УЗЕЛ (YGGDRASIL TLS + XRAY X25519) ===${C_RESET}\n"
                 ensure_yggdrasil_installed || { pause_enter; continue; }
-                ensure_xray_installed_modern || { pause_enter; continue; }
+                ensure_xray_installed || { pause_enter; continue; }
 
                 local y_port="9443" y_xport="10444" regen_y="false"
                 prompt_default "1/3. Внешний порт пиринга Yggdrasil TLS:" "9443" y_port
@@ -15040,7 +15040,7 @@ PY_YGG_EXIT_CONF
 
                 local out_mode="direct"
                 if prompt_yn "3/3. Направить трафик Сервера 2 через Cloudflare MASQUE (usque)?" "false"; then
-                    if ensure_usque_installed_and_running; then
+                    if install_and_setup_usque "l4-socks"; then
                         out_mode="masque"
                     else
                         echo -e "${C_YELLOW} Usque не настроен — используется прямой выход (Direct).${C_RESET}"
@@ -15113,7 +15113,7 @@ EOF
             2)
                 echo -e "${C_CYAN} === СЦЕНАРИЙ 2: ВХОДНОЙ УЗЕЛ (РФ VPS / ДОМАШНИЙ SBC -> YGGDRASIL TLS) ===${C_RESET}\n"
                 ensure_yggdrasil_installed || { pause_enter; continue; }
-                ensure_xray_installed_modern || { pause_enter; continue; }
+                ensure_xray_installed || { pause_enter; continue; }
 
                 local token_in="" s2_peer_ip="" y_port="9443" exit_ygg_ip="" y_xport="10444" s2_uuid="" enc_key=""
                 prompt_default "Вставьте токен Exit-узла (или оставьте пустым для ручного ввода):" "" token_in
@@ -15159,7 +15159,7 @@ EOF
                 [ "$MODULE_CANCELED" = true ] && continue
 
                 XRAY_UUID="$s2_uuid"
-                save_global_vless_credentials "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST" "${XRAY_SEC_MODE:-reality}"
+                save_global_vless_credentials "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_REALITY_DEST" "$XRAY_XHTTP_PATH" "${XRAY_SEC_MODE:-reality}"
 
                 init_yggdrasil_conf_json "false"
                 python3 - "/etc/yggdrasil/yggdrasil.conf" "tls://${peer_uri_host}:${y_port}?sni=${ygg_sni}" << 'PY_YGG_ENTRY_CONF'
@@ -15313,7 +15313,7 @@ EOF
                 local new_out="masque"
                 [ "${FOREIGN_EXIT_MODE:-direct}" = "masque" ] && new_out="direct"
                 if [ "$new_out" = "masque" ]; then
-                    ensure_usque_installed_and_running || { pause_enter; continue; }
+                    install_and_setup_usque "l4-socks" || { pause_enter; continue; }
                 fi
                 local dec_key
                 dec_key=$(python3 -c "import json; print(json.load(open('/etc/xray/config.json'))['inbounds'][0]['settings']['decryption'])" 2>/dev/null || true)

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.59 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.60 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.59"
+SCRIPT_VERSION="3.20.60"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -771,6 +771,13 @@ load_global_vless_credentials() {
         XRAY_SNI="${XRAY_SNI:-www.microsoft.com}"
         XRAY_REALITY_DEST="${XRAY_REALITY_DEST:-${XRAY_SNI}:443}"
         XRAY_XHTTP_PATH="${XRAY_XHTTP_PATH:-/xhttp-stream}"
+        if [ -z "${XRAY_SEC_MODE:-}" ]; then
+            if [ "$XRAY_REALITY_DEST" = "TLS_DIRECT" ]; then
+                XRAY_SEC_MODE="tls"
+            else
+                XRAY_SEC_MODE="reality"
+            fi
+        fi
         GEN_X_PORT="$XRAY_PORT"
         GEN_X_UUID="$XRAY_UUID"
         GEN_X_PRIV="$XRAY_PRIV"
@@ -779,8 +786,9 @@ load_global_vless_credentials() {
         GEN_X_SNI="$XRAY_SNI"
         GEN_X_DEST="$XRAY_REALITY_DEST"
         GEN_X_PATH="$XRAY_XHTTP_PATH"
+        GEN_X_SEC_MODE="$XRAY_SEC_MODE"
         if [ ! -f "$GLOBAL_VLESS_ENV" ]; then
-            save_global_vless_credentials "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_REALITY_DEST" "$XRAY_XHTTP_PATH"
+            save_global_vless_credentials "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_REALITY_DEST" "$XRAY_XHTTP_PATH" "$XRAY_SEC_MODE"
         fi
         return 0
     fi
@@ -796,7 +804,9 @@ save_global_vless_credentials() {
     local p_sni="${6:-www.microsoft.com}"
     local p_dest="${7:-${p_sni}:443}"
     local p_path="${8:-/xhttp-stream}"
+    local p_sec="${9:-${XRAY_SEC_MODE:-reality}}"
     [[ "$p_path" != /* ]] && p_path="/${p_path}"
+    [ "$p_dest" = "TLS_DIRECT" ] && p_sec="tls"
 
     mkdir -p /etc/xray /etc/default
     cat << EOF > "$GLOBAL_VLESS_ENV"
@@ -808,6 +818,7 @@ XRAY_SHORT_ID="${p_sid}"
 XRAY_SNI="${p_sni}"
 XRAY_REALITY_DEST="${p_dest}"
 XRAY_XHTTP_PATH="${p_path}"
+XRAY_SEC_MODE="${p_sec}"
 EOF
     chmod 600 "$GLOBAL_VLESS_ENV"
 
@@ -819,6 +830,7 @@ EOF
     XRAY_SNI="$p_sni"
     XRAY_REALITY_DEST="$p_dest"
     XRAY_XHTTP_PATH="$p_path"
+    XRAY_SEC_MODE="$p_sec"
     GEN_X_PORT="$p_port"
     GEN_X_UUID="$p_uuid"
     GEN_X_PRIV="$p_priv"
@@ -827,9 +839,10 @@ EOF
     GEN_X_SNI="$p_sni"
     GEN_X_DEST="$p_dest"
     GEN_X_PATH="$p_path"
+    GEN_X_SEC_MODE="$p_sec"
 
     if [ -f /etc/default/bobarev-cascade ]; then
-        sed -i '/^XRAY_PORT=/d;/^XRAY_UUID=/d;/^XRAY_PRIV=/d;/^XRAY_PUB=/d;/^XRAY_SHORT_ID=/d;/^XRAY_SNI=/d;/^XRAY_REALITY_DEST=/d;/^XRAY_XHTTP_PATH=/d;/^MULLVAD_VLESS_PORT=/d' /etc/default/bobarev-cascade 2>/dev/null || true
+        sed -i '/^XRAY_PORT=/d;/^XRAY_UUID=/d;/^XRAY_PRIV=/d;/^XRAY_PUB=/d;/^XRAY_SHORT_ID=/d;/^XRAY_SNI=/d;/^XRAY_REALITY_DEST=/d;/^XRAY_XHTTP_PATH=/d;/^XRAY_SEC_MODE=/d;/^MULLVAD_VLESS_PORT=/d' /etc/default/bobarev-cascade 2>/dev/null || true
         {
             printf 'XRAY_PORT="%s"\n' "$p_port"
             printf 'XRAY_UUID="%s"\n' "$p_uuid"
@@ -839,6 +852,7 @@ EOF
             printf 'XRAY_SNI="%s"\n' "$p_sni"
             printf 'XRAY_REALITY_DEST="%s"\n' "$p_dest"
             printf 'XRAY_XHTTP_PATH="%s"\n' "$p_path"
+            printf 'XRAY_SEC_MODE="%s"\n' "$p_sec"
         } >> /etc/default/bobarev-cascade
         chmod 600 /etc/default/bobarev-cascade
     fi
@@ -873,14 +887,15 @@ ensure_or_init_global_vless_inbound_interactive() {
         return 1
     fi
 
-    local x_sni="www.microsoft.com" x_dest=""
+    local x_sni="www.microsoft.com" x_dest="" x_sec="reality"
     select_reality_sni_and_dest_interactive "$x_sni" || return 1
     x_sni="$SELECT_SNI_RESULT"
     x_dest="$SELECT_DEST_RESULT"
+    x_sec="${SELECT_SEC_MODE_RESULT:-reality}"
 
     generate_xray_reality_credentials || return 1
-    save_global_vless_credentials "$x_port" "$GEN_X_UUID" "$GEN_X_PRIV" "$GEN_X_PUB" "$GEN_X_SHORT_ID" "$x_sni" "$x_dest" "$GEN_X_PATH"
-    echo -e "${C_GREEN} ✔ Создана глобальная учетная запись VLESS-XHTTP (порт ${XRAY_PORT}/tcp, SNI: ${XRAY_SNI}) для всех режимов сервера!${C_RESET}"
+    save_global_vless_credentials "$x_port" "$GEN_X_UUID" "$GEN_X_PRIV" "$GEN_X_PUB" "$GEN_X_SHORT_ID" "$x_sni" "$x_dest" "$GEN_X_PATH" "$x_sec"
+    echo -e "${C_GREEN} ✔ Создана глобальная учетная запись VLESS-XHTTP (порт ${XRAY_PORT}/tcp, режим: ${XRAY_SEC_MODE^^}, SNI: ${XRAY_SNI}) для всех режимов сервера!${C_RESET}"
     return 0
 }
 
@@ -966,6 +981,7 @@ rotate_vless_credentials_interactive() {
         select_reality_sni_and_dest_interactive "$cur_sni" || return 0
         new_sni="$SELECT_SNI_RESULT"
         new_dest="$SELECT_DEST_RESULT"
+        XRAY_SEC_MODE="${SELECT_SEC_MODE_RESULT:-${XRAY_SEC_MODE:-reality}}"
 
         prompt_default "3/3. Путь XHTTP (начинается с /):" "$cur_path" new_path
         [ "$MODULE_CANCELED" = true ] && return 0
@@ -988,9 +1004,9 @@ rotate_vless_credentials_interactive() {
 
     if [ "$regen_keys" = true ]; then
         generate_xray_reality_credentials || return 1
-        save_global_vless_credentials "$new_port" "$GEN_X_UUID" "$GEN_X_PRIV" "$GEN_X_PUB" "$GEN_X_SHORT_ID" "$new_sni" "$new_dest" "$new_path"
+        save_global_vless_credentials "$new_port" "$GEN_X_UUID" "$GEN_X_PRIV" "$GEN_X_PUB" "$GEN_X_SHORT_ID" "$new_sni" "$new_dest" "$new_path" "${XRAY_SEC_MODE:-reality}"
     else
-        save_global_vless_credentials "$new_port" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$new_sni" "$new_dest" "$new_path"
+        save_global_vless_credentials "$new_port" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$new_sni" "$new_dest" "$new_path" "${XRAY_SEC_MODE:-reality}"
     fi
 
     apply_global_vless_to_active_xray || true
@@ -1209,6 +1225,26 @@ TUNE_EOF
     fi
 }
 
+is_private_or_cgnat_ipv4() {
+    local ip="$1"
+    [[ "$ip" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.|127\.) ]]
+}
+
+get_wan_public_ipv4() {
+    local wan_dev ip4 ext_ip=""
+    wan_dev=$(get_wan_if)
+    ip4=$(ip -4 -o addr show dev "${wan_dev:-eth0}" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 | tr -d '[:space:]' || true)
+    if [ -z "$ip4" ] || is_private_or_cgnat_ipv4 "$ip4"; then
+        ext_ip=$(curl -4 -fsS --max-time 4 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | awk -F= '/^ip=/{print $2; exit}' | tr -d '[:space:]' || true)
+        [ -z "$ext_ip" ] && ext_ip=$(curl -4 -fsS --max-time 4 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)
+        [ -z "$ext_ip" ] && ext_ip=$(curl -4 -fsS --max-time 4 https://ip.gs 2>/dev/null | tr -d '[:space:]' || true)
+        if [[ "$ext_ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && ! is_private_or_cgnat_ipv4 "$ext_ip"; then
+            ip4="$ext_ip"
+        fi
+    fi
+    printf '%s' "$ip4"
+}
+
 get_wan_global_ipv6() {
     local wan_dev
     wan_dev=$(get_wan_if)
@@ -1233,9 +1269,11 @@ print_vless_shadowrocket_links() {
         return 0
     fi
 
-    local wan_dev pub_ip4 pub_ip6
-    wan_dev=$(get_wan_if)
-    pub_ip4="${SERVER_PUB_IP:-$(ip -4 -o addr show dev "${wan_dev:-eth0}" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)}"
+    local pub_ip4 pub_ip6
+    pub_ip4="${SERVER_PUB_IP:-}"
+    if [ -z "$pub_ip4" ] || is_private_or_cgnat_ipv4 "$pub_ip4"; then
+        pub_ip4=$(get_wan_public_ipv4)
+    fi
     pub_ip6="${SERVER_PUB_IPV6:-$(get_wan_global_ipv6)}"
 
     local x_port="${XRAY_PORT:-443}"
@@ -1243,43 +1281,73 @@ print_vless_shadowrocket_links() {
     local x_pub="${XRAY_PUB:-}"
     local x_sid="${XRAY_SHORT_ID:-}"
     local x_sni="${XRAY_SNI:-www.microsoft.com}"
+    local x_sec="${XRAY_SEC_MODE:-reality}"
+    [ "${XRAY_REALITY_DEST:-}" = "TLS_DIRECT" ] && x_sec="tls"
     local x_path="${XRAY_XHTTP_PATH:-/xhttp-stream}"
     [[ "$x_path" != /* ]] && x_path="/${x_path}"
     local encoded_path="%2F${x_path#/}"
     local hname
     hname=$(hostname -s 2>/dev/null || echo "VPS")
 
-    echo -e "\n${C_CYAN} === ССЫЛКИ, РУЧНЫЕ ПАРАМЕТРЫ И QR-КОДЫ VLESS-XHTTP (SHADOWROCKET / STREISAND / V2BOX / HAPP) ===${C_RESET}"
-    echo -e " Сервер (WAN):         IPv4: ${C_GREEN}${pub_ip4:-нет}${C_RESET} | IPv6: ${C_CYAN}${pub_ip6:-не назначен}${C_RESET}"
+    local connect_addr="${pub_ip4:-$pub_ip6}"
+    if [ "$x_sec" = "tls" ] && [ -n "$x_sni" ] && [ "$x_sni" != "www.microsoft.com" ]; then
+        connect_addr="$x_sni"
+    fi
 
-    if [ -n "$x_uuid" ] && [ -n "$x_pub" ]; then
+    echo -e "\n${C_CYAN} === ССЫЛКИ, РУЧНЫЕ ПАРАМЕТРЫ И QR-КОДЫ VLESS-XHTTP (SHADOWROCKET / STREISAND / V2BOX / HAPP) ===${C_RESET}"
+    echo -e " Сервер (WAN):         IPv4: ${C_GREEN}${pub_ip4:-нет}${C_RESET} | IPv6: ${C_CYAN}${pub_ip6:-не назначен}${C_RESET}${x_sec:+ | Режим: ${C_BOLD}${x_sec^^}${C_RESET}}"
+
+    if [ -n "$x_uuid" ] && { [ -n "$x_pub" ] || [ "$x_sec" = "tls" ]; }; then
         local frag_params="fragment=40-60,30-50,tlshello&fragmentPackets=tlshello&fragmentLength=40-60&fragmentInterval=30-50"
         local fm_encoded="%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2240-60%22%2C%22delay%22%3A%2230-50%22%7D%7D%5D%7D"
         local xhttp_auto_v4="" xhttp_fast_v4="" xhttp_packet_v4="" xhttp_auto_v6=""
-        if [ -n "$pub_ip4" ]; then
-            xhttp_auto_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=none&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-StreamOne"
-            xhttp_fast_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=none&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-FastDirect"
-            xhttp_packet_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=none&security=reality&sni=${x_sni}&fp=firefox&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=packet-up&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-PacketUp"
-        fi
-        if [ -n "$pub_ip6" ]; then
-            xhttp_auto_v6="vless://${x_uuid}@[${pub_ip6}]:${x_port}?encryption=none&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-IPv6"
+        if [ "$x_sec" = "tls" ]; then
+            xhttp_auto_v4="vless://${x_uuid}@${connect_addr}:${x_port}?encryption=none&security=tls&sni=${x_sni}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-TLS"
+            if [ -n "$pub_ip4" ]; then
+                xhttp_fast_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=none&security=tls&sni=${x_sni}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-TLS-DirectIP"
+            fi
+            xhttp_packet_v4="vless://${x_uuid}@${connect_addr}:${x_port}?encryption=none&security=tls&sni=${x_sni}&fp=firefox&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=packet-up#${hname}-XHTTP-TLS-PacketUp"
+        else
+            if [ -n "$pub_ip4" ]; then
+                xhttp_auto_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=none&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-StreamOne"
+                xhttp_fast_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=none&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-FastDirect"
+                xhttp_packet_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=none&security=reality&sni=${x_sni}&fp=firefox&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=packet-up&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-PacketUp"
+            fi
+            if [ -n "$pub_ip6" ]; then
+                xhttp_auto_v6="vless://${x_uuid}@[${pub_ip6}]:${x_port}?encryption=none&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-IPv6"
+            fi
         fi
 
-        echo -e "\n ${C_BOLD}Параметры VLESS-XHTTP (SplitHTTP + REALITY + TLS Fragment) для ручного ввода:${C_RESET}"
-        echo -e "   • Тип (Type):         ${C_GREEN}VLESS${C_RESET}"
-        echo -e "   • Адрес (Address):    ${C_GREEN}${pub_ip4:-$pub_ip6}${C_RESET}"
-        echo -e "   • Порт (Port):        ${C_GREEN}${x_port}${C_RESET}"
-        echo -e "   • UUID:               ${C_GREEN}${x_uuid}${C_RESET}"
-        echo -e "   • Транспорт (Network): ${C_GREEN}xhttp (SplitHTTP)${C_RESET}"
-        echo -e "   • Путь (Path):        ${C_GREEN}${x_path}${C_RESET}"
-        echo -e "   • Режим (XHTTP Mode): ${C_GREEN}stream-one${C_RESET} (полнодуплексный поток; НЕ ставьте auto при включенном Fragment!)"
-        echo -e "   • Flow (Поток):       ${C_GREEN}none / пусто (остальные поля XHTTP остаются серыми по умолчанию)${C_RESET}"
-        echo -e "   • TLS / REALITY:      ${C_GREEN}Вкл (REALITY)${C_RESET}"
-        echo -e "   • SNI (Peer):         ${C_GREEN}${x_sni}${C_RESET}"
-        echo -e "   • Public Key (pbk):   ${C_GREEN}${x_pub}${C_RESET}"
-        echo -e "   • ShortId (sid):      ${C_GREEN}${x_sid}${C_RESET}"
-        echo -e "   • Fingerprint (fp):   ${C_GREEN}chrome${C_RESET} (или ${C_YELLOW}firefox${C_RESET})"
-        echo -e "   • Fragment (Клиент):  ${C_GREEN}Length: 40-60 | Interval: 30-50 | Packets: tlshello${C_RESET} (для российского входного VPS можно отключить — ссылка №2 FastDirect)"
+        if [ "$x_sec" = "tls" ]; then
+            echo -e "\n ${C_BOLD}Параметры VLESS-XHTTP (Прямой TLS + Let's Encrypt на свой домен) для ручного ввода:${C_RESET}"
+            echo -e "   • Тип (Type):         ${C_GREEN}VLESS${C_RESET}"
+            echo -e "   • Адрес (Address):    ${C_GREEN}${connect_addr}${C_RESET}"
+            echo -e "   • Порт (Port):        ${C_GREEN}${x_port}${C_RESET}"
+            echo -e "   • UUID:               ${C_GREEN}${x_uuid}${C_RESET}"
+            echo -e "   • Транспорт (Network): ${C_GREEN}xhttp (SplitHTTP)${C_RESET}"
+            echo -e "   • Путь (Path):        ${C_GREEN}${x_path}${C_RESET}"
+            echo -e "   • Режим (XHTTP Mode): ${C_GREEN}stream-one${C_RESET}"
+            echo -e "   • TLS / REALITY:      ${C_GREEN}TLS (Let's Encrypt, БЕЗ Reality)${C_RESET}"
+            echo -e "   • SNI (Peer):         ${C_GREEN}${x_sni}${C_RESET}"
+            echo -e "   • ALPN:               ${C_GREEN}h2,http/1.1${C_RESET}"
+            echo -e "   • Fingerprint (fp):   ${C_GREEN}chrome${C_RESET}"
+        else
+            echo -e "\n ${C_BOLD}Параметры VLESS-XHTTP (SplitHTTP + REALITY + TLS Fragment) для ручного ввода:${C_RESET}"
+            echo -e "   • Тип (Type):         ${C_GREEN}VLESS${C_RESET}"
+            echo -e "   • Адрес (Address):    ${C_GREEN}${pub_ip4:-$pub_ip6}${C_RESET}"
+            echo -e "   • Порт (Port):        ${C_GREEN}${x_port}${C_RESET}"
+            echo -e "   • UUID:               ${C_GREEN}${x_uuid}${C_RESET}"
+            echo -e "   • Транспорт (Network): ${C_GREEN}xhttp (SplitHTTP)${C_RESET}"
+            echo -e "   • Путь (Path):        ${C_GREEN}${x_path}${C_RESET}"
+            echo -e "   • Режим (XHTTP Mode): ${C_GREEN}stream-one${C_RESET} (полнодуплексный поток; НЕ ставьте auto при включенном Fragment!)"
+            echo -e "   • Flow (Поток):       ${C_GREEN}none / пусто (остальные поля XHTTP остаются серыми по умолчанию)${C_RESET}"
+            echo -e "   • TLS / REALITY:      ${C_GREEN}Вкл (REALITY)${C_RESET}"
+            echo -e "   • SNI (Peer):         ${C_GREEN}${x_sni}${C_RESET}"
+            echo -e "   • Public Key (pbk):   ${C_GREEN}${x_pub}${C_RESET}"
+            echo -e "   • ShortId (sid):      ${C_GREEN}${x_sid}${C_RESET}"
+            echo -e "   • Fingerprint (fp):   ${C_GREEN}chrome${C_RESET} (или ${C_YELLOW}firefox${C_RESET})"
+            echo -e "   • Fragment (Клиент):  ${C_GREEN}Length: 40-60 | Interval: 30-50 | Packets: tlshello${C_RESET} (для российского входного VPS можно отключить — ссылка №2 FastDirect)"
+        fi
 
         if [ -n "$xhttp_auto_v4" ]; then
             echo -e "\n ${C_GREEN}1) Основная ссылка VLESS-XHTTP (mode=stream-one + TLS Fragment, порт ${x_port}/tcp):${C_RESET}"
@@ -1885,16 +1953,13 @@ disable_hybrid_wg_routing() {
 
 SELECT_SNI_RESULT="www.microsoft.com"
 SELECT_DEST_RESULT="www.microsoft.com:443"
+SELECT_SEC_MODE_RESULT="reality"
 
 discover_neighbor_reality_sni() {
     # Ищет соседей в подсети через официальный XTLS RealiTLScanner (с фолбэком
     # на OpenSSL /24+/23), фильтрует техзаглушки хостеров и измеряет пинг.
-    local wan_dev me a b c
-    wan_dev=$(get_wan_if)
-    me=$(ip -4 -o addr show dev "${wan_dev:-eth0}" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
-    if [[ ! "$me" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
-        me=$(curl -4 -fsS -m 5 https://api.ipify.org 2>/dev/null || true)
-    fi
+    local me a b c
+    me=$(get_wan_public_ipv4)
     if [[ ! "$me" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
         echo -e "${C_YELLOW} Не удалось определить внешний IPv4 сервера для поиска соседей.${C_RESET}" >&2
         return 1
@@ -2003,17 +2068,47 @@ ${C_GREEN} Найденные соседи по подсети (TLS 1.3, h2, в�
     return 1
 }
 
+setup_direct_tls_cert_for_domain() {
+    local domain="$1"
+    echo -e "${C_BLUE} Выпуск/проверка бесплатного TLS-сертификата Let's Encrypt для ${C_BOLD}${domain}${C_RESET}${C_BLUE}...${C_RESET}"
+    if ! command -v certbot >/dev/null 2>&1; then
+        echo -e "${C_BLUE} Установка certbot...${C_RESET}"
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq certbot >/dev/null 2>&1 || {
+            echo -e "${C_RED} Ошибка: не удалось установить certbot.${C_RESET}"
+            return 1
+        }
+    fi
+    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qw "active"; then
+        silent_run ufw allow 80/tcp comment 'LetEncrypt HTTP-01 Challenge'
+    fi
+    local cert_dir="/etc/letsencrypt/live/${domain}"
+    if [[ ! -f "${cert_dir}/fullchain.pem" || ! -f "${cert_dir}/privkey.pem" ]]; then
+        mkdir -p /var/www/html
+        if ss -tulpn 2>/dev/null | grep -qE ':80\b'; then
+            certbot certonly --webroot -w /var/www/html -d "${domain}" --non-interactive --agree-tos --register-unsafely-without-email || return 1
+        else
+            certbot certonly --standalone -d "${domain}" --non-interactive --agree-tos --register-unsafely-without-email || return 1
+        fi
+    fi
+    if [[ -f "${cert_dir}/fullchain.pem" && -f "${cert_dir}/privkey.pem" ]]; then
+        echo -e "${C_GREEN} ✔ Сертификат Let's Encrypt для ${domain} готов (${cert_dir}/fullchain.pem).${C_RESET}"
+        return 0
+    fi
+    return 1
+}
+
 select_reality_sni_and_dest_interactive() {
     local default_sni="${1:-www.microsoft.com}"
-    local sni_choice="" chosen_sni="$default_sni" chosen_dest=""
-    echo -e "\n${C_BOLD}Выберите режим маскировки SNI:${C_RESET}"
-    echo -e "  ${C_CYAN}1)${C_RESET} www.microsoft.com (По умолчанию — глобальный CDN Microsoft, TLS 1.3 / H2)"
-    echo -e "  ${C_CYAN}2)${C_RESET} itunes.apple.com  (Глобальный CDN Apple, отличная проходимость на iOS/macOS)"
-    echo -e "  ${C_CYAN}3)${C_RESET} www.amd.com       (Крупный международный узел с поддержкой TLS 1.3 и H2)"
-    echo -e "  ${C_CYAN}4)${C_RESET} Ввести другой внешний домен (Steal Others SNI) вручную"
-    echo -e "  ${C_GREEN}5)${C_RESET} Свой домен на этом сервере — Self-steal SNI (Steal Oneself, 127.0.0.1:8443 + Let's Encrypt)"
-    echo -e "  ${C_GREEN}6)${C_RESET} Автопоиск «соседа» в подсети /24 (/23) с TLS 1.3 + H2"
-    read -r -p "Ваш выбор [1-6, Enter=1]: " sni_choice
+    local sni_choice="" chosen_sni="$default_sni" chosen_dest="" chosen_sec="reality"
+    echo -e "\n${C_BOLD}Выберите режим шифрования и SNI:${C_RESET}"
+    echo -e "  ${C_CYAN}1)${C_RESET} www.microsoft.com (REALITY — глобальный CDN Microsoft, TLS 1.3 / H2)"
+    echo -e "  ${C_CYAN}2)${C_RESET} itunes.apple.com  (REALITY — глобальный CDN Apple, отличная проходимость на iOS/macOS)"
+    echo -e "  ${C_CYAN}3)${C_RESET} www.amd.com       (REALITY — крупный международный узел с поддержкой TLS 1.3 и H2)"
+    echo -e "  ${C_CYAN}4)${C_RESET} Ввести другой внешний домен (REALITY Steal Others SNI) вручную"
+    echo -e "  ${C_GREEN}5)${C_RESET} Свой домен на этом сервере — REALITY Self-steal SNI (127.0.0.1:8443 + Let's Encrypt)"
+    echo -e "  ${C_GREEN}6)${C_RESET} Автопоиск «соседа» в подсети /24 (/23) с TLS 1.3 + H2 (REALITY)"
+    echo -e "  ${C_BOLD}${C_GREEN}7)${C_RESET} ${C_BOLD}Прямой TLS на свой домен (Let's Encrypt, БЕЗ Reality — готовая ссылка с доменом)${C_RESET}"
+    read -r -p "Ваш выбор [1-7, Enter=1]: " sni_choice
     case "${sni_choice:-1}" in
         1) chosen_sni="www.microsoft.com" ;;
         2) chosen_sni="itunes.apple.com" ;;
@@ -2026,7 +2121,7 @@ select_reality_sni_and_dest_interactive() {
             ;;
         5)
             local self_domain=""
-            prompt_default "Введите ваш домен (DNS A-запись должна указывать на IP этого VPS):" "" self_domain
+            prompt_default "Введите ваш домен (DNS A-запись должна указывать на белый IP сервера/роутера):" "" self_domain
             [ "$MODULE_CANCELED" = true ] && return 1
             self_domain=$(printf '%s' "$self_domain" | sed -E 's#^https?://##; s#/.*$##; s#:[0-9]+$##' | tr -d '[:space:]"'"'"'')
             if [[ -n "$self_domain" ]]; then
@@ -2050,11 +2145,31 @@ select_reality_sni_and_dest_interactive() {
                 chosen_sni="www.microsoft.com"
             fi
             ;;
+        7)
+            local tls_domain=""
+            local def_dom=""
+            [[ "$default_sni" != "www.microsoft.com" && "$default_sni" != "itunes.apple.com" && "$default_sni" != "www.amd.com" ]] && def_dom="$default_sni"
+            prompt_default "Введите ваш домен (DNS A-запись должна указывать на белый IP сервера/роутера):" "$def_dom" tls_domain
+            [ "$MODULE_CANCELED" = true ] && return 1
+            tls_domain=$(printf '%s' "$tls_domain" | sed -E 's#^https?://##; s#/.*$##; s#:[0-9]+$##' | tr -d '[:space:]"'"'"'')
+            if [[ -z "$tls_domain" ]]; then
+                echo -e "${C_RED} Ошибка: домен не указан.${C_RESET}"
+                return 1
+            fi
+            if ! setup_direct_tls_cert_for_domain "$tls_domain"; then
+                echo -e "${C_RED} Не удалось получить сертификат Let's Encrypt для ${tls_domain}. Проверьте DNS A-запись и проброс порта 80/tcp!${C_RESET}"
+                return 1
+            fi
+            chosen_sni="$tls_domain"
+            chosen_dest="TLS_DIRECT"
+            chosen_sec="tls"
+            ;;
         *) chosen_sni="www.microsoft.com" ;;
     esac
     [[ -z "$chosen_dest" ]] && chosen_dest="${chosen_sni}:443"
     SELECT_SNI_RESULT="$chosen_sni"
     SELECT_DEST_RESULT="$chosen_dest"
+    SELECT_SEC_MODE_RESULT="$chosen_sec"
     return 0
 }
 
@@ -2985,9 +3100,8 @@ SVC_EOF
         fi
     fi
 
-    local wan_dev pub_ip pub_ip6
-    wan_dev=$(get_wan_if)
-    pub_ip=$(ip -4 -o addr show dev "${wan_dev:-eth0}" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
+    local pub_ip pub_ip6
+    pub_ip=$(get_wan_public_ipv4)
     pub_ip6=$(get_wan_global_ipv6)
 
     mkdir -p /etc/default
@@ -3004,6 +3118,7 @@ XRAY_SHORT_ID="${GEN_X_SHORT_ID}"
 XRAY_SNI="${x_sni}"
 XRAY_REALITY_DEST="${x_dest}"
 XRAY_XHTTP_PATH="${GEN_X_PATH:-/xhttp-stream}"
+XRAY_SEC_MODE="${XRAY_SEC_MODE:-reality}"
 HYSTERIA_PORT="${x_port}"
 HYSTERIA_PASS="${h_pass}"
 HYSTERIA_CERT_PIN="${cert_pin}"
@@ -3013,7 +3128,7 @@ SERVER_PUB_IP="${pub_ip}"
 SERVER_PUB_IPV6="${pub_ip6}"
 EOF
     chmod 600 /etc/default/bobarev-cascade
-    save_global_vless_credentials "$x_port" "$GEN_X_UUID" "$GEN_X_PRIV" "$GEN_X_PUB" "$GEN_X_SHORT_ID" "$x_sni" "$x_dest" "${GEN_X_PATH:-/xhttp-stream}"
+    save_global_vless_credentials "$x_port" "$GEN_X_UUID" "$GEN_X_PRIV" "$GEN_X_PUB" "$GEN_X_SHORT_ID" "$x_sni" "$x_dest" "${GEN_X_PATH:-/xhttp-stream}" "${XRAY_SEC_MODE:-reality}"
 
     if command -v ufw >/dev/null 2>&1; then
         ufw insert 1 allow "${x_port}/tcp" comment 'VLESS REALITY XHTTP' >/dev/null 2>&1 || ufw allow "${x_port}/tcp" comment 'VLESS REALITY XHTTP' >/dev/null 2>&1 || true
@@ -6445,6 +6560,33 @@ render_xray_server_config() {
     if [[ "$reality_dest" == 127.0.0.1:* ]] || [[ "$x_sni" == "www.microsoft.com" ]]; then
         srv_names_json="\"${x_sni}\""
     fi
+    local sec_type="reality"
+    local sec_settings_json="\"realitySettings\": {
+          \"show\": false,
+          \"dest\": \"${reality_dest}\",
+          \"xver\": 0,
+          \"serverNames\": [
+            ${srv_names_json}
+          ],
+          \"privateKey\": \"${x_priv}\",
+          \"shortIds\": [
+            \"${x_short_id}\",
+            \"\"
+          ]
+        }"
+    if [ "$reality_dest" = "TLS_DIRECT" ] || [ "${XRAY_SEC_MODE:-reality}" = "tls" ]; then
+        sec_type="tls"
+        sec_settings_json="\"tlsSettings\": {
+          \"serverName\": \"${x_sni}\",
+          \"alpn\": [\"h2\", \"http/1.1\"],
+          \"certificates\": [
+            {
+              \"certificateFile\": \"/etc/letsencrypt/live/${x_sni}/fullchain.pem\",
+              \"keyFile\": \"/etc/letsencrypt/live/${x_sni}/privkey.pem\"
+            }
+          ]
+        }"
+    fi
 
     mkdir -p /etc/xray
 
@@ -6479,7 +6621,7 @@ render_xray_server_config() {
       },
       "streamSettings": {
         "network": "xhttp",
-        "security": "reality",
+        "security": "${sec_type}",
         "xhttpSettings": {
           "path": "${x_path}",
           "mode": "auto",
@@ -6498,19 +6640,7 @@ render_xray_server_config() {
             }
           }
         },
-        "realitySettings": {
-          "show": false,
-          "dest": "${reality_dest}",
-          "xver": 0,
-          "serverNames": [
-            ${srv_names_json}
-          ],
-          "privateKey": "${x_priv}",
-          "shortIds": [
-            "${x_short_id}",
-            ""
-          ]
-        }
+        ${sec_settings_json}
       },
       "sniffing": {
         "enabled": true,
@@ -6673,7 +6803,7 @@ EOF
       },
       "streamSettings": {
         "network": "xhttp",
-        "security": "reality",
+        "security": "${sec_type}",
         "xhttpSettings": {
           "path": "${x_path}",
           "mode": "auto",
@@ -6692,19 +6822,7 @@ EOF
             }
           }
         },
-        "realitySettings": {
-          "show": false,
-          "dest": "${reality_dest}",
-          "xver": 0,
-          "serverNames": [
-            ${srv_names_json}
-          ],
-          "privateKey": "${x_priv}",
-          "shortIds": [
-            "${x_short_id}",
-            ""
-          ]
-        }
+        ${sec_settings_json}
       },
       "sniffing": {
         "enabled": true,

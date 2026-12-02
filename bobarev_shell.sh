@@ -14712,6 +14712,73 @@ with open(p, "w", encoding="utf-8") as f:
 PY_XRAY_200
 }
 
+fetch_live_yggdrasil_tls_peers() {
+    python3 - << 'PY_FETCH_PEERS'
+import re, socket, time, urllib.request, urllib.parse
+
+fallback = [
+    "tls://dc.txlyre.website:1337",
+    "tls://5.252.118.13:443",
+    "tls://de.wwire.su:2231",
+    "tls://vix.duckdns.org:36014",
+    "tls://mskaeza.i113d.ru:12632",
+    "tls://kem.txlyre.website:14437",
+]
+
+candidates = []
+try:
+    req = urllib.request.Request(
+        "https://publicpeers.neilalexander.dev/",
+        headers={"User-Agent": "BobarevShell/3.20.63"}
+    )
+    html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
+    # Parse table rows: strip tags per row and match tls://... + online + 99%/100%
+    rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I)
+    for row in rows:
+        txt = re.sub(r"<[^>]+>", " ", row)
+        txt = re.sub(r"\s+", " ", txt).strip()
+        m_uri = re.search(r"(tls://[^\s<]+)", txt)
+        if not m_uri:
+            continue
+        uri = m_uri.group(1)
+        if "online" not in txt.lower():
+            continue
+        if not ("100%" in txt or "99%" in txt):
+            continue
+        if uri not in candidates:
+            candidates.append(uri)
+except Exception:
+    pass
+
+# Prioritize verified nearby peers first, then online candidates from the live page
+pool = []
+for u in fallback + candidates:
+    if u not in pool:
+        pool.append(u)
+
+alive = []
+for uri in pool[:24]:
+    try:
+        parsed = urllib.parse.urlparse(uri)
+        host = parsed.hostname
+        port = parsed.port
+        if not host or not port:
+            continue
+        t0 = time.monotonic()
+        with socket.create_connection((host, int(port)), timeout=1.5):
+            rtt = time.monotonic() - t0
+        alive.append((rtt, uri))
+    except Exception:
+        continue
+
+alive.sort(key=lambda x: x[0])
+selected = [u for _, u in alive[:3]]
+if not selected:
+    selected = fallback[:3]
+print(",".join(selected))
+PY_FETCH_PEERS
+}
+
 render_xray_ygg_exit_config() {
     local ygg_ipv6="$1"
     local ygg_xray_port="$2"
@@ -15230,9 +15297,11 @@ EOF
                 ensure_yggdrasil_installed || { pause_enter; continue; }
                 init_yggdrasil_conf_json "false"
 
-                local pub_peers_default="tls://193.107.20.145:7743,tls://94.130.203.208:7743,tls://45.147.200.202:1337"
+                echo -e "${C_BLUE} Поиск живых TLS-пиров на publicpeers.neilalexander.dev и проверка TCP-доступа...${C_RESET}"
+                local pub_peers_default=""
+                pub_peers_default=$(fetch_live_yggdrasil_tls_peers)
                 local pub_peers_in=""
-                echo -e "${C_BLUE} Публичные пиры Yggdrasil можно указать через запятую (оставьте по умолчанию или введите свои):${C_RESET}"
+                echo -e "${C_BLUE} Подобранные живые пиры (можно оставить или указать свои через запятую):${C_RESET}"
                 prompt_default "Список Peers:" "$pub_peers_default" pub_peers_in
                 [ "$MODULE_CANCELED" = true ] && continue
 

@@ -14974,23 +14974,23 @@ manage_cascade_yggdrasil_menu() {
             r_tmp=$(awk -F= '$1=="CASCADE_ROLE"{gsub(/["\\047[:space:]]/,"",$2);print $2;exit}' /etc/default/bobarev-cascade 2>/dev/null || true)
             [ -n "$r_tmp" ] && cur_role=$(get_cascade_role_human "$r_tmp")
         fi
-        local ygg_st="${C_RED}не активен${C_RESET}"
+        local ygg_st="Не активен"
         if systemctl is-active --quiet yggdrasil.service 2>/dev/null; then
             local my_ygg
             my_ygg=$(get_yggdrasil_ipv6)
-            ygg_st="активен (${my_ygg:-ygg0})"
+            ygg_st="Активен (${my_ygg:-ygg0})"
         fi
 
         local y_choice=""
-        if ! smart_menu "🌐 YGGDRASIL (TLS + SNI) И XRAY КАСКАД / ШЛЮЗ" "Роль: ${cur_role} | ygg0: ${ygg_st}" 21 "$WT_WIDTH" 8 y_choice \
-            "1" "Сценарий 2 — Сервер 2 (Зарубежный Exit): Yggdrasil TLS + Xray X25519" \
-            "2" "Сценарий 2 — Сервер 1 (РФ / Дом со стат. IP): REALITY или Direct TLS -> Exit" \
-            "3" "Сценарий 1 — Одиночный шлюз: ygg0 + Tailscale 200::/7 + NAT66 + Xray" \
-            "4" "Показать токен Exit-узла / ссылки VLESS (Shadowrocket / Happ)" \
-            "5" "Переключить выход Сервера 2 (Direct <-> Cloudflare MASQUE)" \
-            "6" "Статус, пиры (getPeers) и диагностика Yggdrasil" \
-            "7" "Остановить и отключить Yggdrasil / каскад" \
-            "0" "⬅ Назад"; then
+        if ! smart_menu "🌐 YGGDRASIL (TLS + SNI) И XRAY КАСКАД / ШЛЮЗ" "\nРежим: ${cur_role}\nYggdrasil (ygg0): ${ygg_st}\nВыберите действие:" 22 "$WT_WIDTH" 8 y_choice \
+            "1" " Сервер 2 (Зарубеж): Yggdrasil TLS + Xray X25519 -> Выход" \
+            "2" " Сервер 1 (РФ / Дом): VLESS (REALITY / Direct TLS) -> Exit" \
+            "3" " Одиночный шлюз: ygg0 + Tailscale 200::/7 + NAT66 + Xray" \
+            "4" " Показать токен Exit-узла / ссылки VLESS (Shadowrocket)" \
+            "5" " Переключить выход Сервера 2: Чистый IP <-> Cloudflare MASQUE" \
+            "6" " Статус, пиры (getPeers) и диагностика Yggdrasil" \
+            "7" " Остановить и отключить службы Yggdrasil" \
+            "0" " ⬅ Назад"; then
             return 0
         fi
         [ -z "$y_choice" ] || [ "$y_choice" = "0" ] && return 0

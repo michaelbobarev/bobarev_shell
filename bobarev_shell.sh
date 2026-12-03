@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.65 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.67 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.65"
+SCRIPT_VERSION="3.20.67"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -2296,7 +2296,8 @@ HTML
 
     cat > /etc/nginx/conf.d/xray-selfsteal.conf <<NGINX
 server {
-    listen 127.0.0.1:${backend_port} ssl http2;
+    listen 127.0.0.1:${backend_port} ssl;
+    http2 on;
     server_name ${domain};
 
     ssl_certificate /etc/letsencrypt/live/${domain}/fullchain.pem;
@@ -2313,8 +2314,17 @@ server {
 }
 NGINX
 
-    # Исключаем конфликт с дефолтным портом 443 в nginx
-    sed -i -E 's/^[[:space:]]*listen[[:space:]]+(\[::\]:)?443/# listen 443/g' /etc/nginx/sites-enabled/* 2>/dev/null || true
+    # Убираем старые CDN-конфиги (bobarev-cf-stream.conf / bobarev-cf-ws.conf), занимавшие 443
+    rm -f /etc/nginx/bobarev-cf-stream.conf /etc/nginx/conf.d/bobarev-cf-ws.conf
+    sed -i '/bobarev-cf-stream\.conf/d' /etc/nginx/nginx.conf 2>/dev/null || true
+
+    # Исключаем конфликт с портом 443 во всех конфигах nginx (sites-enabled и conf.d)
+    local nf
+    for nf in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
+        [ -f "$nf" ] || continue
+        [ "$nf" = "/etc/nginx/conf.d/xray-selfsteal.conf" ] && continue
+        sed -i -E 's/^([[:space:]]*listen[[:space:]]+([^;]*:)?443\b)/# \1/g' "$nf" 2>/dev/null || true
+    done
 
     mkdir -p /etc/systemd/system/nginx.service.d
     cat > /etc/systemd/system/nginx.service.d/99-bobarev-nofile.conf <<NGINX_LIM
@@ -2322,13 +2332,13 @@ NGINX
 LimitNOFILE=512000
 NGINX_LIM
     systemctl daemon-reload >/dev/null 2>&1 || true
-    if nginx -t >/dev/null 2>&1; then
-        systemctl enable --now nginx >/dev/null 2>&1
-        systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx >/dev/null 2>&1
+    if nginx -t >/dev/null 2>&1 && systemctl enable --now nginx >/dev/null 2>&1 && systemctl restart nginx >/dev/null 2>&1; then
         echo -e "${C_GREEN} Локальный Self-steal SNI бэкенд активен на 127.0.0.1:${backend_port} (${domain}).${C_RESET}"
         return 0
     else
-        echo -e "${C_RED} Ошибка проверки конфигурации nginx для Self-steal SNI.${C_RESET}"
+        echo -e "${C_RED} Ошибка запуска nginx для Self-steal SNI (порт 127.0.0.1:${backend_port}):${C_RESET}"
+        nginx -t 2>&1 | tail -n 10 || true
+        journalctl -u nginx -n 10 --no-pager 2>&1 || true
         return 1
     fi
 }
@@ -14772,7 +14782,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.20.65"}
+        headers={"User-Agent": "BobarevShell/3.20.67"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

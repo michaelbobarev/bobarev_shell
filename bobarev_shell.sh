@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.63 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.64 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.63"
+SCRIPT_VERSION="3.20.64"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -14666,47 +14666,90 @@ PY_TS_ROUTES
 }
 
 ensure_xray_200_direct_if_ygg() {
+    local force_dns="${1:-auto}"
     [ -s /etc/xray/config.json ] || return 0
     if ! ip link show ygg0 >/dev/null 2>&1 && ! systemctl is-active --quiet yggdrasil.service 2>/dev/null; then
         return 0
     fi
     local cascade_role=""
     if [ -f /etc/default/bobarev-cascade ]; then
-        cascade_role=$(awk -F= '$1=="CASCADE_ROLE"{gsub(/["\\047[:space:]]/,"",$2);print $2;exit}' /etc/default/bobarev-cascade 2>/dev/null || true)
+        cascade_role=$(awk -F= '$1=="CASCADE_ROLE"{gsub(/["\047[:space:]]/,"",$2);print $2;exit}' /etc/default/bobarev-cascade 2>/dev/null || true)
     fi
     if [ "$cascade_role" = "foreign_ygg_exit" ] || [ "$cascade_role" = "ru_ygg_entry" ]; then
         return 0
     fi
-    python3 - << 'PY_XRAY_200'
-import json, os
+    local enable_ygg_dns="false"
+    if [ "$force_dns" = "true" ]; then
+        enable_ygg_dns="true"
+    elif [ "$force_dns" = "auto" ]; then
+        if ! command -v tailscale >/dev/null 2>&1 || ! tailscale status >/dev/null 2>&1; then
+            enable_ygg_dns="true"
+        elif [ -f /etc/default/bobarev-cascade ] && grep -q '^YGG_XRAY_DNS="true"' /etc/default/bobarev-cascade 2>/dev/null; then
+            enable_ygg_dns="true"
+        fi
+    fi
+    python3 - "$enable_ygg_dns" << 'PY_XRAY_200'
+import json, os, sys
+enable_dns = (sys.argv[1] == "true")
 p = "/etc/xray/config.json"
 if not os.path.exists(p):
     raise SystemExit(0)
 with open(p, "r", encoding="utf-8") as f:
     cfg = json.load(f)
+
 outbounds = cfg.setdefault("outbounds", [])
-has_direct = any(o.get("tag") == "direct" for o in outbounds)
-if not has_direct:
+if not any(o.get("tag") == "ygg-direct" for o in outbounds):
     outbounds.append({
-        "tag": "direct",
+        "tag": "ygg-direct",
         "protocol": "freedom",
         "streamSettings": {
-            "sockopt": {"domainStrategy": "UseIPv4v6", "tcpNoDelay": True}
+            "sockopt": {"domainStrategy": "UseIPv6", "tcpNoDelay": True}
         }
     })
+
+if enable_dns:
+    dns_cfg = cfg.setdefault("dns", {})
+    servers = dns_cfg.setdefault("servers", [])
+    alfis_ip = "200:4621:9455:1994:2299:4809:4596:7257"
+    has_alfis = any(
+        (isinstance(sv, dict) and sv.get("address") == alfis_ip) or sv == alfis_ip
+        for sv in servers
+    )
+    if not has_alfis:
+        servers.insert(0, {
+            "address": alfis_ip,
+            "port": 53,
+            "domains": ["domain:ygg"],
+            "skipFallback": True
+        })
+    if not any(sv == "1.1.1.1" or (isinstance(sv, dict) and sv.get("address") == "1.1.1.1") for sv in servers):
+        servers.append("1.1.1.1")
+
 routing = cfg.setdefault("routing", {"domainStrategy": "AsIs", "rules": []})
 rules = routing.setdefault("rules", [])
-already = any(r.get("outboundTag") == "direct" and "200::/7" in r.get("ip", []) for r in rules)
-if not already:
-    insert_idx = 0
-    for idx, r in enumerate(rules):
-        if r.get("port") == 53 or r.get("outboundTag") == "keenetic-dns-out":
-            insert_idx = idx + 1
+rules = [r for r in rules if not (r.get("outboundTag") == "direct" and r.get("ip") == ["200::/7"])]
+
+insert_idx = 0
+for idx, r in enumerate(rules):
+    if r.get("port") == 53 or r.get("outboundTag") == "keenetic-dns-out":
+        insert_idx = idx + 1
+
+if not any(r.get("outboundTag") == "ygg-direct" and "200::/7" in r.get("ip", []) for r in rules):
     rules.insert(insert_idx, {
         "type": "field",
         "ip": ["200::/7"],
-        "outboundTag": "direct"
+        "outboundTag": "ygg-direct"
     })
+    insert_idx += 1
+
+if enable_dns and not any(r.get("outboundTag") == "ygg-direct" and "domain:ygg" in r.get("domain", []) for r in rules):
+    rules.insert(insert_idx, {
+        "type": "field",
+        "domain": ["domain:ygg"],
+        "outboundTag": "ygg-direct"
+    })
+
+routing["rules"] = rules
 with open(p, "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
 PY_XRAY_200
@@ -14729,7 +14772,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.20.63"}
+        headers={"User-Agent": "BobarevShell/3.20.64"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%
@@ -15322,25 +15365,40 @@ PY_YGG_GW_CONF
                 sleep 2
 
                 apply_yggdrasil_net_nft "true"
+                local use_xray_ygg_dns="false"
                 if command -v tailscale &>/dev/null && tailscale status >/dev/null 2>&1; then
                     tailscale_advertise_yggdrasil_route || true
+                    if prompt_yn "Добавить также встроенный Alfis DNS для .ygg прямо в Xray (для клиентов вне Tailscale)?" "false"; then
+                        use_xray_ygg_dns="true"
+                    fi
+                else
+                    echo -e "${C_BLUE} Tailscale не обнаружен (чистый VPS) — включаем встроенный Alfis DNS (.ygg) в Xray.${C_RESET}"
+                    use_xray_ygg_dns="true"
                 fi
 
                 if [ -s /etc/xray/config.json ]; then
-                    ensure_xray_200_direct_if_ygg || true
+                    ensure_xray_200_direct_if_ygg "$use_xray_ygg_dns" || true
                     if $XRAY_BIN run -test -c /etc/xray/config.json >/dev/null 2>&1; then
                         safe_restart_systemd_service bobarev-xray.service
-                        echo -e "${C_GREEN} ✔ В активный Xray (/etc/xray/config.json) добавлено правило 200::/7 -> direct.${C_RESET}"
+                        echo -e "${C_GREEN} ✔ В активный Xray (/etc/xray/config.json) добавлены ygg-direct (200::/7) и DNS .ygg.${C_RESET}"
                     fi
                 elif prompt_yn "Настроить на этом сервере также локальный/внешний VLESS-XHTTP (REALITY или Direct TLS)?" "false"; then
                     setup_standalone_vless_unified || true
+                    ensure_xray_200_direct_if_ygg "$use_xray_ygg_dns" || true
+                    if [ -s /etc/xray/config.json ] && $XRAY_BIN run -test -c /etc/xray/config.json >/dev/null 2>&1; then
+                        safe_restart_systemd_service bobarev-xray.service
+                    fi
                 fi
 
                 if [ ! -f /etc/default/bobarev-cascade ]; then
-                    cat << 'EOF' > /etc/default/bobarev-cascade
+                    cat << EOF > /etc/default/bobarev-cascade
 CASCADE_ROLE="ygg_gateway"
+YGG_XRAY_DNS="${use_xray_ygg_dns}"
 EOF
                     chmod 600 /etc/default/bobarev-cascade
+                else
+                    sed -i '/^YGG_XRAY_DNS=/d' /etc/default/bobarev-cascade
+                    echo "YGG_XRAY_DNS=\"${use_xray_ygg_dns}\"" >> /etc/default/bobarev-cascade
                 fi
 
                 local my_ygg

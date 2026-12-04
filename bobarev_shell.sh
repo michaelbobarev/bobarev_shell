@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.69 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.70 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.69"
+SCRIPT_VERSION="3.20.70"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3016,10 +3016,140 @@ switch_standalone_vless_exit_mode_interactive() {
     esac
 }
 
+is_usque_tun_active() {
+    systemctl is-active --quiet bobarev-usque-tun.service 2>/dev/null && ip link show usque0 >/dev/null 2>&1
+}
+
+disable_usque_nativetun_gateway() {
+    systemctl disable --now bobarev-usque-tun.service 2>/dev/null || true
+    rm -f /etc/systemd/system/bobarev-usque-tun.service \
+          /usr/local/bin/bobarev-usque-tun-up.sh \
+          /usr/local/bin/bobarev-usque-tun-down.sh
+    ip -4 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
+    ip -6 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
+    ip -4 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
+    ip -6 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
+    ip -4 route flush table 208 2>/dev/null || true
+    ip -6 route flush table 208 2>/dev/null || true
+    nft delete table inet bobarev_usque_tun 2>/dev/null || true
+    systemctl daemon-reload 2>/dev/null || true
+}
+
+setup_usque_nativetun_gateway() {
+    echo -e "${C_CYAN} === СИСТЕМНЫЙ L3-ШЛЮЗ CLOUDFLARE MASQUE (usque0 TUN + TABLE 208) ===${C_RESET}\n"
+    if [ ! -x /usr/local/bin/usque ] || [ ! -s /etc/usque/config.json ]; then
+        echo -e "${C_BLUE} Установка и регистрация Usque (Cloudflare WARP MASQUE)...${C_RESET}"
+        install_and_setup_usque "l4-socks" "false" || return 1
+    fi
+    apt-get update -qq >/dev/null 2>&1 || true
+    apt-get install -y -qq nftables iproute2 curl >/dev/null 2>&1 || true
+
+    local wan_if wan_ip4
+    wan_if=$(get_wan_if)
+    wan_ip4=$(ip -4 -o addr show dev "$wan_if" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)
+
+    cat << EOF > /usr/local/bin/bobarev-usque-tun-up.sh
+#!/bin/bash
+set -euo pipefail
+WAN_IF="${wan_if}"
+WAN_IP4="${wan_ip4}"
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
+ip link set dev usque0 up 2>/dev/null || true
+if [ -n "\${USQUE_IPV4:-}" ] && ! ip -4 addr show dev usque0 2>/dev/null | grep -q "\${USQUE_IPV4}"; then
+    ip -4 addr add "\${USQUE_IPV4}/32" dev usque0 2>/dev/null || true
+fi
+if [ -n "\${USQUE_IPV6:-}" ] && ! ip -6 addr show dev usque0 2>/dev/null | grep -q "\${USQUE_IPV6}"; then
+    ip -6 addr add "\${USQUE_IPV6}/128" dev usque0 2>/dev/null || true
+fi
+# Не допускаем перезаписи default-маршрута в main, чтобы SSH и Tailscale P2P не отвалились
+ip -4 route del default dev usque0 table main 2>/dev/null || true
+ip -6 route del default dev usque0 table main 2>/dev/null || true
+
+ip -4 route replace default dev usque0 table 208
+if ip -6 addr show dev usque0 scope global 2>/dev/null | grep -q .; then
+    ip -6 route replace default dev usque0 table 208 2>/dev/null || true
+fi
+
+if [ -n "\$WAN_IP4" ]; then
+    ip -4 rule del from "\$WAN_IP4" lookup main priority 100 2>/dev/null || true
+    ip -4 rule add from "\$WAN_IP4" lookup main priority 100
+fi
+ip -4 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
+ip -4 rule add iif tailscale0 lookup 208 priority 110
+ip -6 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
+ip -6 rule add iif tailscale0 lookup 208 priority 110 2>/dev/null || true
+ip -4 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
+ip -4 rule add fwmark 0x208/0x208 lookup 208 priority 112
+ip -6 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
+ip -6 rule add fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
+
+nft delete table inet bobarev_usque_tun 2>/dev/null || true
+nft add table inet bobarev_usque_tun
+nft add chain inet bobarev_usque_tun forward '{ type filter hook forward priority mangle; policy accept; }'
+nft add rule inet bobarev_usque_tun forward oifname "usque0" tcp flags syn / syn,rst tcp option maxseg size set 1220
+nft add rule inet bobarev_usque_tun forward iifname "usque0" tcp flags syn / syn,rst tcp option maxseg size set 1220
+nft add chain inet bobarev_usque_tun postrouting '{ type nat hook postrouting priority srcnat; policy accept; }'
+nft add rule inet bobarev_usque_tun postrouting oifname "usque0" masquerade
+EOF
+    chmod 755 /usr/local/bin/bobarev-usque-tun-up.sh
+
+    cat << 'EOF' > /usr/local/bin/bobarev-usque-tun-down.sh
+#!/bin/bash
+ip -4 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
+ip -6 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
+ip -4 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
+ip -6 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
+ip -4 route flush table 208 2>/dev/null || true
+ip -6 route flush table 208 2>/dev/null || true
+nft delete table inet bobarev_usque_tun 2>/dev/null || true
+EOF
+    chmod 755 /usr/local/bin/bobarev-usque-tun-down.sh
+
+    cat << 'EOF' > /etc/systemd/system/bobarev-usque-tun.service
+[Unit]
+Description=Bobarev Cloudflare MASQUE Native TUN Gateway (usque0)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/usque -c /etc/usque/config.json nativetun -n usque0 -m 1280 --no-iproute2 --on-connect /usr/local/bin/bobarev-usque-tun-up.sh --on-disconnect /usr/local/bin/bobarev-usque-tun-down.sh
+ExecStopPost=/usr/local/bin/bobarev-usque-tun-down.sh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable --now bobarev-usque-tun.service
+    sleep 3
+
+    if command -v ufw &>/dev/null && LC_ALL=C ufw status | grep -qw "active"; then
+        silent_run ufw route allow in on tailscale0 out on usque0 comment 'Tailscale to usque0 MASQUE'
+        silent_run ufw route allow in on usque0 out on tailscale0 comment 'usque0 MASQUE to Tailscale'
+    fi
+
+    if is_usque_tun_active; then
+        echo -e "${C_GREEN} ✔ Интерфейс usque0 поднят и готов как L3-шлюз (таблица 208 + NAT + TCPMSS 1220)!${C_RESET}"
+        echo -e "${C_BLUE} Проверка выхода через Cloudflare (--interface usque0):${C_RESET}"
+        curl --interface usque0 -4 -s --max-time 6 https://cloudflare.com/cdn-cgi/trace | grep -E '^(ip|colo|warp)=' || true
+        if command -v tailscale &>/dev/null && tailscale status >/dev/null 2>&1; then
+            echo -e "${C_YELLOW} Если этот VPS используется как Tailscale Exit Node (3 -> 2 -> 1), весь трафик клиентов Tailscale автоматически пойдёт через usque0 (IP Cloudflare).${C_RESET}"
+        fi
+    else
+        echo -e "${C_RED} Не удалось поднять bobarev-usque-tun.service. Проверьте журнал:${C_RESET}"
+        journalctl -u bobarev-usque-tun -n 15 --no-pager || true
+    fi
+}
+
 manage_standalone_masque_submenu() {
     while true; do
         local cur_usque_mode="l4-socks"
         local usque_srv_state="остановлен"
+        local usque_tun_state="отключён"
         if [ -f /etc/default/bobarev-cascade ]; then
             # shellcheck disable=SC1091
             source /etc/default/bobarev-cascade
@@ -3030,15 +3160,21 @@ manage_standalone_masque_submenu() {
         elif [ -f /etc/usque/config.json ]; then
             usque_srv_state="зарегистрирован, остановлен (${cur_usque_mode})"
         fi
+        if is_usque_tun_active; then
+            usque_tun_state="АКТИВЕН (usque0 -> таблица 208)"
+        fi
 
         local mq_choice=""
         if ! smart_menu "Тонкая настройка и диагностика Cloudflare MASQUE (Usque)" "
-Состояние клиента Usque: ${usque_srv_state}
+SOCKS-прокси Usque: ${usque_srv_state}
+L3-шлюз (usque0 TUN): ${usque_tun_state}
 
-Выберите действие:" 18 "$WT_WIDTH" 4 "mq_choice" \
+Выберите действие:" 21 "$WT_WIDTH" 6 "mq_choice" \
             "1" " Сквозная диагностика цепочки Xray -> Usque MASQUE -> CDN Cloudflare" \
             "2" " Переключить режим Usque: l4-socks (потоковый L4) <-> socks (MTU 1280)" \
             "3" " Перерегистрировать новое устройство в Cloudflare WARP (/etc/usque/config.json)" \
+            "4" " Системный L3-шлюз Cloudflare MASQUE (usque0 TUN для Tailscale / Kariz)" \
+            "5" " Отключить системный L3-шлюз (usque0 TUN)" \
             "0" " Назад" || [ "$mq_choice" = "0" ]; then
             break
         fi
@@ -3063,6 +3199,17 @@ manage_standalone_masque_submenu() {
             3)
                 if prompt_yn "Перерегистрировать новое устройство в Cloudflare WARP (создать свежий /etc/usque/config.json)?" "false"; then
                     enable_masque_for_existing_vless "${cur_usque_mode:-l4-socks}" "true" || true
+                fi
+                pause_enter
+                ;;
+            4)
+                setup_usque_nativetun_gateway || true
+                pause_enter
+                ;;
+            5)
+                if prompt_yn "Отключить системный L3-шлюз Cloudflare MASQUE (usque0 TUN)?" "true"; then
+                    disable_usque_nativetun_gateway
+                    echo -e "${C_GREEN} ✔ Системный L3-шлюз usque0 отключён, правила таблицы 208 очищены.${C_RESET}"
                 fi
                 pause_enter
                 ;;
@@ -9434,6 +9581,13 @@ mod_ufw() {
         fi
     fi
 
+    if ip link show usque0 >/dev/null 2>&1 || systemctl is-active --quiet bobarev-usque-tun.service 2>/dev/null; then
+        if command -v tailscale &>/dev/null; then
+            silent_run ufw route allow in on tailscale0 out on usque0 comment 'Tailscale to usque0 MASQUE'
+            silent_run ufw route allow in on usque0 out on tailscale0 comment 'usque0 MASQUE to Tailscale'
+        fi
+    fi
+
     if ip link show ygg0 >/dev/null 2>&1 || systemctl is-active --quiet yggdrasil.service 2>/dev/null; then
         if command -v tailscale &>/dev/null; then
             silent_run ufw route allow in on tailscale0 out on ygg0 comment 'Tailscale to ygg0'
@@ -12923,7 +13077,7 @@ mod_network_reset() {
  echo '--- NAT / MASQUERADE ---'
  iptables -t nat -S POSTROUTING 2>/dev/null | grep -E 'MASQUERADE|SNAT' || true
  echo '--- Активные сетевые службы ---'
- for unit in bobarev-router-v2 bobarev-router-dhcp bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
+ for unit in bobarev-router-v2 bobarev-router-dhcp bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net bobarev-usque-tun hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
   [[ -f "/etc/systemd/system/$unit.service" ]] || continue
   printf '%-32s %s\n' "$unit" "$(systemctl is-active "$unit.service" 2>/dev/null || echo unknown)"
  done
@@ -12948,7 +13102,7 @@ mod_network_reset() {
    items+=('TS_ADV' 'Отключить анонсирование сервера как exit node' OFF)
   fi
  fi
- for unit in bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
+ for unit in bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net bobarev-usque-tun hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
   [[ -f "/etc/systemd/system/$unit.service" ]] || continue
   local state
   state="$(systemctl is-active "$unit.service" 2>/dev/null || echo unknown)"
@@ -14095,7 +14249,7 @@ bobarev_cli_status() {
     echo "=== BOBAREV CLI STATUS ==="
     echo "Версия: $SCRIPT_VERSION"
     if command -v systemctl >/dev/null 2>&1; then
-        for u in bobarev-xray.service yggdrasil.service bobarev-ygg-net.service usque.service hysteria-server.service hysteria-client.service wg-quick@wg0 derper.service bobarev-router-v2.service; do
+        for u in bobarev-xray.service yggdrasil.service bobarev-ygg-net.service bobarev-usque-tun.service usque.service hysteria-server.service hysteria-client.service wg-quick@wg0 derper.service bobarev-router-v2.service; do
             if systemctl list-unit-files "$u" >/dev/null 2>&1; then
                 printf '%-32s %s
 ' "$u" "$(systemctl is-active "$u" 2>/dev/null || echo unknown)"
@@ -14788,7 +14942,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.20.69"}
+        headers={"User-Agent": "BobarevShell/3.20.70"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

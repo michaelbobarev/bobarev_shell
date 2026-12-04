@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.67 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.68 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.67"
+SCRIPT_VERSION="3.20.68"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -14698,9 +14698,14 @@ ensure_xray_200_direct_if_ygg() {
             enable_ygg_dns="true"
         fi
     fi
-    python3 - "$enable_ygg_dns" << 'PY_XRAY_200'
+    local up_dns="${XRAY_UPSTREAM_DNS:-}"
+    if [ -z "$up_dns" ] && [ -r /etc/xray/bobarev-vless-global.env ]; then
+        up_dns=$(awk -F= '$1=="XRAY_UPSTREAM_DNS"{gsub(/["\047[:space:]]/,"",$2);print $2;exit}' /etc/xray/bobarev-vless-global.env 2>/dev/null || true)
+    fi
+    python3 - "$enable_ygg_dns" "$up_dns" << 'PY_XRAY_200'
 import json, os, sys
 enable_dns = (sys.argv[1] == "true")
+up_dns = sys.argv[2] if len(sys.argv) > 2 else ""
 p = "/etc/xray/config.json"
 if not os.path.exists(p):
     raise SystemExit(0)
@@ -14732,8 +14737,9 @@ if enable_dns:
             "domains": ["domain:ygg"],
             "skipFallback": True
         })
-    if not any(sv == "1.1.1.1" or (isinstance(sv, dict) and sv.get("address") == "1.1.1.1") for sv in servers):
-        servers.append("1.1.1.1")
+    fallback_dns = up_dns if up_dns else "1.1.1.1"
+    if not any(sv == fallback_dns or (isinstance(sv, dict) and sv.get("address") == fallback_dns) for sv in servers):
+        servers.append(fallback_dns)
 
 routing = cfg.setdefault("routing", {"domainStrategy": "AsIs", "rules": []})
 rules = routing.setdefault("rules", [])
@@ -14782,7 +14788,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.20.67"}
+        headers={"User-Agent": "BobarevShell/3.20.68"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

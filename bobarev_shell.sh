@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.68 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.69 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.68"
+SCRIPT_VERSION="3.20.69"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -2403,7 +2403,7 @@ ensure_ipv4_precedence_and_host_dns() {
         if [ ! -f /etc/systemd/resolved.conf.d/90-bobarev-shell-mullvad.conf ]; then
             cat << 'RESOLVED_UNIV_EOF' > /etc/systemd/resolved.conf.d/99-bobarev-universal-dns.conf
 [Resolve]
-DNS=1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 77.88.8.8 2606:4700:4700::1111 2001:4860:4860::8888
+DNS=1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 2606:4700:4700::1111 2001:4860:4860::8888
 FallbackDNS=9.9.9.9 149.112.112.112 77.88.8.1
 Domains=~.
 DNSStubListener=yes
@@ -2416,7 +2416,7 @@ RESOLVED_UNIV_EOF
         if ! getent hosts cloudflare.com >/dev/null 2>&1 && ! getent hosts raw.githubusercontent.com >/dev/null 2>&1 && ! getent hosts ya.ru >/dev/null 2>&1; then
             systemctl restart systemd-resolved 2>/dev/null || true
             if [ -n "$wan_if" ] && command -v resolvectl >/dev/null 2>&1 && [ "$mullvad_route_active" = false ]; then
-                resolvectl dns "$wan_if" 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 77.88.8.8 2>/dev/null || true
+                resolvectl dns "$wan_if" 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 2>/dev/null || true
                 resolvectl default-route "$wan_if" yes 2>/dev/null || true
                 resolvectl flush-caches 2>/dev/null || true
             fi
@@ -2431,7 +2431,7 @@ RESOLVED_UNIV_EOF
                 cat /etc/resolv.conf 2>/dev/null || true
                 echo "nameserver 1.1.1.1"
                 echo "nameserver 8.8.8.8"
-                echo "nameserver 77.88.8.8"
+                echo "nameserver 9.9.9.9"
             } > /etc/resolv.conf.bobarev.tmp && mv -f /etc/resolv.conf.bobarev.tmp /etc/resolv.conf 2>/dev/null || true
         fi
     fi
@@ -2442,12 +2442,12 @@ RESOLVED_UNIV_EOF
     # мир).
     if grep -qE '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53' /etc/resolv.conf 2>/dev/null; then
         if ! getent hosts cloudflare.com >/dev/null 2>&1 && ! getent hosts ya.ru >/dev/null 2>&1; then
-            if ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1 || ping -c 1 -W 2 77.88.8.8 >/dev/null 2>&1; then
+            if ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1 || ping -c 1 -W 2 9.9.9.9 >/dev/null 2>&1; then
                 rm -f /etc/resolv.conf 2>/dev/null || true
                 cat << 'DIRECT_RESOLV_EOF' > /etc/resolv.conf
 nameserver 1.1.1.1
 nameserver 8.8.8.8
-nameserver 77.88.8.8
+nameserver 9.9.9.9
 nameserver 1.0.0.1
 options edns0 timeout:2 attempts:2
 DIRECT_RESOLV_EOF
@@ -2482,13 +2482,13 @@ fi
 # 2. Защита от «зависшего» или недоступного Tailscale Exit-Node после
 # перезагрузки:
 # если маршрут уходит в tailscale0, но пинг до 1.1.1.1 / 8.8.8.8 /
-# 77.88.8.8 не проходит,
+# 9.9.9.9 не проходит,
 # и при этом на сервере НЕ включён строгий зафиксированный транзакционный
 # режим Mullvad,
 #    возвращаем прямой выход через WAN, чтобы сервер не терял связность.
 if command -v tailscale >/dev/null 2>&1 && ip -4 route show table 52 default 2>/dev/null | grep -qE '^default[[:space:]]+dev[[:space:]]+tailscale0([[:space:]]|$)'; then
     if [ ! -f /var/lib/bobarev-shell-mullvad/config ] && [ ! -f /etc/bobarev-tailscale/exit-node ]; then
-        if ! ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 && ! ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1 && ! ping -c 1 -W 3 77.88.8.8 >/dev/null 2>&1; then
+        if ! ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 && ! ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1 && ! ping -c 1 -W 3 9.9.9.9 >/dev/null 2>&1; then
             tailscale set --exit-node= 2>/dev/null || true
         fi
     fi
@@ -2515,7 +2515,7 @@ if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-r
     if [ ! -f /etc/systemd/resolved.conf.d/90-bobarev-shell-mullvad.conf ]; then
         cat << 'EOF_RES' > /etc/systemd/resolved.conf.d/99-bobarev-universal-dns.conf
 [Resolve]
-DNS=1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 77.88.8.8 2606:4700:4700::1111 2001:4860:4860::8888
+DNS=1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 2606:4700:4700::1111 2001:4860:4860::8888
 FallbackDNS=9.9.9.9 149.112.112.112 77.88.8.1
 Domains=~.
 DNSStubListener=yes
@@ -2525,7 +2525,7 @@ EOF_RES
     fi
     systemctl restart systemd-resolved 2>/dev/null || true
     if [ -n "$WAN_IF" ] && command -v resolvectl >/dev/null 2>&1 && [ "$MULLVAD_ACTIVE" = false ]; then
-        resolvectl dns "$WAN_IF" 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 77.88.8.8 2>/dev/null || true
+        resolvectl dns "$WAN_IF" 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 2>/dev/null || true
         resolvectl default-route "$WAN_IF" yes 2>/dev/null || true
         resolvectl flush-caches 2>/dev/null || true
     fi
@@ -2539,7 +2539,7 @@ if [ -f /etc/resolv.conf ] && ! grep -qE '^[[:space:]]*nameserver[[:space:]]+127
             cat /etc/resolv.conf 2>/dev/null || true
             echo "nameserver 1.1.1.1"
             echo "nameserver 8.8.8.8"
-            echo "nameserver 77.88.8.8"
+            echo "nameserver 9.9.9.9"
         } > /etc/resolv.conf.bobarev.tmp && mv -f /etc/resolv.conf.bobarev.tmp /etc/resolv.conf 2>/dev/null || true
     fi
 fi
@@ -2549,12 +2549,12 @@ fi
 sleep 1
 if grep -qE '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53' /etc/resolv.conf 2>/dev/null; then
     if ! getent hosts cloudflare.com >/dev/null 2>&1 && ! getent hosts raw.githubusercontent.com >/dev/null 2>&1 && ! getent hosts ya.ru >/dev/null 2>&1; then
-        if ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1 || ping -c 1 -W 2 77.88.8.8 >/dev/null 2>&1; then
+        if ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1 || ping -c 1 -W 2 9.9.9.9 >/dev/null 2>&1; then
             rm -f /etc/resolv.conf 2>/dev/null || true
             cat << 'EOF_DIRECT' > /etc/resolv.conf
 nameserver 1.1.1.1
 nameserver 8.8.8.8
-nameserver 77.88.8.8
+nameserver 9.9.9.9
 nameserver 1.0.0.1
 options edns0 timeout:2 attempts:2
 EOF_DIRECT
@@ -14788,7 +14788,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.20.68"}
+        headers={"User-Agent": "BobarevShell/3.20.69"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

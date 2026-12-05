@@ -6,7 +6,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.74"
+SCRIPT_VERSION="3.20.75"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15374,7 +15374,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.20.74"}
+        headers={"User-Agent": "BobarevShell/3.20.75"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

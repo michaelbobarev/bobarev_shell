@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.79 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.80 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.79"
+SCRIPT_VERSION="3.20.80"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -5197,18 +5197,20 @@ print_cloudflare_nginx_mtls_links() {
         echo -e "${C_YELLOW} Режим Cloudflare Nginx+mTLS ещё не настроен (запустите пункт 1).${C_RESET}"
         return 0
     fi
-    local enc_path link_dom link_clean trans_label note_label
+    local enc_path link_dom link_clean trans_label note_label frag_params fm_encoded
     enc_path=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$x_path")
+    frag_params="fragment=40-60,30-50,tlshello"
+    fm_encoded="%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2240-60%22%2C%22delay%22%3A%2230-50%22%7D%7D%5D%7D"
     if [ "$x_trans" = "ws" ]; then
-        link_dom="vless://${x_uuid}@${cf_dom}:443?type=ws&encryption=none&path=${enc_path}&host=${cf_dom}&security=tls&fp=chrome&alpn=http%2F1.1&sni=${cf_dom}#${hname}-WS-CDN"
-        link_clean="vless://${x_uuid}@${cf_clean}:443?type=ws&encryption=none&path=${enc_path}&host=${cf_dom}&security=tls&fp=chrome&alpn=http%2F1.1&sni=${cf_dom}#${hname}-WS-CDN-CleanIP"
+        link_dom="vless://${x_uuid}@${cf_dom}:443?type=ws&encryption=none&path=${enc_path}&host=${cf_dom}&security=tls&fp=chrome&alpn=http%2F1.1&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-WS-CDN"
+        link_clean="vless://${x_uuid}@${cf_clean}:443?type=ws&encryption=none&path=${enc_path}&host=${cf_dom}&security=tls&fp=chrome&alpn=http%2F1.1&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-WS-CDN-CleanIP"
         trans_label="WebSocket (ws)"
-        note_label="alpn=http/1.1, WebSocket"
+        note_label="alpn=http/1.1, WebSocket + TLS Fragment"
     else
-        link_dom="vless://${x_uuid}@${cf_dom}:443?type=xhttp&encryption=none&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}#${hname}-XHTTP-CDN"
-        link_clean="vless://${x_uuid}@${cf_clean}:443?type=xhttp&encryption=none&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}#${hname}-XHTTP-CDN-CleanIP"
+        link_dom="vless://${x_uuid}@${cf_dom}:443?type=xhttp&encryption=none&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-CDN"
+        link_clean="vless://${x_uuid}@${cf_clean}:443?type=xhttp&encryption=none&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-CDN-CleanIP"
         trans_label="XHTTP packet-up"
-        note_label="alpn=h2, mode=packet-up"
+        note_label="alpn=h2, mode=packet-up + TLS Fragment"
     fi
 
     echo -e "\n${C_CYAN} === CLOUDFLARE CDN (NGINX + mTLS + ${trans_label}) ===${C_RESET}"

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.73 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.74 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.73"
+SCRIPT_VERSION="3.20.74"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15374,7 +15374,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.20.73"}
+        headers={"User-Agent": "BobarevShell/3.20.74"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%
@@ -16102,7 +16102,7 @@ menu_connections_proxies() {
             "2" "Каскад: VLESS-XHTTP + Finalmask (+ MASQUE)" \
             "3" "Каскад: VLESS-XHTTP + Hysteria 2 QUIC (+ MASQUE)" \
             "4" "Каскад / Шлюз: VLESS-XHTTP + Tailscale / Mullvad" \
-            "5" "Зарубежный VPS за Cloudflare CDN: VLESS (WS / XHTTP) + TLS" \
+            "5" "Зарубежный VPS за Cloudflare CDN: VLESS-XHTTP (Nginx mTLS)" \
             "6" "Резервный L3-VPN: AmneziaWG 3.1 (HeaderKey + RandomTrailers)" \
             "7" "Каскад / Шлюз: VLESS-XHTTP + Yggdrasil (TLS + 200::/7)" \
             "0" "⬅ Назад"; then

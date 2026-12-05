@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.70 — комплексная настройка VPS: безопасность,
+# Bobarev Shell v3.20.73 — комплексная настройка VPS: безопасность,
 # Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
 # AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
 # Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.70"
+SCRIPT_VERSION="3.20.73"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -940,6 +940,8 @@ apply_global_vless_to_active_xray() {
         render_xray_ygg_entry_config "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST" "$S2_YGG_IPV6" "${S2_YGG_XRAY_PORT:-10444}" "$S2_YGG_ENC_KEY" "${YGG_DIRECT_200:-true}" "/bbrv-stream" "${S2_YGG_UUID:-$XRAY_UUID}"
     elif [ "${CASCADE_ROLE:-}" = "ru_entry" ]; then
         render_xray_server_config "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$XRAY_SNI" "tailscale_exit" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST"
+    elif [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ]; then
+        render_xray_cloudflare_nginx_mtls_config "${CF_XRAY_LOCAL_PORT:-10000}" "$XRAY_UUID" "${CF_XHTTP_PATH:-${XRAY_XHTTP_PATH:-/api/v1/stream}}" "${VLESS_OUT_MODE:-direct}"
     elif [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_vless" ]; then
         local cf_dom="${CF_CDN_DOMAIN:-${XRAY_SNI:-}}"
         local cf_fmode="${CF_FRONT_MODE:-hybrid}"
@@ -4643,7 +4645,11 @@ switch_cloudflare_cdn_exit_mode_interactive() {
             ;;
     esac
 
-    render_xray_cloudflare_cdn_config "$direct_port" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$cf_dom" "$target_out" "$XRAY_XHTTP_PATH" "$cf_fmode" "$cf_lport" "$CF_ACTIVE_SSL_CERT" "$CF_ACTIVE_SSL_KEY" "$cf_trans"
+    if [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ]; then
+        render_xray_cloudflare_nginx_mtls_config "${CF_XRAY_LOCAL_PORT:-10000}" "$XRAY_UUID" "${CF_XHTTP_PATH:-/api/v1/stream}" "$target_out"
+    else
+        render_xray_cloudflare_cdn_config "$direct_port" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$cf_dom" "$target_out" "$XRAY_XHTTP_PATH" "$cf_fmode" "$cf_lport" "$CF_ACTIVE_SSL_CERT" "$CF_ACTIVE_SSL_KEY" "$cf_trans"
+    fi
     if [ -s /etc/xray/vless_users.list ]; then
         rebuild_xray_inbound_clients
     fi
@@ -4891,11 +4897,16 @@ setup_cloudflare_cdn_vless_wizard() {
 
     local tr_choice=""
     if ! smart_menu "2/5. Протокол транспорта через Cloudflare CDN" "
-Выберите транспорт для прохождения через оранжевое облачко Cloudflare:" 18 "$WT_WIDTH" 3 "tr_choice" \
+Выберите транспорт для прохождения через оранжевое облачко Cloudflare:" 19 "$WT_WIDTH" 4 "tr_choice" \
         "1" " Dual: WS + XHTTP за Nginx (Shadowrocket + Podkop/v2rayN одновременно)" \
         "2" " Только VLESS + WebSocket + TLS (Shadowrocket)" \
-        "3" " Только VLESS + XHTTP + TLS (Прямой Xray TLS для Podkop, v2rayN, v2rayNG)"; then
+        "3" " Только VLESS + XHTTP + TLS (Прямой Xray TLS для Podkop, v2rayN, v2rayNG)" \
+        "4" " VLESS + XHTTP за Nginx (mTLS + Заглушка -> Xray 127.0.0.1:10000)"; then
         return 0
+    fi
+    if [ "$tr_choice" = "4" ]; then
+        setup_cloudflare_cdn_nginx_mtls_wizard "$cf_domain"
+        return $?
     fi
     local cf_transport="dual"
     [ "$tr_choice" = "2" ] && cf_transport="ws"
@@ -5061,6 +5072,415 @@ EOF
     verify_cloudflare_cdn_edge "$cf_domain" "$cf_listen_port" "$pub_ip" "$pub_ip6" "$cf_transport"
 }
 
+render_xray_cloudflare_nginx_mtls_config() {
+    local x_in_port="${1:-10000}"
+    local x_uuid="$2"
+    local x_path="${3:-/api/v1/stream}"
+    local out_m="${4:-direct}"
+    [[ "$x_path" != /* ]] && x_path="/${x_path}"
+    local out_json="" rule_out_tag="direct"
+    if [ "$out_m" = "masque" ]; then
+        out_json='{
+      "tag": "masque-out",
+      "protocol": "freedom",
+      "streamSettings": { "sockopt": { "dialerProxy": "usque-raw", "domainStrategy": "UseIPv4", "tcpNoDelay": true } }
+    },
+    {
+      "tag": "usque-raw",
+      "protocol": "socks",
+      "settings": { "servers": [{ "address": "127.0.0.1", "port": 1080 }] }
+    },
+    { "tag": "direct", "protocol": "freedom" },
+    { "tag": "block", "protocol": "blackhole" }'
+        rule_out_tag="masque-out"
+    elif [ "$out_m" = "wg0" ]; then
+        out_json='{
+      "tag": "wg0-out",
+      "protocol": "freedom",
+      "streamSettings": { "sockopt": { "interface": "wg0", "domainStrategy": "UseIPv4", "tcpNoDelay": true } }
+    },
+    { "tag": "block", "protocol": "blackhole" }'
+        rule_out_tag="wg0-out"
+    else
+        out_json='{
+      "tag": "direct",
+      "protocol": "freedom",
+      "streamSettings": { "sockopt": { "domainStrategy": "UseIPv4v6", "tcpNoDelay": true } }
+    },
+    { "tag": "block", "protocol": "blackhole" }'
+    fi
+    mkdir -p /etc/xray
+    cat << XRAY_CF > /etc/xray/config.json
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "xhttp-cdn-in",
+      "listen": "127.0.0.1",
+      "port": ${x_in_port},
+      "protocol": "vless",
+      "settings": {
+        "clients": [{ "id": "${x_uuid}" }],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "none",
+        "xhttpSettings": {
+          "path": "${x_path}",
+          "mode": "packet-up"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"],
+        "routeOnly": true
+      }
+    }
+  ],
+  "outbounds": [
+    ${out_json}
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      { "type": "field", "protocol": ["bittorrent"], "outboundTag": "block" },
+      { "type": "field", "inboundTag": ["xhttp-cdn-in"], "outboundTag": "${rule_out_tag}" }
+    ]
+  }
+}
+XRAY_CF
+    chmod 600 /etc/xray/config.json
+}
+
+print_cloudflare_nginx_mtls_links() {
+    load_global_vless_credentials || true
+    if [ -f /etc/default/bobarev-cascade ]; then
+        # shellcheck disable=SC1091
+        source /etc/default/bobarev-cascade
+    fi
+    local cf_dom="${CF_CDN_DOMAIN:-}"
+    local x_uuid="${XRAY_UUID:-}"
+    local x_path="${CF_XHTTP_PATH:-/api/v1/stream}"
+    local cf_clean="${CF_CLEAN_IP:-104.16.132.229}"
+    local hname
+    hname=$(hostname -s 2>/dev/null || echo "VPS")
+    if [ -z "$cf_dom" ] || [ -z "$x_uuid" ]; then
+        echo -e "${C_YELLOW} Режим Cloudflare Nginx+mTLS ещё не настроен (запустите пункт 7).${C_RESET}"
+        return 0
+    fi
+    local enc_path
+    enc_path=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$x_path")
+    local link_dom="vless://${x_uuid}@${cf_dom}:443?type=xhttp&encryption=none&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}#${hname}-XHTTP-CDN"
+    local link_clean="vless://${x_uuid}@${cf_clean}:443?type=xhttp&encryption=none&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}#${hname}-XHTTP-CDN-CleanIP"
+
+    echo -e "\n${C_CYAN} === CLOUDFLARE CDN (NGINX + mTLS + XHTTP packet-up) ===${C_RESET}"
+    echo -e " Домен: ${C_BOLD}${C_GREEN}${cf_dom}:443${C_RESET} | Внутренний Xray: 127.0.0.1:${CF_XRAY_LOCAL_PORT:-10000} | Path: ${x_path}"
+    echo -e "\n ${C_GREEN}1) Основная ссылка через домен Cloudflare (alpn=h2, mode=packet-up):${C_RESET}"
+    echo -e " ${C_BOLD}${C_GREEN}${link_dom}${C_RESET}"
+    if command -v qrencode >/dev/null 2>&1; then
+        qrencode -t ANSIUTF8 -m 1 "$link_dom" 2>/dev/null || true
+    fi
+    echo -e "\n ${C_YELLOW}2) Резервная ссылка через чистый Anycast IP Cloudflare (${cf_clean}:443):${C_RESET}"
+    echo -e " ${C_BOLD}${C_YELLOW}${link_clean}${C_RESET}"
+    if command -v qrencode >/dev/null 2>&1; then
+        qrencode -t ANSIUTF8 -m 1 "$link_clean" 2>/dev/null || true
+    fi
+    echo -e "\n${C_CYAN} Чек-лист панели Cloudflare Dashboard:${C_RESET}"
+    echo -e "  • DNS: A-запись -> IP_VPS, Proxy status = Proxied (оранжевое облако)"
+    echo -e "  • SSL/TLS -> Overview: Full (strict)"
+    echo -e "  • SSL/TLS -> Origin Server: Origin CA (15 years) + Authenticated Origin Pulls: ON"
+    echo -e "  • Network: HTTP/2 to Origin = ON, gRPC = ON"
+    echo -e "  • Caching -> Cache Rules: Hostname equals ${cf_dom} -> Bypass cache"
+    echo -e "  • Проверка лога на сервере: tail -f /var/log/nginx/access.log\n"
+}
+
+setup_cloudflare_cdn_nginx_mtls_wizard() {
+    echo -e "${C_CYAN} === CLOUDFLARE CDN: NGINX (mTLS + ЗАГЛУШКА) -> XRAY XHTTP ===${C_RESET}\n"
+    ensure_xray_installed || return 1
+    apt-get update -qq >/dev/null 2>&1 || true
+    apt-get install -y -qq nginx curl qrencode python3 ufw >/dev/null 2>&1 || true
+
+    local cf_dom="${1:-}" x_path="/api/v1/stream" x_in_port="10000"
+    if [ -z "$cf_dom" ]; then
+        local cur_dom=""
+        [ -f /etc/default/bobarev-cascade ] && cur_dom=$(awk -F= '$1=="CF_CDN_DOMAIN"{gsub(/["\047[:space:]]/,"",$2);print $2;exit}' /etc/default/bobarev-cascade 2>/dev/null || true)
+        prompt_default "1/4. Поддомен в Cloudflare (например, assets.example.com):" "${cur_dom}" cf_dom
+        [ "$MODULE_CANCELED" = true ] || [ -z "$cf_dom" ] && return 0
+        cf_dom=$(printf '%s' "$cf_dom" | tr -d '[:space:]')
+    fi
+
+    prompt_default "2/4. Нейтральный XHTTP Path:" "/api/v1/stream" x_path
+    [ "$MODULE_CANCELED" = true ] && return 0
+    [[ "$x_path" != /* ]] && x_path="/${x_path}"
+    prompt_default "3/4. Локальный порт Xray (127.0.0.1):" "10000" x_in_port
+    [ "$MODULE_CANCELED" = true ] && return 0
+
+    ensure_or_init_global_vless_inbound_interactive "Cloudflare CDN (Nginx mTLS -> Xray 127.0.0.1:${x_in_port})" || return 0
+    load_global_vless_credentials || return 1
+
+    mkdir -p /etc/ssl/cf
+    if [ ! -s /etc/ssl/cf/origin.crt ] || [ ! -s /etc/ssl/cf/origin.key ] || prompt_yn "Вставить/обновить сертификат Cloudflare Origin CA (15 лет) в /etc/ssl/cf/?" "false"; then
+        ensure_cloudflare_tls_cert "$cf_dom" "true" || true
+        if [ -s "${CF_ACTIVE_SSL_CERT:-}" ] && [ -s "${CF_ACTIVE_SSL_KEY:-}" ]; then
+            cp -f "$CF_ACTIVE_SSL_CERT" /etc/ssl/cf/origin.crt
+            cp -f "$CF_ACTIVE_SSL_KEY" /etc/ssl/cf/origin.key
+            chmod 600 /etc/ssl/cf/origin.key
+        fi
+    fi
+    if [ ! -s /etc/ssl/cf/origin.crt ] || [ ! -s /etc/ssl/cf/origin.key ]; then
+        echo -e "${C_RED} Отсутствуют /etc/ssl/cf/origin.crt или origin.key. Настройка прервана.${C_RESET}"
+        return 1
+    fi
+
+    echo -e "${C_BLUE} Загрузка корневого сертификата mTLS Cloudflare (authenticated_origin_pull_ca.pem)...${C_RESET}"
+    if ! curl -fsSL --max-time 10 https://developers.cloudflare.com/ssl/static/authenticated_origin_pull_ca.pem -o /etc/ssl/cf/cloudflare-aop.pem; then
+        echo -e "${C_RED} Не удалось скачать cloudflare-aop.pem для mTLS.${C_RESET}"
+        return 1
+    fi
+
+    local out_m="direct" out_choice=""
+    if smart_menu "4/4. Выбор выхода в интернет с этого VPS" "Как выпускать трафик после Xray?" 16 "$WT_WIDTH" 3 "out_choice" \
+        "1" " Чистый IP самого VPS (Direct)" \
+        "2" " Через Cloudflare MASQUE (Usque 127.0.0.1:1080)" \
+        "3" " Через WireGuard (wg0)"; then
+        case "$out_choice" in
+            2)
+                if install_and_setup_usque "l4-socks" "false"; then
+                    out_m="masque"
+                fi
+                ;;
+            3)
+                if setup_hybrid_wg_routing; then
+                    out_m="wg0"
+                fi
+                ;;
+        esac
+    fi
+
+    # Реалистичная заглушка StreamAsset Hub (без внешних зависимостей)
+    mkdir -p /var/www/decoy
+    cat << 'HTML_DECOY' > /var/www/decoy/index.html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Media Assets Portal — Sign In</title>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f1f5f9; --muted:#94a3b8; --accent:#2563eb; --accent-hover:#1d4ed8; --error-bg:rgba(239,68,68,.12); --error-border:rgba(239,68,68,.35); --error-text:#fca5a5; }
+    * { box-sizing:border-box; margin:0; padding:0; }
+    body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:radial-gradient(circle at top,#1e293b 0%,var(--bg) 65%); color:var(--text); min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:24px; }
+    .card { width:100%; max-width:400px; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:32px; box-shadow:0 20px 45px rgba(0,0,0,.45); }
+    .brand { display:flex; align-items:center; gap:12px; margin-bottom:24px; }
+    .logo { width:38px; height:38px; border-radius:9px; background:var(--accent); display:grid; place-items:center; flex-shrink:0; }
+    .brand-title { font-size:17px; font-weight:600; }
+    .brand-sub { font-size:12px; color:var(--muted); margin-top:2px; }
+    .alert { display:none; background:var(--error-bg); border:1px solid var(--error-border); color:var(--error-text); font-size:13px; line-height:1.45; padding:10px 12px; border-radius:8px; margin-bottom:18px; }
+    .alert.visible { display:block; }
+    .field { margin-bottom:16px; }
+    label { display:block; font-size:13px; color:var(--muted); margin-bottom:6px; }
+    input[type="email"],input[type="password"] { width:100%; padding:10px 12px; font-size:14px; color:var(--text); background:#0f172a; border:1px solid var(--border); border-radius:8px; outline:none; }
+    input:focus { border-color:var(--accent); }
+    .row { display:flex; align-items:center; justify-content:space-between; font-size:13px; color:var(--muted); margin:6px 0 22px; }
+    .checkbox { display:flex; align-items:center; gap:8px; cursor:pointer; }
+    .help-link { color:#60a5fa; text-decoration:none; }
+    button { width:100%; padding:11px 14px; font-size:14px; font-weight:600; border-radius:8px; cursor:pointer; border:none; }
+    .btn-primary { background:var(--accent); color:#fff; }
+    .btn-primary:hover { background:var(--accent-hover); }
+    .divider { display:flex; align-items:center; gap:12px; color:var(--muted); font-size:12px; margin:18px 0; }
+    .divider::before,.divider::after { content:""; flex:1; height:1px; background:var(--border); }
+    .btn-sso { background:transparent; color:var(--text); border:1px solid var(--border); font-weight:500; }
+    .footer { margin-top:20px; text-align:center; font-size:12px; color:#64748b; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <div class="logo" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg></div>
+      <div><div class="brand-title">StreamAsset Hub</div><div class="brand-sub">Corporate Media &amp; Distribution Portal</div></div>
+    </div>
+    <div id="alert" class="alert" role="alert"></div>
+    <form id="loginForm" autocomplete="off">
+      <div class="field"><label for="email">Corporate Email</label><input id="email" type="email" placeholder="name@company.internal" required></div>
+      <div class="field"><label for="password">Password</label><input id="password" type="password" placeholder="••••••••••••" required></div>
+      <div class="row"><label class="checkbox"><input type="checkbox"><span>Keep session active</span></label><a href="#" class="help-link" id="resetLink">Reset access</a></div>
+      <button type="submit" class="btn-primary" id="submitBtn">Sign In</button>
+    </form>
+    <div class="divider">or</div>
+    <button type="button" class="btn-sso" id="ssoBtn">Continue with Enterprise SSO</button>
+  </main>
+  <footer class="footer">Internal DAM Node · Authorized personnel only · v4.18.2</footer>
+  <script>
+    const alertBox=document.getElementById('alert'),submitBtn=document.getElementById('submitBtn');
+    const showError=(m)=>{alertBox.textContent=m;alertBox.classList.add('visible');};
+    document.getElementById('loginForm').addEventListener('submit',(e)=>{e.preventDefault();alertBox.classList.remove('visible');submitBtn.disabled=true;submitBtn.textContent='Verifying credentials...';setTimeout(()=>{submitBtn.disabled=false;submitBtn.textContent='Sign In';showError('Authentication failed. Invalid credentials or account not provisioned.');},650);});
+    document.getElementById('ssoBtn').addEventListener('click',()=>showError('SSO gateway unavailable from public network. Connect via corporate VPN.'));
+    document.getElementById('resetLink').addEventListener('click',(e)=>{e.preventDefault();showError('Self-service password reset is disabled. Contact your system administrator.');});
+  </script>
+</body>
+</html>
+HTML_DECOY
+    chown -R www-data:www-data /var/www/decoy 2>/dev/null || true
+    chmod -R 755 /var/www/decoy
+
+    # Чистим старые конфликты nginx на 443 и настраиваем cf-decoy с mTLS
+    rm -f /etc/nginx/bobarev-cf-stream.conf /etc/nginx/conf.d/bobarev-cf-ws.conf /etc/nginx/conf.d/xray-selfsteal.conf /etc/nginx/sites-enabled/default
+    sed -i '/bobarev-cf-stream\.conf/d' /etc/nginx/nginx.conf 2>/dev/null || true
+    cat << NGINX_CF > /etc/nginx/sites-available/cf-decoy
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name ${cf_dom};
+    server_tokens off;
+
+    ssl_certificate /etc/ssl/cf/origin.crt;
+    ssl_certificate_key /etc/ssl/cf/origin.key;
+
+    ssl_client_certificate /etc/ssl/cf/cloudflare-aop.pem;
+    ssl_verify_client on;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+
+    root /var/www/decoy;
+    index index.html;
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+
+    location ^~ ${x_path} {
+        proxy_pass http://127.0.0.1:${x_in_port};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+
+        proxy_buffering off;
+        proxy_request_buffering off;
+        gzip off;
+        client_max_body_size 0;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+NGINX_CF
+    ln -sf /etc/nginx/sites-available/cf-decoy /etc/nginx/sites-enabled/cf-decoy
+
+    # Генерируем Xray конфиг только на 127.0.0.1:${x_in_port} без TLS (его держит Nginx + mTLS)
+    local out_json="" rule_out_tag="direct"
+    if [ "$out_m" = "masque" ]; then
+        out_json='{
+      "tag": "masque-out",
+      "protocol": "freedom",
+      "streamSettings": { "sockopt": { "dialerProxy": "usque-raw", "domainStrategy": "UseIPv4", "tcpNoDelay": true } }
+    },
+    {
+      "tag": "usque-raw",
+      "protocol": "socks",
+      "settings": { "servers": [{ "address": "127.0.0.1", "port": 1080 }] }
+    },
+    { "tag": "direct", "protocol": "freedom" },
+    { "tag": "block", "protocol": "blackhole" }'
+        rule_out_tag="masque-out"
+    elif [ "$out_m" = "wg0" ]; then
+        out_json='{
+      "tag": "wg0-out",
+      "protocol": "freedom",
+      "streamSettings": { "sockopt": { "interface": "wg0", "domainStrategy": "UseIPv4", "tcpNoDelay": true } }
+    },
+    { "tag": "block", "protocol": "blackhole" }'
+        rule_out_tag="wg0-out"
+    else
+        out_json='{
+      "tag": "direct",
+      "protocol": "freedom",
+      "streamSettings": { "sockopt": { "domainStrategy": "UseIPv4v6", "tcpNoDelay": true } }
+    },
+    { "tag": "block", "protocol": "blackhole" }'
+    fi
+
+    mkdir -p /etc/xray
+    cat << XRAY_CF > /etc/xray/config.json
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "xhttp-cdn-in",
+      "listen": "127.0.0.1",
+      "port": ${x_in_port},
+      "protocol": "vless",
+      "settings": {
+        "clients": [{ "id": "${XRAY_UUID}" }],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "none",
+        "xhttpSettings": {
+          "path": "${x_path}",
+          "mode": "packet-up"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"],
+        "routeOnly": true
+      }
+    }
+  ],
+  "outbounds": [
+    ${out_json}
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      { "type": "field", "protocol": ["bittorrent"], "outboundTag": "block" },
+      { "type": "field", "inboundTag": ["xhttp-cdn-in"], "outboundTag": "${rule_out_tag}" }
+    ]
+  }
+}
+XRAY_CF
+    chmod 600 /etc/xray/config.json
+
+    if ! $XRAY_BIN run -test -c /etc/xray/config.json; then
+        echo -e "${C_RED} Ошибка проверки /etc/xray/config.json.${C_RESET}"
+        return 1
+    fi
+    write_xray_service
+    safe_restart_systemd_service bobarev-xray.service
+
+    if ! nginx -t || ! systemctl enable --now nginx || ! systemctl restart nginx; then
+        echo -e "${C_RED} Ошибка запуска nginx. Проверьте /etc/nginx/sites-available/cf-decoy.${C_RESET}"
+        return 1
+    fi
+
+    if command -v ufw >/dev/null 2>&1; then
+        if prompt_yn "Закрыть 443/tcp в UFW только для официальных IP-подсетей Cloudflare (CF-Only)?" "true"; then
+            apply_cloudflare_only_ufw_port "443" "true"
+        else
+            apply_cloudflare_only_ufw_port "443" "false"
+        fi
+    fi
+
+    cat << EOF > /etc/default/bobarev-cascade
+CASCADE_ROLE="cloudflare_cdn_nginx_mtls"
+CF_CDN_DOMAIN="${cf_dom}"
+CF_LISTEN_PORT="443"
+CF_XRAY_LOCAL_PORT="${x_in_port}"
+CF_XHTTP_PATH="${x_path}"
+CF_CLEAN_IP="${CF_CLEAN_IP:-104.16.132.229}"
+VLESS_OUT_MODE="${out_m}"
+EOF
+    chmod 600 /etc/default/bobarev-cascade
+
+    print_cloudflare_nginx_mtls_links
+}
+
 manage_cloudflare_cdn_vless_menu() {
     while true; do
         MODULE_CANCELED=false
@@ -5076,15 +5496,17 @@ manage_cloudflare_cdn_vless_menu() {
             cur_cport="${CF_LISTEN_PORT:-443}"
             cur_ctrans="${CF_TRANSPORT:-ws}"
         fi
-        if systemctl is-active --quiet bobarev-xray.service 2>/dev/null && [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_vless" ] && [ -n "$cur_dom" ]; then
+        if systemctl is-active --quiet bobarev-xray.service 2>/dev/null && [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ] && [ -n "$cur_dom" ]; then
+            cf_state="Активен (Nginx+mTLS): ${cur_dom}:443 -> 127.0.0.1:${CF_XRAY_LOCAL_PORT:-10000} [Выход: ${cur_out}]"
+        elif systemctl is-active --quiet bobarev-xray.service 2>/dev/null && [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_vless" ] && [ -n "$cur_dom" ]; then
             cf_state="Активен: ${cur_dom}:${cur_cport} [${cur_ctrans^^} | ${cur_fmode} | Выход: ${cur_out}]"
         fi
 
         local cf_choice=""
-        if ! smart_menu "Зарубежный VPS за Cloudflare CDN: Прямой Xray WS/XHTTP + TLS (Меню 2 -> 5)" "
+        if ! smart_menu "Зарубежный VPS за Cloudflare CDN: Nginx (mTLS) -> Xray XHTTP (Меню 2 -> 5)" "
 Статус: ${cf_state}
-Прямой Xray-core VLESS (WebSocket или XHTTP) + TLS за оранжевым облачком Cloudflare:" 22 "$WT_WIDTH" 8 "cf_choice" \
-            "1" " Настроить VLESS (WebSocket / XHTTP) + TLS за Cloudflare CDN" \
+Защита VPS за Cloudflare (Origin CA + mTLS + Заглушка + UFW CF-Only):" 22 "$WT_WIDTH" 8 "cf_choice" \
+            "1" " Настроить VLESS-XHTTP за Cloudflare (Nginx mTLS + Заглушка + UFW)" \
             "2" " Выбрать выход в интернет: Чистый IP VPS / Cloudflare MASQUE / WireGuard" \
             "3" " Выбрать чистый Anycast IP Cloudflare для обхода фильтрации домена" \
             "4" " Настроить / вставить TLS-сертификат (Cloudflare Origin CA / Let's Encrypt)" \
@@ -5098,7 +5520,7 @@ manage_cloudflare_cdn_vless_menu() {
         clear
         case "$cf_choice" in
             1)
-                setup_cloudflare_cdn_vless_wizard || true
+                setup_cloudflare_cdn_nginx_mtls_wizard || true
                 pause_enter
                 ;;
             2)
@@ -5121,9 +5543,12 @@ manage_cloudflare_cdn_vless_menu() {
                 if [ -n "$cur_dom" ]; then
                     ensure_cloudflare_tls_cert "$cur_dom" "true" || true
                     load_global_vless_credentials || true
-                    if [ -n "${XRAY_UUID:-}" ]; then
-                        render_xray_cloudflare_cdn_config "${CF_DIRECT_REALITY_PORT:-8443}" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$cur_dom" "${VLESS_OUT_MODE:-direct}" "${XRAY_XHTTP_PATH:-/xhttp-stream}" "${CF_FRONT_MODE:-hybrid}" "${CF_LISTEN_PORT:-443}" "$CF_ACTIVE_SSL_CERT" "$CF_ACTIVE_SSL_KEY" "${CF_TRANSPORT:-ws}"
-                        safe_restart_systemd_service bobarev-xray.service
+                    if [ -s "${CF_ACTIVE_SSL_CERT:-}" ] && [ -s "${CF_ACTIVE_SSL_KEY:-}" ]; then
+                        mkdir -p /etc/ssl/cf
+                        cp -f "$CF_ACTIVE_SSL_CERT" /etc/ssl/cf/origin.crt
+                        cp -f "$CF_ACTIVE_SSL_KEY" /etc/ssl/cf/origin.key
+                        chmod 600 /etc/ssl/cf/origin.key
+                        nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true
                     fi
                 fi
                 pause_enter
@@ -5132,11 +5557,17 @@ manage_cloudflare_cdn_vless_menu() {
                 manage_vless_users_menu
                 ;;
             6)
-                print_cloudflare_cdn_vless_links
+                if [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ]; then
+                    print_cloudflare_nginx_mtls_links
+                else
+                    print_cloudflare_cdn_vless_links
+                fi
                 pause_enter
                 ;;
             7)
-                if prompt_yn "Остановить и отключить режим VLESS за Cloudflare CDN (bobarev-xray, usque)?" "false"; then
+                if prompt_yn "Остановить и отключить режим VLESS за Cloudflare CDN (bobarev-xray, usque, nginx)?" "false"; then
+                    rm -f /etc/nginx/sites-enabled/cf-decoy /etc/nginx/sites-available/cf-decoy
+                    systemctl reload nginx 2>/dev/null || true
                     if systemctl is-active --quiet wg-quick@wg0 2>/dev/null || [ -f /etc/wireguard/wg0.conf ]; then
                         disable_hybrid_wg_routing
                     fi
@@ -6508,7 +6939,8 @@ get_cascade_role_human() {
         foreign_hysteria_exit) echo "Каскад 2 -> 3: Сервер 2 (Зарубеж: Hysteria 2 QUIC -> Выход)" ;;
         ru_entry)              echo "Каскад / Шлюз 2 -> 4: Сервер 1 (VLESS-XHTTP -> Tailscale / Mullvad)" ;;
         foreign_warp_exit)     echo "Каскад / Шлюз 2 -> 4: Сервер 2 (Зарубеж: Tailscale -> Выход)" ;;
-        cloudflare_cdn_vless)  echo "Зарубежный VPS за Cloudflare CDN 2 -> 5 (VLESS-XHTTP + Nginx TLS)" ;;
+        cloudflare_cdn_vless)  echo "Зарубежный VPS за Cloudflare CDN 2 -> 5 (Прямой Xray TLS)" ;;
+        cloudflare_cdn_nginx_mtls) echo "Зарубежный VPS за Cloudflare CDN 2 -> 5 (Nginx mTLS + Заглушка -> Xray XHTTP)" ;;
         ru_ygg_entry)          echo "Каскад 2 -> 7: Сервер 1 (РФ/Дом: VLESS-XHTTP -> Yggdrasil TLS)" ;;
         foreign_ygg_exit)      echo "Каскад 2 -> 7: Сервер 2 (Зарубеж: Yggdrasil TLS -> Xray Выход)" ;;
         ygg_gateway)           echo "Одиночный шлюз 2 -> 7: Yggdrasil (ygg0 + Tailscale 200::/7)" ;;
@@ -14942,7 +15374,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.20.70"}
+        headers={"User-Agent": "BobarevShell/3.20.73"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

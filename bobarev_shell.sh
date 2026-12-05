@@ -1,8 +1,8 @@
 #!/bin/bash
-# Bobarev Shell v3.20.74 — комплексная настройка VPS: безопасность,
-# Tailscale, VLESS-XHTTP/REALITY (XMUX), Hysteria 2 (Port Hopping),
-# AmneziaWG 3.1, каскады и Dual Cloudflare CDN (WS + XHTTP).
-# Включает XTLS RealiTLScanner, UFW CF-Only и pre-flight аудит.
+# Bobarev Shell v3.20.75 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
+# Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
+# Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.75 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.76 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.75"
+SCRIPT_VERSION="3.20.76"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -4656,9 +4656,10 @@ switch_cloudflare_cdn_exit_mode_interactive() {
     write_xray_service
     safe_restart_systemd_service bobarev-xray.service
 
+    local save_role="${CASCADE_ROLE:-cloudflare_cdn_vless}"
     sed -i '/^CASCADE_ROLE=/d;/^VLESS_OUT_MODE=/d;/^FOREIGN_EXIT_MODE=/d' /etc/default/bobarev-cascade 2>/dev/null || true
     {
-        printf 'CASCADE_ROLE="cloudflare_cdn_vless"\n'
+        printf 'CASCADE_ROLE="%s"\n' "$save_role"
         printf 'VLESS_OUT_MODE="%s"\n' "$target_out"
         printf 'FOREIGN_EXIT_MODE="%s"\n' "$target_foreign"
     } >> /etc/default/bobarev-cascade
@@ -5105,7 +5106,7 @@ render_xray_cloudflare_nginx_mtls_config() {
         out_json='{
       "tag": "direct",
       "protocol": "freedom",
-      "streamSettings": { "sockopt": { "domainStrategy": "UseIPv4v6", "tcpNoDelay": true } }
+      "streamSettings": { "sockopt": { "domainStrategy": "AsIs", "tcpNoDelay": true } }
     },
     { "tag": "block", "protocol": "blackhole" }'
     fi
@@ -5399,7 +5400,7 @@ NGINX_CF
         out_json='{
       "tag": "direct",
       "protocol": "freedom",
-      "streamSettings": { "sockopt": { "domainStrategy": "UseIPv4v6", "tcpNoDelay": true } }
+      "streamSettings": { "sockopt": { "domainStrategy": "AsIs", "tcpNoDelay": true } }
     },
     { "tag": "block", "protocol": "blackhole" }'
     fi
@@ -15374,7 +15375,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.20.75"}
+        headers={"User-Agent": "BobarevShell/3.20.76"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

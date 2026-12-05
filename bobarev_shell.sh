@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.77 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.78 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.77"
+SCRIPT_VERSION="3.20.78"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -2296,10 +2296,16 @@ setup_self_steal_local_backend() {
 </html>
 HTML
 
+    local ngx_ver h2_param=" http2" h2_dir=""
+    ngx_ver=$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9][0-9.]*\).*|\1|p')
+    if [ -n "$ngx_ver" ] && [ "$(printf '%s\n1.25.1\n' "$ngx_ver" | sort -V | head -n 1)" = "1.25.1" ]; then
+        h2_param=""
+        h2_dir=$'\n    http2 on;'
+    fi
+
     cat > /etc/nginx/conf.d/xray-selfsteal.conf <<NGINX
 server {
-    listen 127.0.0.1:${backend_port} ssl;
-    http2 on;
+    listen 127.0.0.1:${backend_port} ssl${h2_param};${h2_dir}
     server_name ${domain};
 
     ssl_certificate /etc/letsencrypt/live/${domain}/fullchain.pem;
@@ -5361,11 +5367,17 @@ HTML_DECOY
     # Чистим старые конфликты nginx на 443 и настраиваем cf-decoy с mTLS
     rm -f /etc/nginx/bobarev-cf-stream.conf /etc/nginx/conf.d/bobarev-cf-ws.conf /etc/nginx/conf.d/xray-selfsteal.conf /etc/nginx/sites-enabled/default
     sed -i '/bobarev-cf-stream\.conf/d' /etc/nginx/nginx.conf 2>/dev/null || true
+    local ngx_ver h2_param=" http2" h2_dir=""
+    ngx_ver=$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9][0-9.]*\).*|\1|p')
+    if [ -n "$ngx_ver" ] && [ "$(printf '%s\n1.25.1\n' "$ngx_ver" | sort -V | head -n 1)" = "1.25.1" ]; then
+        h2_param=""
+        h2_dir=$'\n    http2 on;'
+    fi
+
     cat << NGINX_CF > /etc/nginx/sites-available/cf-decoy
 server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
-    http2 on;
+    listen 443 ssl${h2_param};
+    listen [::]:443 ssl${h2_param};${h2_dir}
     server_name ${cf_dom};
     server_tokens off;
 

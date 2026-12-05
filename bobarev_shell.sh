@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.76 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.77 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.76"
+SCRIPT_VERSION="3.20.77"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -941,7 +941,7 @@ apply_global_vless_to_active_xray() {
     elif [ "${CASCADE_ROLE:-}" = "ru_entry" ]; then
         render_xray_server_config "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$XRAY_SNI" "tailscale_exit" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST"
     elif [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ]; then
-        render_xray_cloudflare_nginx_mtls_config "${CF_XRAY_LOCAL_PORT:-10000}" "$XRAY_UUID" "${CF_XHTTP_PATH:-${XRAY_XHTTP_PATH:-/api/v1/stream}}" "${VLESS_OUT_MODE:-direct}"
+        render_xray_cloudflare_nginx_mtls_config "${CF_XRAY_LOCAL_PORT:-10000}" "$XRAY_UUID" "${CF_XHTTP_PATH:-${XRAY_XHTTP_PATH:-/api/v1/stream}}" "${VLESS_OUT_MODE:-direct}" "${CF_TRANSPORT:-xhttp}"
     elif [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_vless" ]; then
         local cf_dom="${CF_CDN_DOMAIN:-${XRAY_SNI:-}}"
         local cf_fmode="${CF_FRONT_MODE:-hybrid}"
@@ -4646,7 +4646,7 @@ switch_cloudflare_cdn_exit_mode_interactive() {
     esac
 
     if [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ]; then
-        render_xray_cloudflare_nginx_mtls_config "${CF_XRAY_LOCAL_PORT:-10000}" "$XRAY_UUID" "${CF_XHTTP_PATH:-/api/v1/stream}" "$target_out"
+        render_xray_cloudflare_nginx_mtls_config "${CF_XRAY_LOCAL_PORT:-10000}" "$XRAY_UUID" "${CF_XHTTP_PATH:-/api/v1/stream}" "$target_out" "${CF_TRANSPORT:-xhttp}"
     else
         render_xray_cloudflare_cdn_config "$direct_port" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$cf_dom" "$target_out" "$XRAY_XHTTP_PATH" "$cf_fmode" "$cf_lport" "$CF_ACTIVE_SSL_CERT" "$CF_ACTIVE_SSL_KEY" "$cf_trans"
     fi
@@ -5078,7 +5078,23 @@ render_xray_cloudflare_nginx_mtls_config() {
     local x_uuid="$2"
     local x_path="${3:-/api/v1/stream}"
     local out_m="${4:-direct}"
+    local x_trans="${5:-${CF_TRANSPORT:-xhttp}}"
     [[ "$x_path" != /* ]] && x_path="/${x_path}"
+    local stream_json=""
+    if [ "$x_trans" = "ws" ]; then
+        stream_json="\"network\": \"ws\",
+        \"security\": \"none\",
+        \"wsSettings\": {
+          \"path\": \"${x_path}\"
+        }"
+    else
+        stream_json="\"network\": \"xhttp\",
+        \"security\": \"none\",
+        \"xhttpSettings\": {
+          \"path\": \"${x_path}\",
+          \"mode\": \"packet-up\"
+        }"
+    fi
     local out_json="" rule_out_tag="direct"
     if [ "$out_m" = "masque" ]; then
         out_json='{
@@ -5163,21 +5179,31 @@ print_cloudflare_nginx_mtls_links() {
     local cf_dom="${CF_CDN_DOMAIN:-}"
     local x_uuid="${XRAY_UUID:-}"
     local x_path="${CF_XHTTP_PATH:-/api/v1/stream}"
+    local x_trans="${CF_TRANSPORT:-xhttp}"
     local cf_clean="${CF_CLEAN_IP:-104.16.132.229}"
     local hname
     hname=$(hostname -s 2>/dev/null || echo "VPS")
     if [ -z "$cf_dom" ] || [ -z "$x_uuid" ]; then
-        echo -e "${C_YELLOW} Режим Cloudflare Nginx+mTLS ещё не настроен (запустите пункт 7).${C_RESET}"
+        echo -e "${C_YELLOW} Режим Cloudflare Nginx+mTLS ещё не настроен (запустите пункт 1).${C_RESET}"
         return 0
     fi
-    local enc_path
+    local enc_path link_dom link_clean trans_label note_label
     enc_path=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$x_path")
-    local link_dom="vless://${x_uuid}@${cf_dom}:443?type=xhttp&encryption=none&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}#${hname}-XHTTP-CDN"
-    local link_clean="vless://${x_uuid}@${cf_clean}:443?type=xhttp&encryption=none&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}#${hname}-XHTTP-CDN-CleanIP"
+    if [ "$x_trans" = "ws" ]; then
+        link_dom="vless://${x_uuid}@${cf_dom}:443?type=ws&encryption=none&path=${enc_path}&host=${cf_dom}&security=tls&fp=chrome&alpn=http%2F1.1&sni=${cf_dom}#${hname}-WS-CDN"
+        link_clean="vless://${x_uuid}@${cf_clean}:443?type=ws&encryption=none&path=${enc_path}&host=${cf_dom}&security=tls&fp=chrome&alpn=http%2F1.1&sni=${cf_dom}#${hname}-WS-CDN-CleanIP"
+        trans_label="WebSocket (ws)"
+        note_label="alpn=http/1.1, WebSocket"
+    else
+        link_dom="vless://${x_uuid}@${cf_dom}:443?type=xhttp&encryption=none&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}#${hname}-XHTTP-CDN"
+        link_clean="vless://${x_uuid}@${cf_clean}:443?type=xhttp&encryption=none&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}#${hname}-XHTTP-CDN-CleanIP"
+        trans_label="XHTTP packet-up"
+        note_label="alpn=h2, mode=packet-up"
+    fi
 
-    echo -e "\n${C_CYAN} === CLOUDFLARE CDN (NGINX + mTLS + XHTTP packet-up) ===${C_RESET}"
+    echo -e "\n${C_CYAN} === CLOUDFLARE CDN (NGINX + mTLS + ${trans_label}) ===${C_RESET}"
     echo -e " Домен: ${C_BOLD}${C_GREEN}${cf_dom}:443${C_RESET} | Внутренний Xray: 127.0.0.1:${CF_XRAY_LOCAL_PORT:-10000} | Path: ${x_path}"
-    echo -e "\n ${C_GREEN}1) Основная ссылка через домен Cloudflare (alpn=h2, mode=packet-up):${C_RESET}"
+    echo -e "\n ${C_GREEN}1) Основная ссылка через домен Cloudflare (${note_label}):${C_RESET}"
     echo -e " ${C_BOLD}${C_GREEN}${link_dom}${C_RESET}"
     if command -v qrencode >/dev/null 2>&1; then
         qrencode -t ANSIUTF8 -m 1 "$link_dom" 2>/dev/null || true
@@ -5211,10 +5237,16 @@ setup_cloudflare_cdn_nginx_mtls_wizard() {
         cf_dom=$(printf '%s' "$cf_dom" | tr -d '[:space:]')
     fi
 
-    prompt_default "2/4. Нейтральный XHTTP Path:" "/api/v1/stream" x_path
+    local x_trans="xhttp" tr_choice=""
+    if smart_menu "2/5. Выбор транспорта за Cloudflare CDN" "Какой транспорт использовать между Nginx и Xray?" 14 "$WT_WIDTH" 2 "tr_choice" \
+        "1" " XHTTP (packet-up, alpn=h2) — эталонный режим" \
+        "2" " WebSocket (ws, alpn=http/1.1) — стабильный через любые Edge CDN"; then
+        [ "$tr_choice" = "2" ] && x_trans="ws"
+    fi
+    prompt_default "3/5. Нейтральный Path (${x_trans}):" "/api/v1/stream" x_path
     [ "$MODULE_CANCELED" = true ] && return 0
     [[ "$x_path" != /* ]] && x_path="/${x_path}"
-    prompt_default "3/4. Локальный порт Xray (127.0.0.1):" "10000" x_in_port
+    prompt_default "4/5. Локальный порт Xray (127.0.0.1):" "10000" x_in_port
     [ "$MODULE_CANCELED" = true ] && return 0
 
     ensure_or_init_global_vless_inbound_interactive "Cloudflare CDN (Nginx mTLS -> Xray 127.0.0.1:${x_in_port})" || return 0
@@ -5241,7 +5273,7 @@ setup_cloudflare_cdn_nginx_mtls_wizard() {
     fi
 
     local out_m="direct" out_choice=""
-    if smart_menu "4/4. Выбор выхода в интернет с этого VPS" "Как выпускать трафик после Xray?" 16 "$WT_WIDTH" 3 "out_choice" \
+    if smart_menu "5/5. Выбор выхода в интернет с этого VPS" "Как выпускать трафик после Xray?" 16 "$WT_WIDTH" 3 "out_choice" \
         "1" " Чистый IP самого VPS (Direct)" \
         "2" " Через Cloudflare MASQUE (Usque 127.0.0.1:1080)" \
         "3" " Через WireGuard (wg0)"; then
@@ -5356,7 +5388,7 @@ server {
     location ^~ ${x_path} {
         proxy_pass http://127.0.0.1:${x_in_port};
         proxy_http_version 1.1;
-        proxy_set_header Connection "";
+        $([ "$x_trans" = "ws" ] && printf 'proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";' || printf 'proxy_set_header Connection "";')
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -5372,81 +5404,7 @@ server {
 NGINX_CF
     ln -sf /etc/nginx/sites-available/cf-decoy /etc/nginx/sites-enabled/cf-decoy
 
-    # Генерируем Xray конфиг только на 127.0.0.1:${x_in_port} без TLS (его держит Nginx + mTLS)
-    local out_json="" rule_out_tag="direct"
-    if [ "$out_m" = "masque" ]; then
-        out_json='{
-      "tag": "masque-out",
-      "protocol": "freedom",
-      "streamSettings": { "sockopt": { "dialerProxy": "usque-raw", "domainStrategy": "UseIPv4", "tcpNoDelay": true } }
-    },
-    {
-      "tag": "usque-raw",
-      "protocol": "socks",
-      "settings": { "servers": [{ "address": "127.0.0.1", "port": 1080 }] }
-    },
-    { "tag": "direct", "protocol": "freedom" },
-    { "tag": "block", "protocol": "blackhole" }'
-        rule_out_tag="masque-out"
-    elif [ "$out_m" = "wg0" ]; then
-        out_json='{
-      "tag": "wg0-out",
-      "protocol": "freedom",
-      "streamSettings": { "sockopt": { "interface": "wg0", "domainStrategy": "UseIPv4", "tcpNoDelay": true } }
-    },
-    { "tag": "block", "protocol": "blackhole" }'
-        rule_out_tag="wg0-out"
-    else
-        out_json='{
-      "tag": "direct",
-      "protocol": "freedom",
-      "streamSettings": { "sockopt": { "domainStrategy": "AsIs", "tcpNoDelay": true } }
-    },
-    { "tag": "block", "protocol": "blackhole" }'
-    fi
-
-    mkdir -p /etc/xray
-    cat << XRAY_CF > /etc/xray/config.json
-{
-  "log": { "loglevel": "warning" },
-  "inbounds": [
-    {
-      "tag": "xhttp-cdn-in",
-      "listen": "127.0.0.1",
-      "port": ${x_in_port},
-      "protocol": "vless",
-      "settings": {
-        "clients": [{ "id": "${XRAY_UUID}" }],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "xhttp",
-        "security": "none",
-        "xhttpSettings": {
-          "path": "${x_path}",
-          "mode": "packet-up"
-        }
-      },
-      "sniffing": {
-        "enabled": true,
-        "destOverride": ["http", "tls", "quic"],
-        "routeOnly": true
-      }
-    }
-  ],
-  "outbounds": [
-    ${out_json}
-  ],
-  "routing": {
-    "domainStrategy": "AsIs",
-    "rules": [
-      { "type": "field", "protocol": ["bittorrent"], "outboundTag": "block" },
-      { "type": "field", "inboundTag": ["xhttp-cdn-in"], "outboundTag": "${rule_out_tag}" }
-    ]
-  }
-}
-XRAY_CF
-    chmod 600 /etc/xray/config.json
+    render_xray_cloudflare_nginx_mtls_config "$x_in_port" "$XRAY_UUID" "$x_path" "$out_m" "$x_trans"
 
     if ! $XRAY_BIN run -test -c /etc/xray/config.json; then
         echo -e "${C_RED} Ошибка проверки /etc/xray/config.json.${C_RESET}"
@@ -5473,6 +5431,7 @@ CASCADE_ROLE="cloudflare_cdn_nginx_mtls"
 CF_CDN_DOMAIN="${cf_dom}"
 CF_LISTEN_PORT="443"
 CF_XRAY_LOCAL_PORT="${x_in_port}"
+CF_TRANSPORT="${x_trans}"
 CF_XHTTP_PATH="${x_path}"
 CF_CLEAN_IP="${CF_CLEAN_IP:-104.16.132.229}"
 VLESS_OUT_MODE="${out_m}"
@@ -5504,10 +5463,10 @@ manage_cloudflare_cdn_vless_menu() {
         fi
 
         local cf_choice=""
-        if ! smart_menu "Зарубежный VPS за Cloudflare CDN: Nginx (mTLS) -> Xray XHTTP (Меню 2 -> 5)" "
+        if ! smart_menu "Зарубежный VPS за Cloudflare CDN: Nginx (mTLS) -> Xray XHTTP/WS (Меню 2 -> 5)" "
 Статус: ${cf_state}
 Защита VPS за Cloudflare (Origin CA + mTLS + Заглушка + UFW CF-Only):" 22 "$WT_WIDTH" 8 "cf_choice" \
-            "1" " Настроить VLESS-XHTTP за Cloudflare (Nginx mTLS + Заглушка + UFW)" \
+            "1" " Настроить VLESS (XHTTP / WS) за Cloudflare (Nginx mTLS + Заглушка + UFW)" \
             "2" " Выбрать выход в интернет: Чистый IP VPS / Cloudflare MASQUE / WireGuard" \
             "3" " Выбрать чистый Anycast IP Cloudflare для обхода фильтрации домена" \
             "4" " Настроить / вставить TLS-сертификат (Cloudflare Origin CA / Let's Encrypt)" \
@@ -15375,7 +15334,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.20.76"}
+        headers={"User-Agent": "BobarevShell/3.20.77"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

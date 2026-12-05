@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.80 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.81 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.80"
+SCRIPT_VERSION="3.20.81"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -2668,6 +2668,85 @@ test_usque_large_payload() {
     return 1
 }
 
+scan_and_select_usque_endpoint() {
+    [ ! -s /etc/usque/config.json ] && return 1
+    [ ! -x /usr/local/bin/usque ] && return 1
+    echo -e "${C_BLUE} Автосканирование рабочих MASQUE-эндпоинтов и режимов (--http2 / QUIC порты)...${C_RESET}"
+    local res=""
+    res=$(python3 - << 'PY_SCAN' 2>/dev/null || true
+import json, subprocess, time, os
+
+cfg_path = "/etc/usque/config.json"
+data = json.load(open(cfg_path))
+cur_ip = data.get("endpoint_v4") or "162.159.198.2"
+
+candidates = []
+seen = set()
+def add(ip, port, h2):
+    k = (ip, port, h2)
+    if k not in seen:
+        seen.add(k)
+        candidates.append(k)
+
+# Сначала проверяем TCP+TLS HTTP/2 (лучше всего пробивает блокировку QUIC/UDP в РФ)
+add(cur_ip, 443, True)
+for ip in ["162.159.198.2", "162.159.198.1", "162.159.197.1", "162.159.197.2", "162.159.199.1"]:
+    add(ip, 443, True)
+for ip in [cur_ip, "162.159.198.1", "162.159.197.1"]:
+    for port in [443, 4443, 500, 4500]:
+        add(ip, port, False)
+
+tmp_cfg = "/tmp/usque_scan.json"
+for ip, port, h2 in candidates:
+    d = dict(data)
+    d["endpoint_v4"] = ip
+    d["endpoint_h2_v4"] = ip
+    with open(tmp_cfg, "w") as f:
+        json.dump(d, f)
+    cmd = ["/usr/local/bin/usque", "socks", "-c", tmp_cfg, "-b", "127.0.0.1", "-p", "10819", "-P", str(port)]
+    if h2:
+        cmd.append("--http2")
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(3.0)
+    r = subprocess.run(
+        ["curl", "-4sS", "--max-time", "4", "--socks5-hostname", "127.0.0.1:10819", "https://1.1.1.1/cdn-cgi/trace"],
+        capture_output=True, text=True
+    )
+    p.terminate()
+    try:
+        p.wait(timeout=2)
+    except Exception:
+        p.kill()
+    if "warp=" in r.stdout or "ip=" in r.stdout:
+        data["endpoint_v4"] = ip
+        data["endpoint_h2_v4"] = ip
+        with open(cfg_path, "w") as f:
+            json.dump(data, f, indent=2)
+        os.chmod(cfg_path, 0o600)
+        flags = []
+        if h2:
+            flags.append("--http2")
+        if port != 443:
+            flags.extend(["-P", str(port)])
+        print(f"{ip}|{port}|{' '.join(flags)}")
+        break
+
+if os.path.exists(tmp_cfg):
+    os.remove(tmp_cfg)
+PY_SCAN
+)
+    if [ -n "$res" ]; then
+        local win_ip win_port win_flags
+        win_ip=$(printf '%s' "$res" | cut -d'|' -f1)
+        win_port=$(printf '%s' "$res" | cut -d'|' -f2)
+        win_flags=$(printf '%s' "$res" | cut -d'|' -f3)
+        USQUE_SCAN_FLAGS="$win_flags"
+        echo -e "${C_GREEN} ✔ Найден рабочий MASQUE-эндпоинт: ${win_ip}:${win_port} (${win_flags:-QUIC})${C_RESET}"
+        return 0
+    fi
+    return 1
+}
+
 install_and_setup_usque() {
     # По умолчанию для NaiveProxy используем l4-socks (быстрый потоковый L4
     # TCP-прокси для IPv4 и IPv6,
@@ -2761,31 +2840,46 @@ install_and_setup_usque() {
         return 1
     fi
 
+    local extra_usque_flags=""
     if ! test_usque_large_payload; then
-        local alt_mode="socks"
-        [ "$proxy_mode" = "socks" ] && alt_mode="l4-socks"
-        echo -e "${C_YELLOW} Переключение режима туннеля Usque на '${alt_mode}' (MTU 1280)...${C_RESET}"
-        write_usque_systemd_unit "$alt_mode" "1280" ""
-        systemctl daemon-reload
-        systemctl restart usque.service
-        wait_for_usque_port || true
-        if test_usque_large_payload; then
-            proxy_mode="$alt_mode"
-        elif /usr/local/bin/usque "$proxy_mode" --help 2>&1 | grep -q -- "--http2"; then
-            echo -e "${C_YELLOW} Включаю фоллбэк MASQUE поверх TCP/HTTP2 (--http2)...${C_RESET}"
-            write_usque_systemd_unit "$proxy_mode" "1280" "--http2"
+        USQUE_SCAN_FLAGS=""
+        if scan_and_select_usque_endpoint; then
+            extra_usque_flags="${USQUE_SCAN_FLAGS}"
+            if printf '%s' "$extra_usque_flags" | grep -q -- "--http2"; then
+                proxy_mode="socks"
+            fi
+            write_usque_systemd_unit "$proxy_mode" "1280" "$extra_usque_flags"
             systemctl daemon-reload
             systemctl restart usque.service
             wait_for_usque_port || true
+        else
+            local alt_mode="socks"
+            [ "$proxy_mode" = "socks" ] && alt_mode="l4-socks"
+            echo -e "${C_YELLOW} Переключение режима туннеля Usque на '${alt_mode}' (MTU 1280)...${C_RESET}"
+            write_usque_systemd_unit "$alt_mode" "1280" ""
+            systemctl daemon-reload
+            systemctl restart usque.service
+            wait_for_usque_port || true
+            if test_usque_large_payload; then
+                proxy_mode="$alt_mode"
+            elif /usr/local/bin/usque socks --help 2>&1 | grep -q -- "--http2"; then
+                echo -e "${C_YELLOW} Включаю фоллбэк MASQUE поверх TCP/HTTP2 (socks --http2)...${C_RESET}"
+                proxy_mode="socks"
+                extra_usque_flags="--http2"
+                write_usque_systemd_unit "socks" "1280" "--http2"
+                systemctl daemon-reload
+                systemctl restart usque.service
+                wait_for_usque_port || true
+            fi
         fi
     fi
 
     if [ -f /etc/default/bobarev-cascade ]; then
-        if grep -q "^USQUE_MODE=" /etc/default/bobarev-cascade; then
-            sed -i "s/^USQUE_MODE=.*/USQUE_MODE="${proxy_mode}"/" /etc/default/bobarev-cascade
-        else
-            echo "USQUE_MODE="${proxy_mode}"" >> /etc/default/bobarev-cascade
-        fi
+        sed -i '/^USQUE_MODE=/d;/^USQUE_EXTRA_FLAGS=/d' /etc/default/bobarev-cascade 2>/dev/null || true
+        {
+            printf 'USQUE_MODE="%s"\n' "$proxy_mode"
+            printf 'USQUE_EXTRA_FLAGS="%s"\n' "$extra_usque_flags"
+        } >> /etc/default/bobarev-cascade
     fi
 
     return 0
@@ -3114,7 +3208,16 @@ nft delete table inet bobarev_usque_tun 2>/dev/null || true
 EOF
     chmod 755 /usr/local/bin/bobarev-usque-tun-down.sh
 
-    cat << 'EOF' > /etc/systemd/system/bobarev-usque-tun.service
+    local tun_extra=""
+    if [ -f /etc/default/bobarev-cascade ]; then
+        local saved_uflags=""
+        saved_uflags=$(awk -F= '$1=="USQUE_EXTRA_FLAGS"{gsub(/["\047]/,"",$2);print $2;exit}' /etc/default/bobarev-cascade 2>/dev/null || true)
+        if [ -n "$saved_uflags" ] && /usr/local/bin/usque nativetun --help 2>&1 | grep -q -- "--http2"; then
+            tun_extra="$saved_uflags"
+        fi
+    fi
+
+    cat << EOF > /etc/systemd/system/bobarev-usque-tun.service
 [Unit]
 Description=Bobarev Cloudflare MASQUE Native TUN Gateway (usque0)
 After=network-online.target tailscaled.service
@@ -3122,7 +3225,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/usque -c /etc/usque/config.json nativetun -n usque0 -m 1280 --no-iproute2 --on-connect /usr/local/bin/bobarev-usque-tun-up.sh --on-disconnect /usr/local/bin/bobarev-usque-tun-down.sh
+ExecStart=/usr/local/bin/usque -c /etc/usque/config.json nativetun -n usque0 -m 1280 --no-iproute2 ${tun_extra} --on-connect /usr/local/bin/bobarev-usque-tun-up.sh --on-disconnect /usr/local/bin/bobarev-usque-tun-down.sh
 ExecStopPost=/usr/local/bin/bobarev-usque-tun-down.sh
 Restart=always
 RestartSec=3

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.78 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.79 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.78"
+SCRIPT_VERSION="3.20.79"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -4579,7 +4579,11 @@ select_cloudflare_clean_ip_interactive() {
     chmod 600 /etc/default/bobarev-cascade
 
     echo -e "${C_GREEN} ✔ Чистый Anycast IP Cloudflare обновлен на: ${C_BOLD}${new_clean_ip}${C_RESET}"
-    print_cloudflare_cdn_vless_links
+    if [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ] || [ -f /etc/nginx/sites-enabled/cf-decoy ]; then
+        print_cloudflare_nginx_mtls_links
+    else
+        print_cloudflare_cdn_vless_links
+    fi
 }
 
 switch_cloudflare_cdn_exit_mode_interactive() {

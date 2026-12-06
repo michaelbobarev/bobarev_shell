@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.89 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.90 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.89"
+SCRIPT_VERSION="3.20.90"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16028,17 +16028,19 @@ EOF
                 fi
                 load_global_vless_credentials || continue
 
-                local ygg_sni="${XRAY_SNI:-www.microsoft.com}"
+                local ygg_sni=""
                 if [ "${XRAY_SEC_MODE:-reality}" = "tls" ] || [ "${XRAY_REALITY_DEST:-}" = "TLS_DIRECT" ]; then
-                    echo -e "${C_BLUE} Режим входа VLESS: Direct TLS (Let's Encrypt) на домене ${C_BOLD}${ygg_sni}${C_RESET}"
+                    echo -e "${C_BLUE} Режим входа VLESS: Direct TLS (Let's Encrypt) на домене ${C_BOLD}${XRAY_SNI:-}${C_RESET}"
                 else
-                    echo -e "${C_BLUE} Режим входа VLESS: REALITY (SNI: ${C_BOLD}${ygg_sni}${C_RESET})"
+                    echo -e "${C_BLUE} Режим входа VLESS: REALITY (SNI: ${C_BOLD}${XRAY_SNI:-}${C_RESET})"
                 fi
-                prompt_default "SNI для туннеля Yggdrasil TLS к Exit-узлу (не входной VLESS):" "$ygg_sni" ygg_sni
+                prompt_default "SNI для Yggdrasil TLS к Exit-узлу (Enter = без SNI, рекомендуется):" "" ygg_sni
                 [ "$MODULE_CANCELED" = true ] && continue
+                local peer_uri_final="tls://${peer_uri_host}:${y_port}"
+                [ -n "$ygg_sni" ] && peer_uri_final="${peer_uri_final}?sni=${ygg_sni}"
 
                 init_yggdrasil_conf_json "false"
-                python3 - "/etc/yggdrasil/yggdrasil.conf" "tls://${peer_uri_host}:${y_port}?sni=${ygg_sni}" << 'PY_YGG_ENTRY_CONF'
+                python3 - "/etc/yggdrasil/yggdrasil.conf" "$peer_uri_final" << 'PY_YGG_ENTRY_CONF'
 import json, sys
 p, peer_url = sys.argv[1], sys.argv[2]
 with open(p, "r", encoding="utf-8") as f:

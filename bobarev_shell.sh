@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.81 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.83 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.81"
+SCRIPT_VERSION="3.20.83"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -2688,13 +2688,14 @@ def add(ip, port, h2):
         seen.add(k)
         candidates.append(k)
 
-# Сначала проверяем TCP+TLS HTTP/2 (лучше всего пробивает блокировку QUIC/UDP в РФ)
-add(cur_ip, 443, True)
-for ip in ["162.159.198.2", "162.159.198.1", "162.159.197.1", "162.159.197.2", "162.159.199.1"]:
-    add(ip, 443, True)
-for ip in [cur_ip, "162.159.198.1", "162.159.197.1"]:
-    for port in [443, 4443, 500, 4500]:
+# Сначала проверяем альтернативные QUIC-порты (включая 1701/500/4500/2408/4443), затем TCP+TLS HTTP/2
+for port in [1701, 500, 4500, 4443, 2408, 443]:
+    add(cur_ip, port, False)
+for ip in ["162.159.198.2", "162.159.198.1", "162.159.197.1", "188.114.96.1", "188.114.97.1"]:
+    for port in [443, 1701, 4500, 500]:
         add(ip, port, False)
+for ip in [cur_ip, "162.159.198.2", "162.159.198.1", "162.159.197.1", "162.159.197.2", "162.159.199.1", "188.114.96.1"]:
+    add(ip, 443, True)
 
 tmp_cfg = "/tmp/usque_scan.json"
 for ip, port, h2 in candidates:
@@ -3276,16 +3277,17 @@ manage_standalone_masque_submenu() {
         fi
 
         local mq_choice=""
-        if ! smart_menu "Тонкая настройка и диагностика Cloudflare MASQUE (Usque)" "
-SOCKS-прокси Usque: ${usque_srv_state}
+        if ! smart_menu "Шлюз Cloudflare MASQUE (Usque L3 usque0 + SOCKS5 :1080)" "
+SOCKS5 Usque (:1080): ${usque_srv_state}
 L3-шлюз (usque0 TUN): ${usque_tun_state}
 
-Выберите действие:" 21 "$WT_WIDTH" 6 "mq_choice" \
-            "1" " Сквозная диагностика цепочки Xray -> Usque MASQUE -> CDN Cloudflare" \
-            "2" " Переключить режим Usque: l4-socks (потоковый L4) <-> socks (MTU 1280)" \
-            "3" " Перерегистрировать новое устройство в Cloudflare WARP (/etc/usque/config.json)" \
-            "4" " Системный L3-шлюз Cloudflare MASQUE (usque0 TUN для Tailscale / Kariz)" \
-            "5" " Отключить системный L3-шлюз (usque0 TUN)" \
+Выберите действие (SSH 14597 и Tailscale P2P не затрагиваются):" 22 "$WT_WIDTH" 7 "mq_choice" \
+            "1" " Поднять системный L3-шлюз usque0 (для Tailscale Exit Node / таблицы 208)" \
+            "2" " Поднять только SOCKS5-прокси Usque (127.0.0.1:1080) + автосканер эндпоинтов" \
+            "3" " Переключить режим SOCKS5: l4-socks <-> socks (MTU 1280 / --http2)" \
+            "4" " Перерегистрировать устройство Cloudflare WARP (/etc/usque/config.json)" \
+            "5" " Диагностика Cloudflare MASQUE (внешний IP, warp=on, тест прокси)" \
+            "6" " Отключить системный L3-шлюз (usque0 TUN) / остановить Usque" \
             "0" " Назад" || [ "$mq_choice" = "0" ]; then
             break
         fi
@@ -3293,34 +3295,43 @@ L3-шлюз (usque0 TUN): ${usque_tun_state}
         clear
         case "$mq_choice" in
             1)
-                verify_usque_masque_ip
+                setup_usque_nativetun_gateway || true
                 pause_enter
                 ;;
             2)
+                install_and_setup_usque "${cur_usque_mode:-l4-socks}" "false" || true
+                pause_enter
+                ;;
+            3)
                 local next_mode="socks"
                 [ "${cur_usque_mode:-l4-socks}" = "socks" ] && next_mode="l4-socks"
                 if prompt_yn "Переключить режим прокси Usque с '${cur_usque_mode:-l4-socks}' на '${next_mode}'?
 
-• l4-socks — быстрый потоковый L4 TCP-прокси (рекомендуется по умолчанию)
-• socks — полный эмулируемый L3-стек gVisor (IPv4 + IPv6 с MTU 1280)" "true"; then
-                    enable_masque_for_existing_vless "$next_mode" "false" || true
-                fi
-                pause_enter
-                ;;
-            3)
-                if prompt_yn "Перерегистрировать новое устройство в Cloudflare WARP (создать свежий /etc/usque/config.json)?" "false"; then
-                    enable_masque_for_existing_vless "${cur_usque_mode:-l4-socks}" "true" || true
+• l4-socks — быстрый потоковый L4 TCP-прокси
+• socks — полный стек gVisor (поддерживает --http2 фоллбэк)" "true"; then
+                    install_and_setup_usque "$next_mode" "false" || true
                 fi
                 pause_enter
                 ;;
             4)
-                setup_usque_nativetun_gateway || true
+                if prompt_yn "Перерегистрировать новое устройство в Cloudflare WARP (создать свежий /etc/usque/config.json)?" "false"; then
+                    install_and_setup_usque "${cur_usque_mode:-l4-socks}" "true" || true
+                fi
                 pause_enter
                 ;;
             5)
+                verify_usque_masque_ip
+                pause_enter
+                ;;
+            6)
                 if prompt_yn "Отключить системный L3-шлюз Cloudflare MASQUE (usque0 TUN)?" "true"; then
                     disable_usque_nativetun_gateway
                     echo -e "${C_GREEN} ✔ Системный L3-шлюз usque0 отключён, правила таблицы 208 очищены.${C_RESET}"
+                fi
+                if is_usque_active && prompt_yn "Остановить также SOCKS5-прокси usque.service (127.0.0.1:1080)?" "false"; then
+                    silent_run systemctl stop usque.service
+                    silent_run systemctl disable usque.service
+                    echo -e "${C_GREEN} ✔ Служба usque.service остановлена.${C_RESET}"
                 fi
                 pause_enter
                 ;;
@@ -3527,14 +3538,13 @@ setup_standalone_vless_unified() {
         local sc_choice=""
         if ! smart_menu "Автономный сервер: VLESS-XHTTP (Чистый IP / Cloudflare MASQUE / WireGuard wg0)" "
 Статус: $c_state
-Глобальная учетная запись VLESS-XHTTP сохраняется при любом переключении режима выхода (приоритетный Tailscale на сервере не затрагивается):" 21 "$WT_WIDTH" 8 "sc_choice" \
+Глобальная учетная запись VLESS-XHTTP сохраняется при любом переключении режима выхода (приоритетный Tailscale на сервере не затрагивается):" 20 "$WT_WIDTH" 7 "sc_choice" \
             "1" " Настроить автономный сервер: VLESS-XHTTP (+ опционально Hysteria 2 UDP)" \
             "2" " Выбрать выход в интернет: Чистый IP VPS / Cloudflare MASQUE / WireGuard (wg0)" \
             "3" " Подключить или сменить внешний конфиг WireGuard (wg0) БЕЗ смены ключей VLESS" \
-            "4" " Тонкая настройка и диагностика Cloudflare MASQUE (l4-socks / socks / перерегистрация)" \
-            "5" " Управление глобальными ключами VLESS-XHTTP, Path и SNI" \
-            "6" " Показать ссылки и QR-коды для Shadowrocket" \
-            "7" " Остановить и отключить службы автономного сервера" \
+            "4" " Управление глобальными ключами VLESS-XHTTP, Path и SNI" \
+            "5" " Показать ссылки и QR-коды для Shadowrocket" \
+            "6" " Остановить и отключить службы автономного сервера" \
             "0" " Вернуться в главное меню" || [ "$sc_choice" = "0" ]; then
             break
         fi
@@ -3569,16 +3579,13 @@ setup_standalone_vless_unified() {
                 pause_enter
                 ;;
             4)
-                manage_standalone_masque_submenu || true
-                ;;
-            5)
                 manage_vless_users_menu
                 ;;
-            6)
+            5)
                 print_vless_shadowrocket_links
                 pause_enter
                 ;;
-            7)
+            6)
                 if prompt_yn "Остановить и отключить службы автономного сервера (VLESS-XHTTP, Hysteria 2, Cloudflare MASQUE и туннель wg0)?" "false"; then
                     if systemctl is-active --quiet wg-quick@wg0 2>/dev/null || [ -f /etc/wireguard/wg0.conf ]; then
                         disable_hybrid_wg_routing
@@ -16178,14 +16185,15 @@ menu_connections_proxies() {
     while true; do
         MODULE_CANCELED=false
         local sub_choice=""
-        if ! smart_menu "🌍 ПРОКСИ, VPN И КАСКАДЫ (VLESS-XHTTP)" "Выберите топологию (без остановки активных сервисов и Tailscale):" 20 "$WT_WIDTH" 8 sub_choice \
+        if ! smart_menu "🌍 ПРОКСИ, VPN И КАСКАДЫ" "Выберите топологию (без остановки активных сервисов, SSH и Tailscale):" 21 "$WT_WIDTH" 9 sub_choice \
             "1" "Автономный сервер: VLESS-XHTTP (Чистый IP / MASQUE / WG)" \
             "2" "Каскад: VLESS-XHTTP + Finalmask (+ MASQUE)" \
             "3" "Каскад: VLESS-XHTTP + Hysteria 2 QUIC (+ MASQUE)" \
             "4" "Каскад / Шлюз: VLESS-XHTTP + Tailscale / Mullvad" \
-            "5" "Зарубежный VPS за Cloudflare CDN: VLESS-XHTTP (Nginx mTLS)" \
+            "5" "Зарубежный VPS за Cloudflare CDN: Nginx mTLS (XHTTP / WS)" \
             "6" "Резервный L3-VPN: AmneziaWG 3.1 (HeaderKey + RandomTrailers)" \
             "7" "Каскад / Шлюз: VLESS-XHTTP + Yggdrasil (TLS + 200::/7)" \
+            "8" "Отдельный шлюз Cloudflare MASQUE (usque0 TUN + SOCKS5 :1080)" \
             "0" "⬅ Назад"; then
             return 0
         fi
@@ -16199,6 +16207,7 @@ menu_connections_proxies() {
             5) manage_cloudflare_cdn_vless_menu || true ;;
             6) manage_amneziawg_31_menu || true ;;
             7) manage_cascade_yggdrasil_menu || true ;;
+            8) manage_standalone_masque_submenu || true ;;
         esac
     done
 }

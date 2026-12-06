@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.90 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.91 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.90"
+SCRIPT_VERSION="3.20.91"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15628,6 +15628,13 @@ render_xray_ygg_exit_config() {
       {
         "type": "field",
         "inboundTag": ["yggdrasil-in"],
+        "network": "udp",
+        "outboundTag": "direct"
+      },
+      {
+        "type": "field",
+        "inboundTag": ["yggdrasil-in"],
+        "network": "tcp",
         "outboundTag": "masque-out"
       }'
     else

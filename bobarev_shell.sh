@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.93 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.94 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.93"
+SCRIPT_VERSION="3.20.94"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15547,7 +15547,10 @@ PY_XRAY_200
 
 fetch_live_yggdrasil_tls_peers() {
     python3 - << 'PY_FETCH_PEERS'
-import re, socket, time, urllib.request, urllib.parse
+import re, socket, ssl, time, urllib.request, urllib.parse
+ssl_ctx = ssl.create_default_context()
+ssl_ctx.check_hostname = False
+ssl_ctx.verify_mode = ssl.CERT_NONE
 
 fallback = [
     "tls://dc.txlyre.website:1337",
@@ -15598,8 +15601,9 @@ for uri in pool[:24]:
         if not host or not port:
             continue
         t0 = time.monotonic()
-        with socket.create_connection((host, int(port)), timeout=1.5):
-            rtt = time.monotonic() - t0
+        with socket.create_connection((host, int(port)), timeout=1.8) as raw_sock:
+            with ssl_ctx.wrap_socket(raw_sock, server_hostname=host):
+                rtt = time.monotonic() - t0
         alive.append((rtt, uri))
     except Exception:
         continue
@@ -16333,10 +16337,40 @@ PY_YGG_MERGE_PEERS
                 chmod 640 /etc/yggdrasil/yggdrasil.conf
                 chown root:yggdrasil /etc/yggdrasil/yggdrasil.conf 2>/dev/null || true
                 safe_restart_systemd_service yggdrasil.service
-                echo -e "${C_BLUE} Ожидание подключения пиров (4 сек)...${C_RESET}"
-                sleep 4
+                echo -e "${C_BLUE} Ожидание подключения и отсев неживых пиров (5 сек)...${C_RESET}"
+                sleep 5
+                local pruned_out=""
+                pruned_out=$(python3 - "/etc/yggdrasil/yggdrasil.conf" "$pub_peers_in" << 'PY_YGG_PRUNE'
+import json, subprocess, sys
+p, raw = sys.argv[1], sys.argv[2]
+added = [x.strip() for x in raw.split(",") if x.strip()]
+out = subprocess.run(["yggdrasilctl", "getPeers"], capture_output=True, text=True).stdout
+up_uris = set()
+for line in out.splitlines():
+    if "Up" in line and "tls://" in line:
+        for tok in line.split():
+            if tok.startswith("tls://"):
+                up_uris.add(tok)
+with open(p, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+kept, removed = [], []
+for u in (cfg.get("Peers") or []):
+    base_u = u.split("?")[0]
+    if u in added and base_u not in up_uris and u not in up_uris:
+        removed.append(u)
+        subprocess.run(["yggdrasilctl", "removePeer", f"uri={u}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        kept.append(u)
+if removed:
+    cfg["Peers"] = kept
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+print(",".join(removed))
+PY_YGG_PRUNE
+)
+                [ -n "$pruned_out" ] && echo -e "${C_YELLOW} Отсеяны не ответившие пиры: ${pruned_out}${C_RESET}"
                 yggdrasilctl getPeers 2>/dev/null || true
-                echo -e "${C_GREEN} ✔ Публичные пиры добавлены в /etc/yggdrasil/yggdrasil.conf без изменения ключей и Xray.${C_RESET}"
+                echo -e "${C_GREEN} ✔ Живые публичные пиры добавлены в /etc/yggdrasil/yggdrasil.conf без изменения ключей и Xray.${C_RESET}"
                 pause_enter
                 ;;
             9)

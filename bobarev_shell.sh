@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.86 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.87 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.86"
+SCRIPT_VERSION="3.20.87"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3129,7 +3129,9 @@ disable_usque_nativetun_gateway() {
           /usr/local/bin/bobarev-usque-tun-up.sh \
           /usr/local/bin/bobarev-usque-tun-down.sh
     ip -4 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
+ip -4 rule del priority 108 2>/dev/null || true
 ip -4 rule del priority 111 2>/dev/null || true
+ip -4 rule del priority 113 2>/dev/null || true
     ip -6 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
     ip -4 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
     ip -6 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
@@ -3164,15 +3166,26 @@ setup_usque_nativetun_gateway() {
     apt-get update -qq >/dev/null 2>&1 || true
     apt-get install -y -qq nftables iproute2 curl >/dev/null 2>&1 || true
 
-    local wan_if wan_ip4
+    local wan_if wan_ip4 lan_ifs="" route_lan="false"
     wan_if=$(get_wan_if)
     wan_ip4=$(ip -4 -o addr show dev "$wan_if" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)
+    if [ -f /etc/bobarev-router-v2/config ]; then
+        lan_ifs=$(bash -c 'source /etc/bobarev-router-v2/config 2>/dev/null; printf "%s" "${LANS[*]:-${LAN:-}}"' 2>/dev/null || true)
+    fi
+    if [ -n "$lan_ifs" ]; then
+        if prompt_yn "Направлять также трафик LAN-клиентов (${lan_ifs}, например Google Wi-Fi) через Cloudflare MASQUE (usque0)?
+(Локальные подсети 192.168.0.0/16 и доступ к роутеру останутся в main)" "false"; then
+            route_lan="true"
+        fi
+    fi
 
     cat << EOF > /usr/local/bin/bobarev-usque-tun-up.sh
 #!/bin/bash
 set -euo pipefail
 WAN_IF="${wan_if}"
 WAN_IP4="${wan_ip4}"
+ROUTE_LAN="${route_lan}"
+LAN_IFS="${lan_ifs}"
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
 sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
 USQUE_V4="\${USQUE_IPV4:-}"
@@ -3213,6 +3226,16 @@ ip -6 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
 ip -6 rule add iif tailscale0 lookup 208 priority 110 2>/dev/null || true
 ip -4 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
 ip -4 rule add fwmark 0x208/0x208 lookup 208 priority 112
+ip -4 rule del priority 108 2>/dev/null || true
+ip -4 rule del priority 113 2>/dev/null || true
+if [ "\${ROUTE_LAN}" = "true" ] && [ -n "\${LAN_IFS}" ]; then
+    for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 100.64.0.0/10; do
+        ip -4 rule add to "\$net" lookup main priority 108 2>/dev/null || true
+    done
+    for lif in \${LAN_IFS}; do
+        ip -4 rule add iif "\$lif" lookup 208 priority 113 2>/dev/null || true
+    done
+fi
 ip -6 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
 ip -6 rule add fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
 
@@ -3271,6 +3294,12 @@ EOF
     if command -v ufw &>/dev/null && LC_ALL=C ufw status | grep -qw "active"; then
         silent_run ufw route allow in on tailscale0 out on usque0 comment 'Tailscale to usque0 MASQUE'
         silent_run ufw route allow in on usque0 out on tailscale0 comment 'usque0 MASQUE to Tailscale'
+        if [ "$route_lan" = "true" ] && [ -n "$lan_ifs" ]; then
+            for lif in $lan_ifs; do
+                silent_run ufw route allow in on "$lif" out on usque0 comment "LAN ${lif} to usque0 MASQUE"
+                silent_run ufw route allow in on usque0 out on "$lif" comment "usque0 MASQUE to LAN ${lif}"
+            done
+        fi
     fi
 
     if is_usque_tun_active; then

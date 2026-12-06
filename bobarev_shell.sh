@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.88 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.89 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.88"
+SCRIPT_VERSION="3.20.89"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3137,7 +3137,12 @@ ip -4 rule del priority 113 2>/dev/null || true
     ip -6 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
     ip -4 route flush table 208 2>/dev/null || true
     ip -6 route flush table 208 2>/dev/null || true
-    nft delete table inet bobarev_usque_tun 2>/dev/null || true
+    if iptables -w 5 -L BR2_FWD >/dev/null 2>&1; then
+    for lif in $(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1); do
+        while iptables -w 5 -D BR2_FWD -i "$lif" -o usque0 -j ACCEPT 2>/dev/null; do :; done
+    done
+fi
+nft delete table inet bobarev_usque_tun 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
 }
 
@@ -3237,6 +3242,9 @@ if [ "\${ROUTE_LAN}" = "true" ] && [ -n "\${LAN_IFS}" ]; then
     done
     for lif in \${LAN_IFS}; do
         ip -4 rule add iif "\$lif" lookup 208 priority 113 2>/dev/null || true
+        if iptables -w 5 -L BR2_FWD >/dev/null 2>&1; then
+            iptables -w 5 -C BR2_FWD -i "\$lif" -o usque0 -j ACCEPT 2>/dev/null || iptables -w 5 -I BR2_FWD 1 -i "\$lif" -o usque0 -j ACCEPT 2>/dev/null || true
+        fi
     done
 fi
 ip -6 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true

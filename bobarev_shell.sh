@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.87 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.88 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.87"
+SCRIPT_VERSION="3.20.88"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3163,8 +3163,11 @@ setup_usque_nativetun_gateway() {
             printf 'USQUE_EXTRA_FLAGS="%s"\n' "$saved_uflags" >> /etc/default/bobarev-cascade
         fi
     fi
-    apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y -qq nftables iproute2 curl >/dev/null 2>&1 || true
+    if ! command -v nft >/dev/null 2>&1 || ! command -v ip >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+        echo -e "${C_BLUE} Установка недостающих пакетов (nftables, iproute2, curl)...${C_RESET}"
+        apt-get -o Acquire::ForceIPv4=true update -qq >/dev/null 2>&1 || true
+        apt-get -o Acquire::ForceIPv4=true install -y -qq nftables iproute2 curl >/dev/null 2>&1 || true
+    fi
 
     local wan_if wan_ip4 lan_ifs="" route_lan="false"
     wan_if=$(get_wan_if)

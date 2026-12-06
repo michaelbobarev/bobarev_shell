@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.91 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.92 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.91"
+SCRIPT_VERSION="3.20.92"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -4512,48 +4512,77 @@ if exit_mode in ("warp", "masque"):
             "routeOnly": True
         }
     })
-    outbounds = [
-        {
-            "tag": "masque-out",
-            "protocol": "freedom",
-            "streamSettings": {
-                "sockopt": {
-                    "dialerProxy": "usque-raw",
-                    "domainStrategy": "UseIPv4",
-                    "tcpNoDelay": True
+    import subprocess as _sp
+    _usque_tun_up = (_sp.run(["ip", "link", "show", "dev", "usque0"], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL).returncode == 0 and
+                     _sp.run(["systemctl", "is-active", "--quiet", "bobarev-usque-tun.service"]).returncode == 0)
+    if _usque_tun_up:
+        outbounds = [
+            {
+                "tag": "masque-out",
+                "protocol": "freedom",
+                "streamSettings": {
+                    "sockopt": {
+                        "mark": 520,
+                        "domainStrategy": "UseIPv4",
+                        "tcpNoDelay": True
+                    }
                 }
-            }
-        },
-        {
-            "tag": "usque-raw",
-            "protocol": "socks",
-            "settings": {
-                "servers": [{"address": "127.0.0.1", "port": 1080}]
             },
-            "streamSettings": {
-                "sockopt": {"tcpNoDelay": True}
+            {
+                "tag": "block",
+                "protocol": "blackhole"
             }
-        },
-        {
-            "tag": "direct-udp",
-            "protocol": "freedom",
-            "streamSettings": {
-                "sockopt": {"domainStrategy": "UseIPv4v6" if has_ipv6 else "UseIPv4"}
-            }
-        },
-        {
-            "tag": "block",
-            "protocol": "blackhole"
-        }
-    ]
-    routing = {
-        "domainStrategy": "AsIs",
-        "rules": [
-            {"type": "field", "protocol": ["bittorrent"], "outboundTag": "block"},
-            {"type": "field", "network": "udp", "outboundTag": "direct-udp"},
-            {"type": "field", "network": "tcp", "outboundTag": "masque-out"}
         ]
-    }
+        routing = {
+            "domainStrategy": "AsIs",
+            "rules": [
+                {"type": "field", "protocol": ["bittorrent"], "outboundTag": "block"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "masque-out"}
+            ]
+        }
+    else:
+        outbounds = [
+            {
+                "tag": "masque-out",
+                "protocol": "freedom",
+                "streamSettings": {
+                    "sockopt": {
+                        "dialerProxy": "usque-raw",
+                        "domainStrategy": "UseIPv4",
+                        "tcpNoDelay": True
+                    }
+                }
+            },
+            {
+                "tag": "usque-raw",
+                "protocol": "socks",
+                "settings": {
+                    "servers": [{"address": "127.0.0.1", "port": 1080}]
+                },
+                "streamSettings": {
+                    "sockopt": {"tcpNoDelay": True}
+                }
+            },
+            {
+                "tag": "direct-udp",
+                "protocol": "freedom",
+                "streamSettings": {
+                    "sockopt": {"domainStrategy": "UseIPv4v6" if has_ipv6 else "UseIPv4"}
+                }
+            },
+            {
+                "tag": "block",
+                "protocol": "blackhole"
+            }
+        ]
+        routing = {
+            "domainStrategy": "AsIs",
+            "rules": [
+                {"type": "field", "protocol": ["bittorrent"], "outboundTag": "block"},
+                {"type": "field", "network": "udp", "outboundTag": "direct-udp"},
+                {"type": "field", "network": "tcp", "outboundTag": "masque-out"}
+            ]
+        }
 else:
     sockopt = {
         "domainStrategy": "UseIPv4",
@@ -15598,7 +15627,28 @@ render_xray_ygg_exit_config() {
     local outbounds_json=""
     local default_rule_block=""
     if [ "$out_mode" = "masque" ] || [ "$out_mode" = "warp" ]; then
-        outbounds_json='{
+        if is_usque_tun_active; then
+            outbounds_json='{
+      "tag": "masque-out",
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "mark": 520,
+          "domainStrategy": "UseIPv4",
+          "tcpNoDelay": true
+        }
+      }
+    },
+    { "tag": "block", "protocol": "blackhole" }'
+            default_rule_block=',
+      {
+        "type": "field",
+        "inboundTag": ["yggdrasil-in"],
+        "network": "tcp,udp",
+        "outboundTag": "masque-out"
+      }'
+        else
+            outbounds_json='{
       "tag": "masque-out",
       "protocol": "freedom",
       "streamSettings": {
@@ -15620,11 +15670,11 @@ render_xray_ygg_exit_config() {
       "tag": "direct",
       "protocol": "freedom",
       "streamSettings": {
-        "sockopt": { "domainStrategy": "UseIPv4v6", "tcpNoDelay": true }
+        "sockopt": { "domainStrategy": "AsIs", "tcpNoDelay": true }
       }
     },
     { "tag": "block", "protocol": "blackhole" }'
-        default_rule_block=',
+            default_rule_block=',
       {
         "type": "field",
         "inboundTag": ["yggdrasil-in"],
@@ -15637,6 +15687,7 @@ render_xray_ygg_exit_config() {
         "network": "tcp",
         "outboundTag": "masque-out"
       }'
+        fi
     else
         outbounds_json='{
       "tag": "direct",
@@ -15920,7 +15971,10 @@ PY_YGG_EXIT_CONF
 
                 local out_mode="direct"
                 if prompt_yn "3/3. Направить трафик Сервера 2 через Cloudflare MASQUE (usque)?" "false"; then
-                    if install_and_setup_usque "l4-socks"; then
+                    if is_usque_tun_active; then
+                        echo -e "${C_GREEN} ✔ Обнаружен активный L3-шлюз usque0 — TCP и UDP пойдут через usque0 (mark 520).${C_RESET}"
+                        out_mode="masque"
+                    elif install_and_setup_usque "l4-socks"; then
                         out_mode="masque"
                     else
                         echo -e "${C_YELLOW} Usque не настроен — используется прямой выход (Direct).${C_RESET}"
@@ -16220,7 +16274,7 @@ EOF
                 local new_out="masque"
                 [ "${FOREIGN_EXIT_MODE:-direct}" = "masque" ] && new_out="direct"
                 if [ "$new_out" = "masque" ]; then
-                    install_and_setup_usque "l4-socks" || { pause_enter; continue; }
+                    if is_usque_tun_active; then echo -e "${C_GREEN} ✔ Используется активный L3-шлюз usque0 (mark 520).${C_RESET}"; else install_and_setup_usque "l4-socks" || { pause_enter; continue; }; fi
                 fi
                 local dec_key
                 dec_key=$(python3 -c "import json; print(json.load(open('/etc/xray/config.json'))['inbounds'][0]['settings']['decryption'])" 2>/dev/null || true)

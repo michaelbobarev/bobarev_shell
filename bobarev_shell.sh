@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.83 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.84 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.83"
+SCRIPT_VERSION="3.20.84"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3281,7 +3281,7 @@ manage_standalone_masque_submenu() {
 SOCKS5 Usque (:1080): ${usque_srv_state}
 L3-шлюз (usque0 TUN): ${usque_tun_state}
 
-Выберите действие (SSH 14597 и Tailscale P2P не затрагиваются):" 22 "$WT_WIDTH" 7 "mq_choice" \
+Выберите действие (SSH и Tailscale P2P не затрагиваются):" 22 "$WT_WIDTH" 7 "mq_choice" \
             "1" " Поднять системный L3-шлюз usque0 (для Tailscale Exit Node / таблицы 208)" \
             "2" " Поднять только SOCKS5-прокси Usque (127.0.0.1:1080) + автосканер эндпоинтов" \
             "3" " Переключить режим SOCKS5: l4-socks <-> socks (MTU 1280 / --http2)" \

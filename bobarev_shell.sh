@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.92 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.93 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.92"
+SCRIPT_VERSION="3.20.93"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15912,7 +15912,7 @@ manage_cascade_yggdrasil_menu() {
         fi
 
         local y_choice=""
-        if ! smart_menu "🌐 YGGDRASIL (TLS + SNI) И XRAY КАСКАД / ШЛЮЗ" "\nРежим: ${cur_role}\nYggdrasil (ygg0): ${ygg_st}\nВыберите действие:" 23 "$WT_WIDTH" 9 y_choice \
+        if ! smart_menu "🌐 YGGDRASIL (TLS + SNI) И XRAY КАСКАД / ШЛЮЗ" "\nРежим: ${cur_role}\nYggdrasil (ygg0): ${ygg_st}\nВыберите действие:" 24 "$WT_WIDTH" 10 y_choice \
             "1" " Сервер 2 (Зарубеж): Yggdrasil TLS + Xray X25519 -> Выход" \
             "2" " Сервер 1 (РФ / Дом): VLESS (REALITY / Direct TLS) -> Exit" \
             "3" " Одиночный шлюз: ygg0 + Tailscale 200::/7 + NAT66 + Xray" \
@@ -15920,7 +15920,8 @@ manage_cascade_yggdrasil_menu() {
             "5" " Управление входом VLESS-XHTTP (порт, SNI, REALITY / Direct TLS)" \
             "6" " Переключить выход Сервера 2: Чистый IP <-> Cloudflare MASQUE" \
             "7" " Статус, пиры (getPeers) и диагностика Yggdrasil" \
-            "8" " Остановить и отключить службы Yggdrasil" \
+            "8" " Добавить живые публичные TLS-пиры в текущий yggdrasil.conf" \
+            "9" " Остановить и отключить службы Yggdrasil" \
             "0" " ⬅ Назад"; then
             return 0
         fi
@@ -16304,6 +16305,41 @@ EOF
                 pause_enter
                 ;;
             8)
+                if [ ! -s /etc/yggdrasil/yggdrasil.conf ]; then
+                    echo -e "${C_RED} Файл /etc/yggdrasil/yggdrasil.conf не найден. Сначала настройте узел (пункты 1–3).${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                echo -e "${C_BLUE} Поиск живых публичных TLS-пиров (publicpeers.neilalexander.dev)...${C_RESET}"
+                local pub_peers_default="" pub_peers_in=""
+                pub_peers_default=$(fetch_live_yggdrasil_tls_peers)
+                echo -e "${C_BLUE} Подобранные живые пиры (можно оставить или указать свои через запятую):${C_RESET}"
+                prompt_default "Добавить в Peers:" "$pub_peers_default" pub_peers_in
+                [ "$MODULE_CANCELED" = true ] || [ -z "$pub_peers_in" ] && continue
+                python3 - "/etc/yggdrasil/yggdrasil.conf" "$pub_peers_in" << 'PY_YGG_MERGE_PEERS'
+import json, sys
+p, raw = sys.argv[1], sys.argv[2]
+with open(p, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+existing = cfg.get("Peers") or []
+added = [x.strip() for x in raw.split(",") if x.strip()]
+for item in added:
+    if item not in existing:
+        existing.append(item)
+cfg["Peers"] = existing
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+PY_YGG_MERGE_PEERS
+                chmod 640 /etc/yggdrasil/yggdrasil.conf
+                chown root:yggdrasil /etc/yggdrasil/yggdrasil.conf 2>/dev/null || true
+                safe_restart_systemd_service yggdrasil.service
+                echo -e "${C_BLUE} Ожидание подключения пиров (4 сек)...${C_RESET}"
+                sleep 4
+                yggdrasilctl getPeers 2>/dev/null || true
+                echo -e "${C_GREEN} ✔ Публичные пиры добавлены в /etc/yggdrasil/yggdrasil.conf без изменения ключей и Xray.${C_RESET}"
+                pause_enter
+                ;;
+            9)
                 if prompt_yn "Остановить службы Yggdrasil (yggdrasil, bobarev-ygg-net) и очистить правила nft?" "false"; then
                     systemctl disable --now yggdrasil.service 2>/dev/null || true
                     remove_yggdrasil_net_nft

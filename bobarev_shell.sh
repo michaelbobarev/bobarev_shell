@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.84 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.86 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.84"
+SCRIPT_VERSION="3.20.86"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3129,6 +3129,7 @@ disable_usque_nativetun_gateway() {
           /usr/local/bin/bobarev-usque-tun-up.sh \
           /usr/local/bin/bobarev-usque-tun-down.sh
     ip -4 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
+ip -4 rule del priority 111 2>/dev/null || true
     ip -6 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
     ip -4 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
     ip -6 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
@@ -3144,6 +3145,22 @@ setup_usque_nativetun_gateway() {
         echo -e "${C_BLUE} Установка и регистрация Usque (Cloudflare WARP MASQUE)...${C_RESET}"
         install_and_setup_usque "l4-socks" "false" || return 1
     fi
+    if systemctl is-active --quiet usque.service 2>/dev/null; then
+        silent_run systemctl stop usque.service
+        silent_run systemctl disable usque.service
+    fi
+    local saved_uflags=""
+    [ -f /etc/default/bobarev-cascade ] && saved_uflags=$(awk -F= '$1=="USQUE_EXTRA_FLAGS"{gsub(/["\047]/,"",$2);print $2;exit}' /etc/default/bobarev-cascade 2>/dev/null || true)
+    if [ -z "$saved_uflags" ]; then
+        USQUE_SCAN_FLAGS=""
+        if scan_and_select_usque_endpoint; then
+            saved_uflags="${USQUE_SCAN_FLAGS}"
+            mkdir -p /etc/default
+            touch /etc/default/bobarev-cascade
+            sed -i '/^USQUE_EXTRA_FLAGS=/d' /etc/default/bobarev-cascade 2>/dev/null || true
+            printf 'USQUE_EXTRA_FLAGS="%s"\n' "$saved_uflags" >> /etc/default/bobarev-cascade
+        fi
+    fi
     apt-get update -qq >/dev/null 2>&1 || true
     apt-get install -y -qq nftables iproute2 curl >/dev/null 2>&1 || true
 
@@ -3158,12 +3175,20 @@ WAN_IF="${wan_if}"
 WAN_IP4="${wan_ip4}"
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
 sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
-ip link set dev usque0 up 2>/dev/null || true
-if [ -n "\${USQUE_IPV4:-}" ] && ! ip -4 addr show dev usque0 2>/dev/null | grep -q "\${USQUE_IPV4}"; then
-    ip -4 addr add "\${USQUE_IPV4}/32" dev usque0 2>/dev/null || true
+USQUE_V4="\${USQUE_IPV4:-}"
+USQUE_V6="\${USQUE_IPV6:-}"
+if [ -z "\$USQUE_V4" ] && [ -s /etc/usque/config.json ]; then
+    USQUE_V4=\$(python3 -c "import json; d=json.load(open('/etc/usque/config.json')); print(d.get('ipv4',''))" 2>/dev/null || true)
 fi
-if [ -n "\${USQUE_IPV6:-}" ] && ! ip -6 addr show dev usque0 2>/dev/null | grep -q "\${USQUE_IPV6}"; then
-    ip -6 addr add "\${USQUE_IPV6}/128" dev usque0 2>/dev/null || true
+if [ -z "\$USQUE_V6" ] && [ -s /etc/usque/config.json ]; then
+    USQUE_V6=\$(python3 -c "import json; d=json.load(open('/etc/usque/config.json')); print(d.get('ipv6',''))" 2>/dev/null || true)
+fi
+ip link set dev usque0 mtu 1280 up 2>/dev/null || true
+if [ -n "\$USQUE_V4" ] && ! ip -4 addr show dev usque0 2>/dev/null | grep -q "\$USQUE_V4"; then
+    ip -4 addr add "\$USQUE_V4/32" dev usque0 2>/dev/null || true
+fi
+if [ -n "\$USQUE_V6" ] && ! ip -6 addr show dev usque0 2>/dev/null | grep -q "\$USQUE_V6"; then
+    ip -6 addr add "\$USQUE_V6/128" dev usque0 2>/dev/null || true
 fi
 # Не допускаем перезаписи default-маршрута в main, чтобы SSH и Tailscale P2P не отвалились
 ip -4 route del default dev usque0 table main 2>/dev/null || true
@@ -3180,6 +3205,10 @@ if [ -n "\$WAN_IP4" ]; then
 fi
 ip -4 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
 ip -4 rule add iif tailscale0 lookup 208 priority 110
+if [ -n "\$USQUE_V4" ]; then
+    ip -4 rule del from "\$USQUE_V4/32" lookup 208 priority 111 2>/dev/null || true
+    ip -4 rule add from "\$USQUE_V4/32" lookup 208 priority 111
+fi
 ip -6 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
 ip -6 rule add iif tailscale0 lookup 208 priority 110 2>/dev/null || true
 ip -4 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
@@ -3210,12 +3239,11 @@ EOF
     chmod 755 /usr/local/bin/bobarev-usque-tun-down.sh
 
     local tun_extra=""
-    if [ -f /etc/default/bobarev-cascade ]; then
-        local saved_uflags=""
-        saved_uflags=$(awk -F= '$1=="USQUE_EXTRA_FLAGS"{gsub(/["\047]/,"",$2);print $2;exit}' /etc/default/bobarev-cascade 2>/dev/null || true)
-        if [ -n "$saved_uflags" ] && /usr/local/bin/usque nativetun --help 2>&1 | grep -q -- "--http2"; then
-            tun_extra="$saved_uflags"
-        fi
+    if [ -n "$saved_uflags" ]; then
+        tun_extra="$saved_uflags"
+    fi
+    if /usr/local/bin/usque nativetun --help 2>&1 | grep -q -- "--always-reconnect"; then
+        tun_extra="${tun_extra} --always-reconnect"
     fi
 
     cat << EOF > /etc/systemd/system/bobarev-usque-tun.service
@@ -3227,6 +3255,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/usque -c /etc/usque/config.json nativetun -n usque0 -m 1280 --no-iproute2 ${tun_extra} --on-connect /usr/local/bin/bobarev-usque-tun-up.sh --on-disconnect /usr/local/bin/bobarev-usque-tun-down.sh
+ExecStartPost=/bin/bash -c 'for i in \$(seq 1 15); do ip link show usque0 >/dev/null 2>&1 && break; sleep 1; done; /usr/local/bin/bobarev-usque-tun-up.sh'
 ExecStopPost=/usr/local/bin/bobarev-usque-tun-down.sh
 Restart=always
 RestartSec=3
@@ -3247,7 +3276,9 @@ EOF
     if is_usque_tun_active; then
         echo -e "${C_GREEN} ✔ Интерфейс usque0 поднят и готов как L3-шлюз (таблица 208 + NAT + TCPMSS 1220)!${C_RESET}"
         echo -e "${C_BLUE} Проверка выхода через Cloudflare (--interface usque0):${C_RESET}"
-        curl --interface usque0 -4 -s --max-time 6 https://cloudflare.com/cdn-cgi/trace | grep -E '^(ip|colo|warp)=' || true
+        local tun_v4=""
+        tun_v4=$(ip -4 -o addr show dev usque0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)
+        curl --interface "${tun_v4:-usque0}" -4 -s --max-time 8 https://1.1.1.1/cdn-cgi/trace | grep -E '^(ip|loc|colo|warp)=' || true
         if command -v tailscale &>/dev/null && tailscale status >/dev/null 2>&1; then
             echo -e "${C_YELLOW} Если этот VPS используется как Tailscale Exit Node (3 -> 2 -> 1), весь трафик клиентов Tailscale автоматически пойдёт через usque0 (IP Cloudflare).${C_RESET}"
         fi

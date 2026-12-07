@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.94 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.95 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.94"
+SCRIPT_VERSION="3.20.95"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -2312,6 +2312,7 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/${domain}/privkey.pem;
     ssl_protocols TLSv1.3;
     ssl_prefer_server_ciphers off;
+    ssl_session_tickets off;
 
     root /var/www/selfsteal;
     index index.html;
@@ -4227,6 +4228,7 @@ server {
     ssl_certificate_key ${CF_ACTIVE_SSL_KEY};
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_prefer_server_ciphers off;
+    ssl_session_tickets off;
     ssl_session_cache shared:SSL:10m;
     ssl_session_timeout 1d;
 
@@ -5605,6 +5607,7 @@ server {
 
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_prefer_server_ciphers off;
+    ssl_session_tickets off;
 
     root /var/www/decoy;
     index index.html;
@@ -15623,7 +15626,17 @@ render_xray_ygg_exit_config() {
     local dec_key="$4"
     local out_mode="${5:-direct}"
     local x_path="${6:-/bbrv-stream}"
+    local block_ru="${7:-${EXIT_BLOCK_RU:-false}}"
     [[ "$x_path" != /* ]] && x_path="/${x_path}"
+    local ru_block_rule=""
+    if [ "$block_ru" = "true" ]; then
+        ru_block_rule=',
+      {
+        "type": "field",
+        "ip": ["geoip:ru"],
+        "outboundTag": "block"
+      }'
+    fi
 
     mkdir -p /etc/xray
     [ -s /etc/xray/config.json ] && cp /etc/xray/config.json "/etc/xray/config.json.bak.$(date +%s)"
@@ -15741,7 +15754,7 @@ render_xray_ygg_exit_config() {
         "type": "field",
         "protocol": ["bittorrent"],
         "outboundTag": "block"
-      }${default_rule_block}
+      }${ru_block_rule}${default_rule_block}
     ]
   }
 }
@@ -16006,7 +16019,13 @@ print((dec.group(1) if dec else '') + '|' + (enc.group(1) if enc else ''))
                     continue
                 fi
 
-                render_xray_ygg_exit_config "$exit_ygg_ip" "$y_xport" "$y_uuid" "$dec_key" "$out_mode" "/bbrv-stream"
+                local block_ru="false"
+                if [ -s /usr/local/share/xray/geoip.dat ] || [ -s /usr/share/xray/geoip.dat ]; then
+                    if prompt_yn "Запретить возврат трафика в РФ (geoip:ru -> block) на этом зарубежном Exit-узле?" "true"; then
+                        block_ru="true"
+                    fi
+                fi
+                render_xray_ygg_exit_config "$exit_ygg_ip" "$y_xport" "$y_uuid" "$dec_key" "$out_mode" "/bbrv-stream" "$block_ru"
                 if ! $XRAY_BIN run -test -c /etc/xray/config.json; then
                     echo -e "${C_RED} Ошибка проверки /etc/xray/config.json.${C_RESET}"
                     pause_enter
@@ -16035,6 +16054,7 @@ S2_YGG_XRAY_PORT="${y_xport}"
 S2_YGG_UUID="${y_uuid}"
 S2_YGG_ENC_KEY="${enc_key}"
 FOREIGN_EXIT_MODE="${out_mode}"
+EXIT_BLOCK_RU="${block_ru}"
 VLESS_OUT_MODE="${out_mode}"
 YGG_TOKEN="${token_b64}"
 EOF
@@ -16288,7 +16308,7 @@ EOF
                     pause_enter
                     continue
                 fi
-                render_xray_ygg_exit_config "$S2_YGG_IPV6" "${S2_YGG_XRAY_PORT:-10444}" "$S2_YGG_UUID" "$dec_key" "$new_out" "/bbrv-stream"
+                render_xray_ygg_exit_config "$S2_YGG_IPV6" "${S2_YGG_XRAY_PORT:-10444}" "$S2_YGG_UUID" "$dec_key" "$new_out" "/bbrv-stream" "${EXIT_BLOCK_RU:-false}"
                 $XRAY_BIN run -test -c /etc/xray/config.json && safe_restart_systemd_service bobarev-xray.service
                 sed -i "s/^FOREIGN_EXIT_MODE=.*/FOREIGN_EXIT_MODE=\"${new_out}\"/" /etc/default/bobarev-cascade
                 sed -i "s/^VLESS_OUT_MODE=.*/VLESS_OUT_MODE=\"${new_out}\"/" /etc/default/bobarev-cascade

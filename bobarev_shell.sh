@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.99 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.21.1 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.99"
+SCRIPT_VERSION="3.21.1"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -4784,6 +4784,157 @@ print_cloudflare_cdn_vless_links() {
     fi
 }
 
+scan_cloudflare_anycast_101_interactive() {
+    local def_dom="" def_path="/api/v1/stream"
+    if [ -f /etc/default/bobarev-cascade ]; then
+        # shellcheck disable=SC1091
+        source /etc/default/bobarev-cascade
+        def_dom="${CF_CDN_DOMAIN:-}"
+        def_path="${CF_XHTTP_PATH:-/api/v1/stream}"
+    fi
+
+    local scan_dom="" scan_path=""
+    prompt_default "Домен за Cloudflare для проверки TLS + WebSocket 101:" "$def_dom" scan_dom
+    if [ "$MODULE_CANCELED" = true ] || [ -z "$scan_dom" ]; then return 1; fi
+    scan_dom=$(printf '%s' "$scan_dom" | tr -d '[:space:]')
+
+    prompt_default "WebSocket Path на сервере:" "$def_path" scan_path
+    if [ "$MODULE_CANCELED" = true ] || [ -z "$scan_path" ]; then return 1; fi
+    [[ "$scan_path" != /* ]] && scan_path="/${scan_path}"
+
+    echo -e "${C_BLUE} Многопоточное сканирование Anycast IP Cloudflare для ${scan_dom} (${scan_path})...${C_RESET}"
+    echo -e " (Для проверки фильтрации в РФ запускайте сканер именно на российском сервере / NanoPi.)\n"
+
+    local scan_out
+    scan_out=$(python3 - "$scan_dom" "$scan_path" << 'PY_CF_101'
+import sys, ssl, socket, base64, os, time, random, ipaddress
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+domain = sys.argv[1]
+path = sys.argv[2]
+
+static_ips = [
+    "104.16.132.229", "104.16.133.229", "104.16.124.96", "104.16.248.242",
+    "104.17.147.22", "104.17.148.22", "104.17.25.14", "104.17.64.4",
+    "104.18.2.161", "104.18.32.47", "104.18.26.120", "104.18.144.22",
+    "104.21.48.1", "104.21.80.1", "104.24.10.1", "104.26.10.228",
+    "172.64.155.13", "172.64.155.209", "172.64.144.1", "172.67.188.1",
+    "172.67.73.1", "162.159.135.42", "162.159.138.6", "162.159.198.2",
+    "188.114.96.1", "188.114.97.1", "188.114.98.1", "141.101.90.96",
+    "108.162.192.1", "108.162.198.1"
+]
+
+import urllib.request
+fallback_cidrs = [
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+    "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+    "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"
+]
+cidrs = []
+try:
+    with urllib.request.urlopen("https://www.cloudflare.com/ips-v4", timeout=4) as r:
+        for raw_l in r.read().decode("utf-8", errors="ignore").splitlines():
+            line = raw_l.strip()
+            if line and "/" in line:
+                cidrs.append(line)
+except Exception:
+    pass
+if not cidrs:
+    cidrs = fallback_cidrs
+
+candidates = list(static_ips)
+for c in cidrs:
+    try:
+        net = ipaddress.IPv4Network(c, strict=False)
+        for _ in range(5):
+            rnd = random.randint(1, net.num_addresses - 2)
+            ip = str(net.network_address + rnd)
+            if ip not in candidates:
+                candidates.append(ip)
+    except Exception:
+        pass
+
+ctx = ssl.create_default_context()
+
+def probe(ip):
+    t0 = time.time()
+    try:
+        with socket.create_connection((ip, 443), timeout=2.5) as sock:
+            sock.settimeout(2.5)
+            with ctx.wrap_socket(sock, server_hostname=domain) as ssock:
+                key = base64.b64encode(os.urandom(16)).decode()
+                req = (
+                    f"GET {path} HTTP/1.1\r\n"
+                    f"Host: {domain}\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode()
+                ssock.sendall(req)
+                raw = ssock.recv(256)
+                line = raw.split(b"\r\n", 1)[0].decode(errors="ignore").strip()
+                ms = int((time.time() - t0) * 1000)
+                return (ip, ms, line)
+    except Exception:
+        return (ip, 9999, "ERR")
+
+ok_101 = []
+other_http = []
+with ThreadPoolExecutor(max_workers=32) as ex:
+    futs = [ex.submit(probe, ip) for ip in candidates]
+    for f in as_completed(futs):
+        ip, ms, line = f.result()
+        if " 101" in line or line.startswith("HTTP/1.1 101"):
+            ok_101.append((ms, ip, line))
+        elif line != "ERR":
+            other_http.append((ms, ip, line))
+
+ok_101.sort()
+other_http.sort()
+for ms, ip, line in ok_101[:12]:
+    print(f"OK101|{ms}|{ip}|{line}")
+if not ok_101:
+    for ms, ip, line in other_http[:5]:
+        print(f"OTHER|{ms}|{ip}|{line}")
+PY_CF_101
+)
+
+    local ok_lines
+    ok_lines=$(printf '%s\n' "$scan_out" | grep '^OK101|' || true)
+    if [ -z "$ok_lines" ]; then
+        echo -e "${C_RED} ✘ Ни один из проверенных IP не вернул HTTP 101 Switching Protocols.${C_RESET}"
+        local other_lines
+        other_lines=$(printf '%s\n' "$scan_out" | grep '^OTHER|' || true)
+        if [ -n "$other_lines" ]; then
+            echo -e "${C_YELLOW} Ответы других кодов (Cloudflare доступен, но проверьте WebSocket/mTLS на сервере):${C_RESET}"
+            printf '%s\n' "$other_lines" | awk -F'|' '{printf "   • %-16s (%4s ms) -> %s\n", $3, $2, $4}'
+        fi
+        return 1
+    fi
+
+    echo -e "${C_GREEN} ✔ Найдены рабочие Anycast IP Cloudflare с откликом HTTP 101:${C_RESET}"
+    local idx=1 ips=()
+    while IFS='|' read -r _ ms ip line; do
+        [ -z "$ip" ] && continue
+        ips+=("$ip")
+        printf "  %2d) %-16s  %4s ms  (%s)\n" "$idx" "$ip" "$ms" "$line"
+        idx=$((idx + 1))
+    done <<< "$ok_lines"
+
+    local pick="1"
+    read -r -p $'\nВыберите номер IP для сохранения (Enter = 1, 0 = отмена): ' pick
+    pick="${pick:-1}"
+    if [ "$pick" = "0" ]; then return 1; fi
+    if ! [[ "$pick" =~ ^[0-9]+$ ]] || [ "$pick" -lt 1 ] || [ "$pick" -gt "${#ips[@]}" ]; then
+        echo -e "${C_RED} Некорректный выбор.${C_RESET}"
+        return 1
+    fi
+    SCANNED_CF_CLEAN_IP="${ips[$((pick - 1))]}"
+    return 0
+}
+
 select_cloudflare_clean_ip_interactive() {
     local cur_clean_ip="104.16.132.229"
     if [ -f /etc/default/bobarev-cascade ]; then
@@ -4796,24 +4947,32 @@ select_cloudflare_clean_ip_interactive() {
     if ! smart_menu "Выбор чистого Anycast IP Cloudflare для клиентских ссылок" "
 Текущий Anycast IP в ссылке: ${cur_clean_ip}
 
-Если провайдер ограничивает дефолтный IP вашего домена в Cloudflare, клиент Shadowrocket может подключаться к любому официальному Anycast IP сети Cloudflare, передавая ваш домен в полях SNI и Host:" 20 "$WT_WIDTH" 6 "ip_choice" \
-        "1" " 104.16.132.229 (Cloudflare Anycast — пул 104.16.0.0/12)" \
-        "2" " 104.17.147.22  (Cloudflare Anycast — пул 104.17.0.0/16)" \
-        "3" " 172.64.155.209 (Cloudflare Anycast — пул 172.64.0.0/13)" \
-        "4" " 162.159.135.42 (Cloudflare Anycast — пул 162.159.0.0/16)" \
-        "5" " 104.18.32.47   (Cloudflare Anycast — пул 104.18.0.0/16)" \
-        "6" " Ввести свой найденный чистый IP Cloudflare вручную"; then
+Если провайдер ограничивает дефолтный IP вашего домена в Cloudflare, можно просканировать пулы Cloudflare на реальный ответ HTTP 101 Switching Protocols или выбрать вручную:" 22 "$WT_WIDTH" 7 "ip_choice" \
+        "1" " Автосканер Cloudflare IP (многопоточный тест HTTP 101 + пинг)" \
+        "2" " 104.16.132.229 (Cloudflare Anycast — пул 104.16.0.0/12)" \
+        "3" " 104.17.147.22  (Cloudflare Anycast — пул 104.17.0.0/16)" \
+        "4" " 172.64.155.209 (Cloudflare Anycast — пул 172.64.0.0/13)" \
+        "5" " 162.159.135.42 (Cloudflare Anycast — пул 162.159.0.0/16)" \
+        "6" " 104.18.32.47   (Cloudflare Anycast — пул 104.18.0.0/16)" \
+        "7" " Ввести свой найденный чистый IP Cloudflare вручную"; then
         return 0
     fi
 
     local new_clean_ip="$cur_clean_ip"
     case "$ip_choice" in
-        1) new_clean_ip="104.16.132.229" ;;
-        2) new_clean_ip="104.17.147.22" ;;
-        3) new_clean_ip="172.64.155.209" ;;
-        4) new_clean_ip="162.159.135.42" ;;
-        5) new_clean_ip="104.18.32.47" ;;
-        6)
+        1)
+            if scan_cloudflare_anycast_101_interactive; then
+                new_clean_ip="$SCANNED_CF_CLEAN_IP"
+            else
+                return 0
+            fi
+            ;;
+        2) new_clean_ip="104.16.132.229" ;;
+        3) new_clean_ip="104.17.147.22" ;;
+        4) new_clean_ip="172.64.155.209" ;;
+        5) new_clean_ip="162.159.135.42" ;;
+        6) new_clean_ip="104.18.32.47" ;;
+        7)
             prompt_default "Введите чистый IPv4-адрес Cloudflare:" "$cur_clean_ip" new_clean_ip
             if [ "$MODULE_CANCELED" = true ] || [ -z "$new_clean_ip" ]; then return 0; fi
             new_clean_ip=$(printf '%s' "$new_clean_ip" | tr -d '[:space:]')
@@ -4829,7 +4988,7 @@ select_cloudflare_clean_ip_interactive() {
     echo -e "${C_GREEN} ✔ Чистый Anycast IP Cloudflare обновлен на: ${C_BOLD}${new_clean_ip}${C_RESET}"
     if [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ] || [ -f /etc/nginx/sites-enabled/cf-decoy ]; then
         print_cloudflare_nginx_mtls_links
-    else
+    elif [ -n "${CF_CDN_DOMAIN:-}" ]; then
         print_cloudflare_cdn_vless_links
     fi
 }

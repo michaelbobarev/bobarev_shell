@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.97 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.98 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.97"
+SCRIPT_VERSION="3.20.98"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16726,11 +16726,296 @@ ${C_CYAN} Слушающие сокеты на порту 53:${C_RESET}"
     done
 }
 
+
+render_xray_transparent_relay_config() {
+    local listen_port="${1:-443}"
+    local target_addr="$2"
+    local target_port="${3:-443}"
+    local net_proto="${4:-tcp,udp}"
+    target_addr="${target_addr#[}"
+    target_addr="${target_addr%]}"
+
+    mkdir -p /etc/xray
+    [ -s /etc/xray/config.json ] && cp /etc/xray/config.json "/etc/xray/config.json.bak.$(date +%s)"
+
+    cat << XRAY_RELAY > /etc/xray/config.json
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "relay-in",
+      "listen": "0.0.0.0",
+      "port": ${listen_port},
+      "protocol": "dokodemo-door",
+      "settings": {
+        "address": "${target_addr}",
+        "port": ${target_port},
+        "network": "${net_proto}",
+        "followRedirect": false
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "settings": { "domainStrategy": "AsIs" },
+      "streamSettings": { "sockopt": { "tcpNoDelay": true } }
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      { "type": "field", "inboundTag": ["relay-in"], "outboundTag": "direct" }
+    ]
+  }
+}
+XRAY_RELAY
+    chmod 600 /etc/xray/config.json
+}
+
+print_transparent_relay_info() {
+    if [ ! -f /etc/default/bobarev-cascade ]; then
+        echo -e "${C_YELLOW} Прозрачный Xray-релей ещё не настроен.${C_RESET}"
+        return 0
+    fi
+    # shellcheck disable=SC1091
+    source /etc/default/bobarev-cascade
+    if [ "${CASCADE_ROLE:-}" = "foreign_relay_exit" ]; then
+        echo -e "\n${C_CYAN} === ТОКЕН ДЛЯ РОССИЙСКОГО ПРОЗРАЧНОГО РЕЛЕЯ ===${C_RESET}"
+        echo -e " Зарубежный Exit: ${C_BOLD}${RELAY_TARGET_ADDR:-}:${RELAY_TARGET_PORT:-443}${C_RESET} (PQC: ${XRAY_VLESS_ALGO:-ML-KEM-768})"
+        echo -e " Скопируйте этот токен и вставьте на РФ-сервере в пункте ${C_BOLD}2 -> 10 -> 2${C_RESET}:\n"
+        echo -e "${C_BOLD}${C_GREEN}${RELAY_TOKEN:-}${C_RESET}\n"
+        print_vless_client_info 2>/dev/null || true
+    elif [ "${CASCADE_ROLE:-}" = "ru_xray_transparent_relay" ]; then
+        local pub_ip4=""
+        pub_ip4=$(curl -4 -s --max-time 3 https://api.ipify.org 2>/dev/null || ip -4 route get 1.1.1.1 2>/dev/null | awk '/src/ {for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)
+        echo -e "\n${C_CYAN} === РОССИЙСКИЙ ПРОЗРАЧНЫЙ XRAY-РЕЛЕЙ ===${C_RESET}"
+        echo -e " Вход: ${C_BOLD}${pub_ip4:-0.0.0.0}:${RELAY_LOCAL_PORT:-443}${C_RESET} -> Зарубеж: ${C_BOLD}${RELAY_TARGET_ADDR:-}:${RELAY_TARGET_PORT:-443}${C_RESET}"
+        if [ -n "${RELAY_CLIENT_LINK:-}" ]; then
+            echo -e "\n ${C_GREEN}Готовая клиентская ссылка (трафик идёт через РФ-релей -> Зарубеж с PQC):${C_RESET}"
+            echo -e " ${C_BOLD}${C_GREEN}${RELAY_CLIENT_LINK}${C_RESET}"
+            if command -v qrencode >/dev/null 2>&1; then
+                qrencode -t ANSIUTF8 -m 1 "$RELAY_CLIENT_LINK" 2>/dev/null || true
+            fi
+        else
+            echo -e " Используйте клиентскую ссылку с зарубежного сервера, заменив IP на ${C_BOLD}${pub_ip4:-IP_РФ_СЕРВЕРА}:${RELAY_LOCAL_PORT:-443}${C_RESET}."
+        fi
+        echo ""
+    else
+        echo -e "${C_YELLOW} Текущая роль сервера (${CASCADE_ROLE:-не задана}) не относится к меню 2 -> 10.${C_RESET}"
+    fi
+}
+
+setup_transparent_relay_foreign_exit() {
+    ensure_or_init_global_vless_inbound_interactive "Пункт 2 -> 10: Зарубежный Exit (PQC ML-KEM-768)" || return 1
+
+    local out_mode="direct"
+    if is_usque_tun_active 2>/dev/null; then
+        if prompt_yn "На сервере активен usque0 (MASQUE). Пустить выход зарубежного Exit через usque0?" "true"; then
+            out_mode="masque"
+        fi
+    fi
+
+    render_xray_server_config "${XRAY_PORT:-443}" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "${XRAY_SNI:-www.microsoft.com}" "${XRAY_REALITY_DEST:-${XRAY_SNI:-www.microsoft.com}:443}" "$out_mode" "${XRAY_XHTTP_PATH:-/xhttp-stream}"
+    if ! $XRAY_BIN run -test -c /etc/xray/config.json; then
+        echo -e "${C_RED} Ошибка проверки /etc/xray/config.json.${C_RESET}"
+        return 1
+    fi
+    write_xray_service
+    safe_restart_systemd_service bobarev-xray.service
+
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw allow "${XRAY_PORT:-443}/tcp" comment 'Bobarev Relay Exit' >/dev/null 2>&1 || true
+    fi
+
+    local pub_v4="" pub_v6=""
+    pub_v4=$(curl -4 -s --max-time 4 https://api.ipify.org 2>/dev/null || true)
+    pub_v6=$(curl -6 -s --max-time 4 https://api64.ipify.org 2>/dev/null || ip -6 addr show scope global 2>/dev/null | awk '/inet6/ {print $2}' | cut -d/ -f1 | grep -vE '^(fe80|fd|fc)' | head -n1 || true)
+
+    local target_addr="${pub_v6:-$pub_v4}"
+    if [ -n "$pub_v6" ] && [ -n "$pub_v4" ]; then
+        if prompt_yn "У этого сервера есть IPv6 (${pub_v6}). Использовать IPv6 как основной адрес для РФ-релея?" "true"; then
+            target_addr="$pub_v6"
+        else
+            target_addr="$pub_v4"
+        fi
+    fi
+
+    local enc_q base_link token_b64 hname
+    hname=$(hostname -s 2>/dev/null || echo "Exit")
+    enc_q=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe='._-~'))" "${XRAY_VLESS_ENC:-none}")
+    local enc_path
+    enc_path=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "${XRAY_XHTTP_PATH:-/xhttp-stream}")
+    if [ "${XRAY_SEC_MODE:-reality}" = "tls" ]; then
+        base_link="vless://${XRAY_UUID}@${target_addr}:${XRAY_PORT:-443}?encryption=${enc_q}&security=tls&sni=${XRAY_SNI}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${enc_path}&mode=stream-one#${hname}-Relay-PQC"
+    else
+        base_link="vless://${XRAY_UUID}@${target_addr}:${XRAY_PORT:-443}?encryption=${enc_q}&security=reality&sni=${XRAY_SNI}&fp=chrome&pbk=${XRAY_PUB}&sid=${XRAY_SHORT_ID}&type=xhttp&path=${enc_path}&mode=stream-one#${hname}-Relay-PQC"
+    fi
+
+    token_b64=$(printf '%s|%s|%s|%s' "$target_addr" "${XRAY_PORT:-443}" "$base_link" "${pub_v4:-}" | base64 -w0 2>/dev/null || printf '%s|%s|%s|%s' "$target_addr" "${XRAY_PORT:-443}" "$base_link" "${pub_v4:-}" | base64)
+
+    mkdir -p /etc/default
+    cat << RELAY_ENV > /etc/default/bobarev-cascade
+CASCADE_ROLE="foreign_relay_exit"
+RELAY_TARGET_ADDR="${target_addr}"
+RELAY_TARGET_PORT="${XRAY_PORT:-443}"
+RELAY_TOKEN="${token_b64}"
+VLESS_OUT_MODE="${out_mode}"
+RELAY_ENV
+    chmod 600 /etc/default/bobarev-cascade
+
+    echo -e "${C_GREEN} ✔ Зарубежный Exit для прозрачного релея запущен (${target_addr}:${XRAY_PORT:-443}).${C_RESET}"
+    print_transparent_relay_info
+}
+
+setup_transparent_relay_ru_entry() {
+    ensure_xray_installed || return 1
+
+    echo -e "${C_CYAN} === НАСТРОЙКА РФ-СЕРВЕРА КАК ПРОЗРАЧНОГО XRAY-РЕЛЕЯ (DOKODEMO-DOOR) ===${C_RESET}"
+    echo -e " РФ-сервер принимает трафик на порт (например, 443) и без расшифровки"
+    echo -e " транслирует его по IPv6 (или IPv4) на зарубежный Xray с PQC ML-KEM-768.\n"
+
+    local raw_token="" target_addr="" target_port="443" base_link=""
+    read -r -p "Вставьте токен с Зарубежного сервера (или Enter для ручного ввода IPv6/IPv4): " raw_token
+    raw_token="${raw_token// /}"
+    if [ -n "$raw_token" ]; then
+        local decoded
+        decoded=$(printf '%s' "$raw_token" | base64 -d 2>/dev/null || true)
+        if [ -n "$decoded" ] && echo "$decoded" | grep -q "|"; then
+            IFS='|' read -r target_addr target_port base_link _ <<< "$decoded"
+            echo -e "${C_GREEN} ✔ Токен распознан: Зарубеж ${target_addr}:${target_port}${C_RESET}"
+        else
+            echo -e "${C_YELLOW} Не удалось декодировать токен — переходим к ручному вводу.${C_RESET}"
+        fi
+    fi
+
+    if [ -z "$target_addr" ]; then
+        prompt_default "Введите IPv6 (или IPv4) адрес Зарубежного сервера:" "" target_addr
+        [ "$MODULE_CANCELED" = true ] || [ -z "$target_addr" ] && return 1
+        target_addr="${target_addr// /}"
+        target_addr="${target_addr#[}"
+        target_addr="${target_addr%]}"
+        prompt_default "Введите порт Xray на Зарубежном сервере:" "443" target_port
+        [ "$MODULE_CANCELED" = true ] && return 1
+        target_port="${target_port//[^0-9]/}"
+        [ -z "$target_port" ] && target_port="443"
+    fi
+
+    local local_port="443"
+    prompt_default "Введите входящий TCP/UDP порт на этом РФ-сервере:" "443" local_port
+    [ "$MODULE_CANCELED" = true ] && return 1
+    local_port="${local_port//[^0-9]/}"
+    [ -z "$local_port" ] && local_port="443"
+
+    if ! scan_and_warn_occupied_ports_interactive "Прозрачный Xray-релей" "xray" "${local_port}/tcp"; then
+        return 1
+    fi
+
+    echo -e "${C_BLUE} Проверка TCP-доступности ${target_addr}:${target_port}...${C_RESET}"
+    if timeout 4 python3 -c "import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3); s.close()" "$target_addr" "$target_port" 2>/dev/null; then
+        echo -e "${C_GREEN} ✔ Зарубежный Xray (${target_addr}:${target_port}) доступен!${C_RESET}"
+    else
+        echo -e "${C_YELLOW} ⚠ Не удалось подключиться к ${target_addr}:${target_port} — продолжаем настройку (проверьте UFW на зарубежном сервере).${C_RESET}"
+    fi
+
+    while ip rule del priority 101 2>/dev/null; do :; done
+    while ip -6 rule del priority 101 2>/dev/null; do :; done
+    if echo "$target_addr" | grep -q ":"; then
+        ip -6 rule add to "$target_addr" lookup main priority 101 2>/dev/null || true
+    else
+        ip rule add to "$target_addr" lookup main priority 101 2>/dev/null || true
+    fi
+
+    render_xray_transparent_relay_config "$local_port" "$target_addr" "$target_port" "tcp,udp"
+    if ! $XRAY_BIN run -test -c /etc/xray/config.json; then
+        echo -e "${C_RED} Ошибка проверки /etc/xray/config.json.${C_RESET}"
+        return 1
+    fi
+    write_xray_service
+    safe_restart_systemd_service bobarev-xray.service
+
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw allow "${local_port}/tcp" comment 'Bobarev Transparent Relay' >/dev/null 2>&1 || true
+    fi
+
+    local pub_ip4="" client_link=""
+    pub_ip4=$(curl -4 -s --max-time 4 https://api.ipify.org 2>/dev/null || ip -4 route get 1.1.1.1 2>/dev/null | awk '/src/ {for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)
+    if [ -n "$base_link" ] && [ -n "$pub_ip4" ]; then
+        client_link=$(python3 -c "import re,sys; u,ip,p=sys.argv[1],sys.argv[2],sys.argv[3]; print(re.sub(r'@(\[[^\]]+\]|[^:/?]+):\d+', f'@{ip}:{p}', u, count=1))" "$base_link" "$pub_ip4" "$local_port")
+    fi
+
+    mkdir -p /etc/default
+    cat << RELAY_RU_ENV > /etc/default/bobarev-cascade
+CASCADE_ROLE="ru_xray_transparent_relay"
+RELAY_LOCAL_PORT="${local_port}"
+RELAY_TARGET_ADDR="${target_addr}"
+RELAY_TARGET_PORT="${target_port}"
+RELAY_CLIENT_LINK="${client_link}"
+RELAY_RU_ENV
+    chmod 600 /etc/default/bobarev-cascade
+
+    echo -e "${C_GREEN} ✔ Прозрачный Xray-релей запущен: 0.0.0.0:${local_port} -> ${target_addr}:${target_port}${C_RESET}"
+    print_transparent_relay_info
+}
+
+manage_transparent_xray_relay_menu() {
+    while true; do
+        MODULE_CANCELED=false
+        local r_state="Не активен"
+        if systemctl is-active --quiet bobarev-xray.service 2>/dev/null && [ -f /etc/default/bobarev-cascade ]; then
+            # shellcheck disable=SC1091
+            source /etc/default/bobarev-cascade
+            if [ "${CASCADE_ROLE:-}" = "ru_xray_transparent_relay" ]; then
+                r_state="Активен РФ-релей: :${RELAY_LOCAL_PORT:-443} -> ${RELAY_TARGET_ADDR:-}:${RELAY_TARGET_PORT:-443}"
+            elif [ "${CASCADE_ROLE:-}" = "foreign_relay_exit" ]; then
+                r_state="Активен Зарубежный Exit (PQC): ${RELAY_TARGET_ADDR:-}:${RELAY_TARGET_PORT:-443}"
+            fi
+        fi
+
+        local r_choice=""
+        if ! smart_menu "Прозрачный Xray-релей (РФ 443 -> IPv6/IPv4 -> Зарубеж PQC)" "
+Статус: ${r_state}
+Схема без двойного шифрования: РФ-сервер пробрасывает сырой поток на зарубежный Xray (ML-KEM-768):" 19 "$WT_WIDTH" 6 "r_choice"             "1" " Зарубежный сервер (Exit): Xray + REALITY + PQC ML-KEM-768"             "2" " Российский сервер (Релей): dokodemo-door 443 -> IPv6/IPv4"             "3" " Показать токен релея / клиентскую ссылку и QR-код"             "4" " Проверить TCP-связь с зарубежным узлом и статус Xray"             "5" " Остановить bobarev-xray.service"             "0" " ⬅ Назад"; then
+            return 0
+        fi
+        if [ -z "$r_choice" ] || [ "$r_choice" = "0" ]; then return 0; fi
+        clear
+        case "$r_choice" in
+            1) setup_transparent_relay_foreign_exit || true; pause_enter ;;
+            2) setup_transparent_relay_ru_entry || true; pause_enter ;;
+            3) print_transparent_relay_info; pause_enter ;;
+            4)
+                if [ -f /etc/default/bobarev-cascade ]; then
+                    # shellcheck disable=SC1091
+                    source /etc/default/bobarev-cascade
+                    if [ -n "${RELAY_TARGET_ADDR:-}" ]; then
+                        echo -e "${C_BLUE} Проверка TCP-соединения с ${RELAY_TARGET_ADDR}:${RELAY_TARGET_PORT:-443}...${C_RESET}"
+                        if timeout 4 python3 -c "import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3); s.close()" "$RELAY_TARGET_ADDR" "${RELAY_TARGET_PORT:-443}" 2>/dev/null; then
+                            echo -e "${C_GREEN} ✔ Порт ${RELAY_TARGET_ADDR}:${RELAY_TARGET_PORT:-443} открыт и отвечает!${C_RESET}"
+                        else
+                            echo -e "${C_RED} ✘ Нет ответа от ${RELAY_TARGET_ADDR}:${RELAY_TARGET_PORT:-443}.${C_RESET}"
+                        fi
+                    fi
+                fi
+                echo ""
+                systemctl status bobarev-xray.service --no-pager -l 2>/dev/null | head -n 18 || true
+                pause_enter
+                ;;
+            5)
+                systemctl stop bobarev-xray.service 2>/dev/null || true
+                echo -e "${C_GREEN} ✔ Служба bobarev-xray.service остановлена.${C_RESET}"
+                pause_enter
+                ;;
+        esac
+    done
+}
+
 menu_connections_proxies() {
     while true; do
         MODULE_CANCELED=false
         local sub_choice=""
-        if ! smart_menu "🌍 ПРОКСИ, VPN И КАСКАДЫ" "Выберите топологию (без остановки активных сервисов, SSH и Tailscale):" 21 "$WT_WIDTH" 9 sub_choice \
+        if ! smart_menu "🌍 ПРОКСИ, VPN И КАСКАДЫ" "Выберите топологию (без остановки активных сервисов, SSH и Tailscale):" 22 "$WT_WIDTH" 11 sub_choice \
             "1" "Автономный сервер: VLESS-XHTTP (Чистый IP / MASQUE / WG)" \
             "2" "Каскад: VLESS-XHTTP + Finalmask (+ MASQUE)" \
             "3" "Каскад: VLESS-XHTTP + Hysteria 2 QUIC (+ MASQUE)" \
@@ -16740,6 +17025,7 @@ menu_connections_proxies() {
             "7" "Каскад / Шлюз: VLESS-XHTTP + Yggdrasil (TLS + 200::/7)" \
             "8" "Отдельный шлюз Cloudflare MASQUE (usque0 TUN + SOCKS5 :1080)" \
             "9" "Аварийный канал XDNS (VLESS + mKCP поверх DNS 53/udp)" \
+            "10" "Прозрачный Xray-релей (РФ 443 -> IPv6/IPv4 -> Зарубеж PQC)" \
             "0" "⬅ Назад"; then
             return 0
         fi
@@ -16755,6 +17041,7 @@ menu_connections_proxies() {
             7) manage_cascade_yggdrasil_menu || true ;;
             8) manage_standalone_masque_submenu || true ;;
             9) manage_emergency_xdns_menu || true ;;
+            10) manage_transparent_xray_relay_menu || true ;;
         esac
     done
 }

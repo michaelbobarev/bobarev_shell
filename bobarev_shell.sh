@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.21.7 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.21.8 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.21.7"
+SCRIPT_VERSION="3.21.8"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -1414,19 +1414,19 @@ print_vless_shadowrocket_links() {
         enc_q=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe='._-~'))" "${XRAY_VLESS_ENC:-none}")
         local xhttp_auto_v4="" xhttp_fast_v4="" xhttp_packet_v4="" xhttp_auto_v6=""
         if [ "$x_sec" = "tls" ]; then
-            xhttp_auto_v4="vless://${x_uuid}@${connect_addr}:${x_port}?encryption=${enc_q}&security=tls&sni=${x_sni}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-TLS"
+            xhttp_auto_v4="vless://${x_uuid}@${connect_addr}:${x_port}?encryption=${enc_q}&security=tls&sni=${x_sni}&fp=firefox&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-TLS"
             if [ -n "$pub_ip4" ]; then
-                xhttp_fast_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=${enc_q}&security=tls&sni=${x_sni}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-TLS-DirectIP"
+                xhttp_fast_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=${enc_q}&security=tls&sni=${x_sni}&fp=firefox&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-TLS-DirectIP"
             fi
             xhttp_packet_v4="vless://${x_uuid}@${connect_addr}:${x_port}?encryption=${enc_q}&security=tls&sni=${x_sni}&fp=firefox&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=packet-up#${hname}-XHTTP-TLS-PacketUp"
         else
             if [ -n "$pub_ip4" ]; then
-                xhttp_auto_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=${enc_q}&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-StreamOne"
-                xhttp_fast_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=${enc_q}&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-FastDirect"
+                xhttp_auto_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=${enc_q}&security=reality&sni=${x_sni}&fp=firefox&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-StreamOne"
+                xhttp_fast_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=${enc_q}&security=reality&sni=${x_sni}&fp=firefox&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-FastDirect"
                 xhttp_packet_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=${enc_q}&security=reality&sni=${x_sni}&fp=firefox&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=packet-up&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-PacketUp"
             fi
             if [ -n "$pub_ip6" ]; then
-                xhttp_auto_v6="vless://${x_uuid}@[${pub_ip6}]:${x_port}?encryption=${enc_q}&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-IPv6"
+                xhttp_auto_v6="vless://${x_uuid}@[${pub_ip6}]:${x_port}?encryption=${enc_q}&security=reality&sni=${x_sni}&fp=firefox&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-IPv6"
             fi
         fi
 
@@ -4708,8 +4708,8 @@ print_cloudflare_cdn_vless_links() {
     echo -e " Транспорт / Выход:    ${C_GREEN}${cf_transport^^} + TLS (${cf_front_mode})${C_RESET} | Выход: ${C_GREEN}${VLESS_OUT_MODE:-direct}${C_RESET}"
 
     if [ "$cf_transport" = "ws" ] || [ "$cf_transport" = "dual" ]; then
-        local cf_ws_link="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=http%2F1.1&type=ws&path=${encoded_ws_ed_path}#${hname}-CF-WS-TLS"
-        local cf_ws_clean="vless://${x_uuid}@${cf_clean_ip}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=http%2F1.1&type=ws&path=${encoded_ws_ed_path}&${frag_params}&fm=${fm_encoded}#${hname}-CF-WS-CleanIP-${cf_clean_ip}"
+        local cf_ws_link="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=firefox&alpn=http%2F1.1&type=ws&path=${encoded_ws_ed_path}#${hname}-CF-WS-TLS"
+        local cf_ws_clean="vless://${x_uuid}@${cf_clean_ip}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=firefox&alpn=http%2F1.1&type=ws&path=${encoded_ws_ed_path}&${frag_params}&fm=${fm_encoded}#${hname}-CF-WS-CleanIP-${cf_clean_ip}"
 
         echo -e "\n ${C_GREEN}1) Основная ссылка через Cloudflare CDN (VLESS + WebSocket + TLS — для Shadowrocket):${C_RESET}"
         echo -e " ${C_BOLD}${C_GREEN}${cf_ws_link}${C_RESET}"
@@ -4719,8 +4719,8 @@ print_cloudflare_cdn_vless_links() {
 
         if [ "$cf_transport" = "dual" ]; then
             local encoded_xh_path="%2F${x_path#/}-xh%2F"
-            local cf_xh_link="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_xh_path}&mode=packet-up&extra=${xhttp_extra_encoded}#${hname}-CF-XHTTP-PacketUp"
-            local cf_xh_clean="vless://${x_uuid}@${cf_clean_ip}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_xh_path}&mode=packet-up&extra=${xhttp_extra_encoded}&${frag_params}&fm=${fm_encoded}#${hname}-CF-XHTTP-CleanIP-${cf_clean_ip}"
+            local cf_xh_link="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=firefox&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_xh_path}&mode=packet-up&extra=${xhttp_extra_encoded}#${hname}-CF-XHTTP-PacketUp"
+            local cf_xh_clean="vless://${x_uuid}@${cf_clean_ip}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=firefox&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_xh_path}&mode=packet-up&extra=${xhttp_extra_encoded}&${frag_params}&fm=${fm_encoded}#${hname}-CF-XHTTP-CleanIP-${cf_clean_ip}"
             echo -e "\n ${C_GREEN}3) Параллельная ссылка XHTTP (mode=packet-up — для Podkop / v2rayN / v2rayNG):${C_RESET}"
             echo -e " ${C_BOLD}${C_GREEN}${cf_xh_link}${C_RESET}"
             echo -e "\n ${C_YELLOW}4) XHTTP через чистый Anycast IP Cloudflare (${cf_clean_ip}:443):${C_RESET}"
@@ -4728,7 +4728,7 @@ print_cloudflare_cdn_vless_links() {
         fi
 
         if [ "$cf_front_mode" = "hybrid" ] && [ -n "$pub_ip4" ] && [ -n "$x_pub" ]; then
-            local direct_reality="vless://${x_uuid}@${pub_ip4}:${direct_port}?encryption=${XRAY_VLESS_ENC:-none}&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-Direct-REALITY-${direct_port}"
+            local direct_reality="vless://${x_uuid}@${pub_ip4}:${direct_port}?encryption=${XRAY_VLESS_ENC:-none}&security=reality&sni=www.microsoft.com&fp=firefox&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-Direct-REALITY-${direct_port}"
             echo -e "\n ${C_CYAN}5) Прямая ссылка VLESS-XHTTP + REALITY по IP сервера (${pub_ip4}:${direct_port} — мимо Cloudflare):${C_RESET}"
             echo -e " ${C_CYAN}${direct_reality}${C_RESET}"
         fi
@@ -4740,10 +4740,10 @@ print_cloudflare_cdn_vless_links() {
             qrencode -t ansiutf8 "${cf_ws_clean}" 2>/dev/null || true
         fi
     else
-        local cf_link_packet="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=packet-up&extra=${xhttp_extra_encoded}#${hname}-CF-PacketUp"
-        local cf_link_auto="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2&type=xhttp&path=${encoded_path}&mode=auto&extra=${xhttp_extra_encoded}#${hname}-CF-Auto-H2"
-        local cf_link_h3="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h3&type=xhttp&path=${encoded_path}&mode=packet-up&extra=${xhttp_extra_encoded}#${hname}-CF-HTTP3-QUIC"
-        local cf_link_clean_ip="vless://${x_uuid}@${cf_clean_ip}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=packet-up&extra=${xhttp_extra_encoded}&${frag_params}&fm=${fm_encoded}#${hname}-CF-CleanIP-${cf_clean_ip}"
+        local cf_link_packet="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=firefox&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=packet-up&extra=${xhttp_extra_encoded}#${hname}-CF-PacketUp"
+        local cf_link_auto="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=firefox&alpn=h2&type=xhttp&path=${encoded_path}&mode=auto&extra=${xhttp_extra_encoded}#${hname}-CF-Auto-H2"
+        local cf_link_h3="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=firefox&alpn=h3&type=xhttp&path=${encoded_path}&mode=packet-up&extra=${xhttp_extra_encoded}#${hname}-CF-HTTP3-QUIC"
+        local cf_link_clean_ip="vless://${x_uuid}@${cf_clean_ip}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=firefox&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=packet-up&extra=${xhttp_extra_encoded}&${frag_params}&fm=${fm_encoded}#${hname}-CF-CleanIP-${cf_clean_ip}"
 
         echo -e "\n ${C_GREEN}1) Основная ссылка через Cloudflare CDN (XHTTP mode=packet-up, порт 443):${C_RESET}"
         echo -e " ${C_BOLD}${C_GREEN}${cf_link_packet}${C_RESET}"
@@ -4755,7 +4755,7 @@ print_cloudflare_cdn_vless_links() {
         echo -e " ${C_BOLD}${C_YELLOW}${cf_link_clean_ip}${C_RESET}"
 
         if [ "$cf_front_mode" = "hybrid" ] && [ -n "$pub_ip4" ] && [ -n "$x_pub" ]; then
-            local direct_reality="vless://${x_uuid}@${pub_ip4}:${direct_port}?encryption=${XRAY_VLESS_ENC:-none}&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-Direct-REALITY-${direct_port}"
+            local direct_reality="vless://${x_uuid}@${pub_ip4}:${direct_port}?encryption=${XRAY_VLESS_ENC:-none}&security=reality&sni=www.microsoft.com&fp=firefox&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-Direct-REALITY-${direct_port}"
             echo -e "\n ${C_GREEN}5) Прямая ссылка VLESS-XHTTP + REALITY по IP сервера (${pub_ip4}:${direct_port} — мимо Cloudflare):${C_RESET}"
             echo -e " ${C_GREEN}${direct_reality}${C_RESET}"
         fi
@@ -5626,13 +5626,13 @@ print_cloudflare_nginx_mtls_links() {
     local enc_q
     enc_q=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe='._-~'))" "$x_enc")
     if [ "$x_trans" = "ws" ]; then
-        link_dom="vless://${x_uuid}@${cf_dom}:443?type=ws&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&security=tls&fp=chrome&alpn=http%2F1.1&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-WS-CDN"
-        link_clean="vless://${x_uuid}@${cf_clean}:443?type=ws&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&security=tls&fp=chrome&alpn=http%2F1.1&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-WS-CDN-CleanIP"
+        link_dom="vless://${x_uuid}@${cf_dom}:443?type=ws&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&security=tls&fp=firefox&alpn=http%2F1.1&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-WS-CDN"
+        link_clean="vless://${x_uuid}@${cf_clean}:443?type=ws&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&security=tls&fp=firefox&alpn=http%2F1.1&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-WS-CDN-CleanIP"
         trans_label="WebSocket (ws)"
         note_label="alpn=http/1.1, WebSocket + TLS Fragment"
     else
-        link_dom="vless://${x_uuid}@${cf_dom}:443?type=xhttp&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-CDN"
-        link_clean="vless://${x_uuid}@${cf_clean}:443?type=xhttp&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-CDN-CleanIP"
+        link_dom="vless://${x_uuid}@${cf_dom}:443?type=xhttp&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=firefox&alpn=h2&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-CDN"
+        link_clean="vless://${x_uuid}@${cf_clean}:443?type=xhttp&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=firefox&alpn=h2&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-CDN-CleanIP"
         trans_label="XHTTP packet-up"
         note_label="alpn=h2, mode=packet-up + TLS Fragment"
     fi
@@ -17031,9 +17031,9 @@ setup_transparent_relay_foreign_exit() {
     local enc_path
     enc_path=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "${XRAY_XHTTP_PATH:-/xhttp-stream}")
     if [ "${XRAY_SEC_MODE:-reality}" = "tls" ]; then
-        base_link="vless://${XRAY_UUID}@${target_addr}:${XRAY_PORT:-443}?encryption=${enc_q}&security=tls&sni=${XRAY_SNI}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${enc_path}&mode=stream-one#${hname}-Relay-PQC"
+        base_link="vless://${XRAY_UUID}@${target_addr}:${XRAY_PORT:-443}?encryption=${enc_q}&security=tls&sni=${XRAY_SNI}&fp=firefox&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${enc_path}&mode=stream-one#${hname}-Relay-PQC"
     else
-        base_link="vless://${XRAY_UUID}@${target_addr}:${XRAY_PORT:-443}?encryption=${enc_q}&security=reality&sni=${XRAY_SNI}&fp=chrome&pbk=${XRAY_PUB}&sid=${XRAY_SHORT_ID}&type=xhttp&path=${enc_path}&mode=stream-one#${hname}-Relay-PQC"
+        base_link="vless://${XRAY_UUID}@${target_addr}:${XRAY_PORT:-443}?encryption=${enc_q}&security=reality&sni=${XRAY_SNI}&fp=firefox&pbk=${XRAY_PUB}&sid=${XRAY_SHORT_ID}&type=xhttp&path=${enc_path}&mode=stream-one#${hname}-Relay-PQC"
     fi
 
     token_b64=$(printf '%s|%s|%s|%s' "$target_addr" "${XRAY_PORT:-443}" "$base_link" "${pub_v4:-}" | base64 -w0 2>/dev/null || printf '%s|%s|%s|%s' "$target_addr" "${XRAY_PORT:-443}" "$base_link" "${pub_v4:-}" | base64)

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.21.8 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.0 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.21.8"
+SCRIPT_VERSION="3.22.0"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -764,6 +764,34 @@ scan_and_warn_occupied_ports_interactive() {
     return 0
 }
 
+init_random_behavioral_profile() {
+    local vals
+    vals=$(python3 - << 'PY_BEHAV'
+import random
+pmin, pmax = random.randint(64, 220), random.randint(750, 1450)
+imin, imax = random.randint(8, 28), random.randint(45, 110)
+cmin, cmax = random.randint(8, 20), random.randint(24, 40)
+rmin, rmax = random.randint(400, 700), random.randint(800, 1200)
+smin, smax = random.randint(1200, 2100), random.randint(2400, 3600)
+flen_a, flen_b = random.randint(25, 50), random.randint(55, 95)
+fint_a, fint_b = random.randint(15, 35), random.randint(40, 75)
+print(f"{pmin}-{pmax}|{imin}-{imax}|{cmin}-{cmax}|{rmin}-{rmax}|{smin}-{smax}|{flen_a}-{flen_b}|{fint_a}-{fint_b}")
+PY_BEHAV
+)
+    IFS='|' read -r GEN_X_PAD GEN_X_INT GEN_X_CONC GEN_X_REQS GEN_X_SECS GEN_F_LEN GEN_F_INT <<< "$vals"
+    XRAY_XHTTP_PAD="${GEN_X_PAD:-100-1000}"
+    XRAY_XHTTP_INT="${GEN_X_INT:-10-50}"
+    XRAY_XMUX_CONC="${GEN_X_CONC:-16-32}"
+    XRAY_XMUX_REQS="${GEN_X_REQS:-600-900}"
+    XRAY_XMUX_SECS="${GEN_X_SECS:-1800-3000}"
+    XRAY_FRAG_LEN="${GEN_F_LEN:-40-60}"
+    XRAY_FRAG_INT="${GEN_F_INT:-30-50}"
+}
+
+generate_vless_base62_id() {
+    python3 -c 'import secrets; a="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"; print("".join(secrets.choice(a) for _ in range(22)))' 2>/dev/null || openssl rand -hex 11
+}
+
 generate_vless_pqc_keys() {
     local xbin="${XRAY_BIN:-/usr/local/bin/xray}"
     "$xbin" vlessenc 2>/dev/null | python3 -c "
@@ -800,6 +828,13 @@ load_global_vless_credentials() {
         XRAY_UPSTREAM_DNS="${XRAY_UPSTREAM_DNS:-}"
         XRAY_VLESS_DEC="${XRAY_VLESS_DEC:-none}"
         XRAY_VLESS_ENC="${XRAY_VLESS_ENC:-none}"
+        XRAY_XHTTP_PAD="${XRAY_XHTTP_PAD:-100-1000}"
+        XRAY_XHTTP_INT="${XRAY_XHTTP_INT:-10-50}"
+        XRAY_XMUX_CONC="${XRAY_XMUX_CONC:-16-32}"
+        XRAY_XMUX_REQS="${XRAY_XMUX_REQS:-600-900}"
+        XRAY_XMUX_SECS="${XRAY_XMUX_SECS:-1800-3000}"
+        XRAY_FRAG_LEN="${XRAY_FRAG_LEN:-40-60}"
+        XRAY_FRAG_INT="${XRAY_FRAG_INT:-30-50}"
         if [ -z "${XRAY_SEC_MODE:-}" ]; then
             if [ "$XRAY_REALITY_DEST" = "TLS_DIRECT" ]; then
                 XRAY_SEC_MODE="tls"
@@ -851,6 +886,13 @@ XRAY_SEC_MODE="${p_sec}"
 XRAY_UPSTREAM_DNS="${XRAY_UPSTREAM_DNS:-}"
 XRAY_VLESS_DEC="${XRAY_VLESS_DEC:-${GEN_X_VLESS_DEC:-none}}"
 XRAY_VLESS_ENC="${XRAY_VLESS_ENC:-${GEN_X_VLESS_ENC:-none}}"
+XRAY_XHTTP_PAD="${XRAY_XHTTP_PAD:-100-1000}"
+XRAY_XHTTP_INT="${XRAY_XHTTP_INT:-10-50}"
+XRAY_XMUX_CONC="${XRAY_XMUX_CONC:-16-32}"
+XRAY_XMUX_REQS="${XRAY_XMUX_REQS:-600-900}"
+XRAY_XMUX_SECS="${XRAY_XMUX_SECS:-1800-3000}"
+XRAY_FRAG_LEN="${XRAY_FRAG_LEN:-40-60}"
+XRAY_FRAG_INT="${XRAY_FRAG_INT:-30-50}"
 EOF
     chmod 600 "$GLOBAL_VLESS_ENV"
 
@@ -939,7 +981,7 @@ generate_xray_reality_credentials() {
     keys=$(/usr/local/bin/xray x25519 2>/dev/null || true)
     GEN_X_PRIV=$(echo "$keys" | awk -F':' 'tolower($1) ~ /private/ {print $2; exit}' | tr -d '[:space:]')
     GEN_X_PUB=$(echo "$keys" | awk -F':' 'tolower($1) ~ /public|password/ {print $2; exit}' | tr -d '[:space:]')
-    GEN_X_UUID=$(/usr/local/bin/xray uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || openssl rand -hex 16)
+    GEN_X_UUID=$(generate_vless_base62_id)
     GEN_X_SHORT_ID=$(openssl rand -hex 8)
     GEN_X_PATH="/xhttp-$(openssl rand -hex 3 2>/dev/null || echo 'a8f3c1')"
     if [ -z "$GEN_X_PRIV" ] || [ -z "$GEN_X_PUB" ]; then
@@ -957,6 +999,8 @@ generate_xray_reality_credentials() {
         XRAY_VLESS_ENC="$GEN_X_VLESS_ENC"
         echo -e "${C_GREEN} ✔ PQC VLESS Encryption (${pqc_algo}) включён по умолчанию.${C_RESET}"
     fi
+    init_random_behavioral_profile
+    echo -e "${C_GREEN} ✔ Случайный профиль таймингов/паддинга: pad=${XRAY_XHTTP_PAD}, int=${XRAY_XHTTP_INT}ms, frag=${XRAY_FRAG_LEN}/${XRAY_FRAG_INT}ms${C_RESET}"
     return 0
 }
 
@@ -1408,8 +1452,11 @@ print_vless_shadowrocket_links() {
     echo -e " Сервер (WAN):         IPv4: ${C_GREEN}${pub_ip4:-нет}${C_RESET} | IPv6: ${C_CYAN}${pub_ip6:-не назначен}${C_RESET}${x_sec:+ | Режим: ${C_BOLD}${x_sec^^}${C_RESET}}"
 
     if [ -n "$x_uuid" ] && { [ -n "$x_pub" ] || [ "$x_sec" = "tls" ]; }; then
-        local frag_params="fragment=40-60,30-50,tlshello&fragmentPackets=tlshello&fragmentLength=40-60&fragmentInterval=30-50"
-        local fm_encoded="%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2240-60%22%2C%22delay%22%3A%2230-50%22%7D%7D%5D%7D"
+        local flen="${XRAY_FRAG_LEN:-40-60}" fint="${XRAY_FRAG_INT:-30-50}"
+        local frag_params="fragment=${flen},${fint},tlshello&fragmentPackets=tlshello&fragmentLength=${flen}&fragmentInterval=${fint}"
+        local fm_json fm_encoded
+        fm_json="{\"tcp\":[{\"type\":\"fragment\",\"settings\":{\"packets\":\"tlshello\",\"length\":\"${flen}\",\"delay\":\"${fint}\"}}]}"
+        fm_encoded=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$fm_json")
         local enc_q
         enc_q=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe='._-~'))" "${XRAY_VLESS_ENC:-none}")
         local xhttp_auto_v4="" xhttp_fast_v4="" xhttp_packet_v4="" xhttp_auto_v6=""
@@ -4346,7 +4393,7 @@ render_xray_cloudflare_cdn_config() {
     [ -n "$(get_wan_global_ipv6)" ] && has_ipv6="true"
 
     mkdir -p /etc/xray
-    XRAY_VLESS_DEC="${XRAY_VLESS_DEC:-none}" python3 - "$direct_port" "$x_uuid" "$x_priv" "$x_short_id" "$cf_domain" "$exit_mode" "$x_path" "$front_mode" "$cf_listen_port" "$ssl_cert" "$ssl_key" "$wan_dev" "$cf_transport" "$has_ipv6" << 'PY_XRAY_CF_EOF'
+    XRAY_VLESS_DEC="${XRAY_VLESS_DEC:-none}" XRAY_XHTTP_PAD="${XRAY_XHTTP_PAD:-100-1000}" XRAY_XHTTP_INT="${XRAY_XHTTP_INT:-10-50}" XRAY_XMUX_CONC="${XRAY_XMUX_CONC:-16-32}" XRAY_XMUX_REQS="${XRAY_XMUX_REQS:-600-900}" XRAY_XMUX_SECS="${XRAY_XMUX_SECS:-1800-3000}" python3 - "$direct_port" "$x_uuid" "$x_priv" "$x_short_id" "$cf_domain" "$exit_mode" "$x_path" "$front_mode" "$cf_listen_port" "$ssl_cert" "$ssl_key" "$wan_dev" "$cf_transport" "$has_ipv6" << 'PY_XRAY_CF_EOF'
 import json
 import sys
 from pathlib import Path
@@ -4415,16 +4462,16 @@ if cf_transport == "dual":
                 "path": xh_path,
                 "mode": "packet-up",
                 "extra": {
-                    "xPaddingBytes": "100-1000",
+                    "xPaddingBytes": os.environ.get("XRAY_XHTTP_PAD", "100-1000"),
                     "noGRPCHeader": True,
                     "scMaxEachPostBytes": 1000000,
-                    "scMinPostsIntervalMs": "10-50",
+                    "scMinPostsIntervalMs": os.environ.get("XRAY_XHTTP_INT", "10-50"),
                     "xmux": {
-                        "maxConcurrency": "16-32",
+                        "maxConcurrency": os.environ.get("XRAY_XMUX_CONC", "16-32"),
                         "maxConnections": 0,
                         "cMaxReuseTimes": 0,
-                        "hMaxRequestTimes": "600-900",
-                        "hMaxReusableSecs": "1800-3000",
+                        "hMaxRequestTimes": os.environ.get("XRAY_XMUX_REQS", "600-900"),
+                        "hMaxReusableSecs": os.environ.get("XRAY_XMUX_SECS", "1800-3000"),
                         "hKeepAlivePeriod": 0
                     }
                 }
@@ -4456,16 +4503,16 @@ elif cf_transport != "ws":
                 "path": x_path,
                 "mode": "auto",
                 "extra": {
-                    "xPaddingBytes": "100-1000",
+                    "xPaddingBytes": os.environ.get("XRAY_XHTTP_PAD", "100-1000"),
                     "noGRPCHeader": True,
                     "scMaxEachPostBytes": 1000000,
-                    "scMinPostsIntervalMs": "10-50",
+                    "scMinPostsIntervalMs": os.environ.get("XRAY_XHTTP_INT", "10-50"),
                     "xmux": {
-                        "maxConcurrency": "16-32",
+                        "maxConcurrency": os.environ.get("XRAY_XMUX_CONC", "16-32"),
                         "maxConnections": 0,
                         "cMaxReuseTimes": 0,
-                        "hMaxRequestTimes": "600-900",
-                        "hMaxReusableSecs": "1800-3000",
+                        "hMaxRequestTimes": os.environ.get("XRAY_XMUX_REQS", "600-900"),
+                        "hMaxReusableSecs": os.environ.get("XRAY_XMUX_SECS", "1800-3000"),
                         "hKeepAlivePeriod": 0
                     }
                 }
@@ -4504,16 +4551,16 @@ if front_mode == "hybrid" and x_priv:
                 "path": x_path,
                 "mode": "auto",
                 "extra": {
-                    "xPaddingBytes": "100-1000",
+                    "xPaddingBytes": os.environ.get("XRAY_XHTTP_PAD", "100-1000"),
                     "noGRPCHeader": True,
                     "scMaxEachPostBytes": 1000000,
-                    "scMinPostsIntervalMs": "10-50",
+                    "scMinPostsIntervalMs": os.environ.get("XRAY_XHTTP_INT", "10-50"),
                     "xmux": {
-                        "maxConcurrency": "16-32",
+                        "maxConcurrency": os.environ.get("XRAY_XMUX_CONC", "16-32"),
                         "maxConnections": 0,
                         "cMaxReuseTimes": 0,
-                        "hMaxRequestTimes": "600-900",
-                        "hMaxReusableSecs": "1800-3000",
+                        "hMaxRequestTimes": os.environ.get("XRAY_XMUX_REQS", "600-900"),
+                        "hMaxReusableSecs": os.environ.get("XRAY_XMUX_SECS", "1800-3000"),
                         "hKeepAlivePeriod": 0
                     }
                 }
@@ -5621,8 +5668,11 @@ print_cloudflare_nginx_mtls_links() {
     fi
     local enc_path link_dom link_clean trans_label note_label frag_params fm_encoded
     enc_path=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$x_path")
-    frag_params="fragment=40-60,30-50,tlshello"
-    fm_encoded="%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2240-60%22%2C%22delay%22%3A%2230-50%22%7D%7D%5D%7D"
+    local flen="${XRAY_FRAG_LEN:-40-60}" fint="${XRAY_FRAG_INT:-30-50}"
+    frag_params="fragment=${flen},${fint},tlshello"
+    local fm_json
+    fm_json="{\"tcp\":[{\"type\":\"fragment\",\"settings\":{\"packets\":\"tlshello\",\"length\":\"${flen}\",\"delay\":\"${fint}\"}}]}"
+    fm_encoded=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$fm_json")
     local enc_q
     enc_q=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe='._-~'))" "$x_enc")
     if [ "$x_trans" = "ws" ]; then
@@ -7732,16 +7782,16 @@ render_xray_server_config() {
           "path": "${x_path}",
           "mode": "auto",
           "extra": {
-            "xPaddingBytes": "100-1000",
+            "xPaddingBytes": "${XRAY_XHTTP_PAD:-100-1000}",
             "noGRPCHeader": true,
             "scMaxEachPostBytes": 1000000,
-            "scMinPostsIntervalMs": "10-50",
+            "scMinPostsIntervalMs": "${XRAY_XHTTP_INT:-10-50}",
             "xmux": {
-              "maxConcurrency": "16-32",
+              "maxConcurrency": "${XRAY_XMUX_CONC:-16-32}",
               "maxConnections": 0,
               "cMaxReuseTimes": 0,
-              "hMaxRequestTimes": "600-900",
-              "hMaxReusableSecs": "1800-3000",
+              "hMaxRequestTimes": "${XRAY_XMUX_REQS:-600-900}",
+              "hMaxReusableSecs": "${XRAY_XMUX_SECS:-1800-3000}",
               "hKeepAlivePeriod": 0
             }
           }
@@ -7948,16 +7998,16 @@ EOF
           "path": "${x_path}",
           "mode": "auto",
           "extra": {
-            "xPaddingBytes": "100-1000",
+            "xPaddingBytes": "${XRAY_XHTTP_PAD:-100-1000}",
             "noGRPCHeader": true,
             "scMaxEachPostBytes": 1000000,
-            "scMinPostsIntervalMs": "10-50",
+            "scMinPostsIntervalMs": "${XRAY_XHTTP_INT:-10-50}",
             "xmux": {
-              "maxConcurrency": "16-32",
+              "maxConcurrency": "${XRAY_XMUX_CONC:-16-32}",
               "maxConnections": 0,
               "cMaxReuseTimes": 0,
-              "hMaxRequestTimes": "600-900",
-              "hMaxReusableSecs": "1800-3000",
+              "hMaxRequestTimes": "${XRAY_XMUX_REQS:-600-900}",
+              "hMaxReusableSecs": "${XRAY_XMUX_SECS:-1800-3000}",
               "hKeepAlivePeriod": 0
             }
           }
@@ -8121,16 +8171,16 @@ render_xray_cascade_s1_config() {
           "path": "${s1_path}",
           "mode": "auto",
           "extra": {
-            "xPaddingBytes": "100-1000",
+            "xPaddingBytes": "${XRAY_XHTTP_PAD:-100-1000}",
             "noGRPCHeader": true,
             "scMaxEachPostBytes": 1000000,
-            "scMinPostsIntervalMs": "10-50",
+            "scMinPostsIntervalMs": "${XRAY_XHTTP_INT:-10-50}",
             "xmux": {
-              "maxConcurrency": "16-32",
+              "maxConcurrency": "${XRAY_XMUX_CONC:-16-32}",
               "maxConnections": 0,
               "cMaxReuseTimes": 0,
-              "hMaxRequestTimes": "600-900",
-              "hMaxReusableSecs": "1800-3000",
+              "hMaxRequestTimes": "${XRAY_XMUX_REQS:-600-900}",
+              "hMaxReusableSecs": "${XRAY_XMUX_SECS:-1800-3000}",
               "hKeepAlivePeriod": 0
             }
           }
@@ -8196,14 +8246,14 @@ render_xray_cascade_s1_config() {
           "path": "${s2_path}",
           "mode": "stream-one",
           "extra": {
-            "xPaddingBytes": "100-1000",
+            "xPaddingBytes": "${XRAY_XHTTP_PAD:-100-1000}",
             "noGRPCHeader": true,
             "xmux": {
-              "maxConcurrency": "16-32",
+              "maxConcurrency": "${XRAY_XMUX_CONC:-16-32}",
               "maxConnections": 0,
               "cMaxReuseTimes": 0,
-              "hMaxRequestTimes": "600-900",
-              "hMaxReusableSecs": "1800-3000",
+              "hMaxRequestTimes": "${XRAY_XMUX_REQS:-600-900}",
+              "hMaxReusableSecs": "${XRAY_XMUX_SECS:-1800-3000}",
               "hKeepAlivePeriod": 0
             }
           }
@@ -16079,16 +16129,16 @@ render_xray_ygg_entry_config() {
           "path": "${c_path}",
           "mode": "auto",
           "extra": {
-            "xPaddingBytes": "100-1000",
+            "xPaddingBytes": "${XRAY_XHTTP_PAD:-100-1000}",
             "noGRPCHeader": true,
             "scMaxEachPostBytes": 1000000,
-            "scMinPostsIntervalMs": "10-50",
+            "scMinPostsIntervalMs": "${XRAY_XHTTP_INT:-10-50}",
             "xmux": {
-              "maxConcurrency": "16-32",
+              "maxConcurrency": "${XRAY_XMUX_CONC:-16-32}",
               "maxConnections": 0,
               "cMaxReuseTimes": 0,
-              "hMaxRequestTimes": "600-900",
-              "hMaxReusableSecs": "1800-3000",
+              "hMaxRequestTimes": "${XRAY_XMUX_REQS:-600-900}",
+              "hMaxReusableSecs": "${XRAY_XMUX_SECS:-1800-3000}",
               "hKeepAlivePeriod": 0
             }
           }
@@ -16241,7 +16291,7 @@ PY_YGG_EXIT_CONF
                 fi
 
                 local y_uuid enc_algo dec_key enc_key
-                y_uuid=$($XRAY_BIN uuid)
+                y_uuid=$(generate_vless_base62_id)
                 local enc_pair
                 enc_pair=$(generate_vless_pqc_keys)
                 IFS='|' read -r enc_algo dec_key enc_key <<< "$enc_pair"
@@ -16734,7 +16784,7 @@ RESCONF
     fi
 
     local xdns_uuid="$cur_uuid"
-    [ -z "$xdns_uuid" ] && xdns_uuid=$($XRAY_BIN uuid)
+    [ -z "$xdns_uuid" ] && xdns_uuid=$(generate_vless_base62_id)
 
     local out_mode="direct"
     local out_json='{

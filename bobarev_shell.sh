@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.95 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.97 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.95"
+SCRIPT_VERSION="3.20.97"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -764,6 +764,23 @@ scan_and_warn_occupied_ports_interactive() {
     return 0
 }
 
+generate_vless_pqc_keys() {
+    local xbin="${XRAY_BIN:-/usr/local/bin/xray}"
+    "$xbin" vlessenc 2>/dev/null | python3 -c "
+import sys, re
+txt = sys.stdin.read()
+algo = 'ML-KEM-768'
+m = re.search(r'Authentication:\s*ML-KEM-768.*?(?=Authentication:|\Z)', txt, re.S)
+if not m:
+    algo = 'X25519'
+    m = re.search(r'Authentication:\s*X25519.*?(?=Authentication:|\Z)', txt, re.S)
+blk = m.group(0) if m else txt
+dec = re.search(r'\"decryption\":\s*\"([^\"]+)\"', blk)
+enc = re.search(r'\"encryption\":\s*\"([^\"]+)\"', blk)
+print(algo + '|' + (dec.group(1) if dec else '') + '|' + (enc.group(1) if enc else ''))
+"
+}
+
 GLOBAL_VLESS_ENV="/etc/xray/bobarev-vless-global.env"
 
 load_global_vless_credentials() {
@@ -781,6 +798,8 @@ load_global_vless_credentials() {
         XRAY_REALITY_DEST="${XRAY_REALITY_DEST:-${XRAY_SNI}:443}"
         XRAY_XHTTP_PATH="${XRAY_XHTTP_PATH:-/xhttp-stream}"
         XRAY_UPSTREAM_DNS="${XRAY_UPSTREAM_DNS:-}"
+        XRAY_VLESS_DEC="${XRAY_VLESS_DEC:-none}"
+        XRAY_VLESS_ENC="${XRAY_VLESS_ENC:-none}"
         if [ -z "${XRAY_SEC_MODE:-}" ]; then
             if [ "$XRAY_REALITY_DEST" = "TLS_DIRECT" ]; then
                 XRAY_SEC_MODE="tls"
@@ -830,6 +849,8 @@ XRAY_REALITY_DEST="${p_dest}"
 XRAY_XHTTP_PATH="${p_path}"
 XRAY_SEC_MODE="${p_sec}"
 XRAY_UPSTREAM_DNS="${XRAY_UPSTREAM_DNS:-}"
+XRAY_VLESS_DEC="${XRAY_VLESS_DEC:-${GEN_X_VLESS_DEC:-none}}"
+XRAY_VLESS_ENC="${XRAY_VLESS_ENC:-${GEN_X_VLESS_ENC:-none}}"
 EOF
     chmod 600 "$GLOBAL_VLESS_ENV"
 
@@ -853,7 +874,7 @@ EOF
     GEN_X_SEC_MODE="$p_sec"
 
     if [ -f /etc/default/bobarev-cascade ]; then
-        sed -i '/^XRAY_PORT=/d;/^XRAY_UUID=/d;/^XRAY_PRIV=/d;/^XRAY_PUB=/d;/^XRAY_SHORT_ID=/d;/^XRAY_SNI=/d;/^XRAY_REALITY_DEST=/d;/^XRAY_XHTTP_PATH=/d;/^XRAY_SEC_MODE=/d;/^MULLVAD_VLESS_PORT=/d' /etc/default/bobarev-cascade 2>/dev/null || true
+        sed -i '/^XRAY_PORT=/d;/^XRAY_UUID=/d;/^XRAY_PRIV=/d;/^XRAY_PUB=/d;/^XRAY_SHORT_ID=/d;/^XRAY_SNI=/d;/^XRAY_REALITY_DEST=/d;/^XRAY_XHTTP_PATH=/d;/^XRAY_SEC_MODE=/d;/^XRAY_VLESS_DEC=/d;/^XRAY_VLESS_ENC=/d;/^MULLVAD_VLESS_PORT=/d' /etc/default/bobarev-cascade 2>/dev/null || true
         {
             printf 'XRAY_PORT="%s"\n' "$p_port"
             printf 'XRAY_UUID="%s"\n' "$p_uuid"
@@ -864,6 +885,8 @@ EOF
             printf 'XRAY_REALITY_DEST="%s"\n' "$p_dest"
             printf 'XRAY_XHTTP_PATH="%s"\n' "$p_path"
             printf 'XRAY_SEC_MODE="%s"\n' "$p_sec"
+            printf 'XRAY_VLESS_DEC="%s"\n' "${XRAY_VLESS_DEC:-${GEN_X_VLESS_DEC:-none}}"
+            printf 'XRAY_VLESS_ENC="%s"\n' "${XRAY_VLESS_ENC:-${GEN_X_VLESS_ENC:-none}}"
         } >> /etc/default/bobarev-cascade
         chmod 600 /etc/default/bobarev-cascade
     fi
@@ -922,6 +945,17 @@ generate_xray_reality_credentials() {
     if [ -z "$GEN_X_PRIV" ] || [ -z "$GEN_X_PUB" ]; then
         echo -e "${C_RED} Ошибка генерации ключей x25519 через бинарник xray!${C_RESET}"
         return 1
+    fi
+    local pqc_res pqc_algo
+    pqc_res=$(generate_vless_pqc_keys)
+    IFS='|' read -r pqc_algo GEN_X_VLESS_DEC GEN_X_VLESS_ENC <<< "$pqc_res"
+    if [ -z "${GEN_X_VLESS_DEC:-}" ] || [ -z "${GEN_X_VLESS_ENC:-}" ]; then
+        GEN_X_VLESS_DEC="none"
+        GEN_X_VLESS_ENC="none"
+    else
+        XRAY_VLESS_DEC="$GEN_X_VLESS_DEC"
+        XRAY_VLESS_ENC="$GEN_X_VLESS_ENC"
+        echo -e "${C_GREEN} ✔ PQC VLESS Encryption (${pqc_algo}) включён по умолчанию.${C_RESET}"
     fi
     return 0
 }
@@ -1376,21 +1410,23 @@ print_vless_shadowrocket_links() {
     if [ -n "$x_uuid" ] && { [ -n "$x_pub" ] || [ "$x_sec" = "tls" ]; }; then
         local frag_params="fragment=40-60,30-50,tlshello&fragmentPackets=tlshello&fragmentLength=40-60&fragmentInterval=30-50"
         local fm_encoded="%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2240-60%22%2C%22delay%22%3A%2230-50%22%7D%7D%5D%7D"
+        local enc_q
+        enc_q=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe='._-~'))" "${XRAY_VLESS_ENC:-none}")
         local xhttp_auto_v4="" xhttp_fast_v4="" xhttp_packet_v4="" xhttp_auto_v6=""
         if [ "$x_sec" = "tls" ]; then
-            xhttp_auto_v4="vless://${x_uuid}@${connect_addr}:${x_port}?encryption=none&security=tls&sni=${x_sni}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-TLS"
+            xhttp_auto_v4="vless://${x_uuid}@${connect_addr}:${x_port}?encryption=${enc_q}&security=tls&sni=${x_sni}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-TLS"
             if [ -n "$pub_ip4" ]; then
-                xhttp_fast_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=none&security=tls&sni=${x_sni}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-TLS-DirectIP"
+                xhttp_fast_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=${enc_q}&security=tls&sni=${x_sni}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-TLS-DirectIP"
             fi
-            xhttp_packet_v4="vless://${x_uuid}@${connect_addr}:${x_port}?encryption=none&security=tls&sni=${x_sni}&fp=firefox&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=packet-up#${hname}-XHTTP-TLS-PacketUp"
+            xhttp_packet_v4="vless://${x_uuid}@${connect_addr}:${x_port}?encryption=${enc_q}&security=tls&sni=${x_sni}&fp=firefox&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=packet-up#${hname}-XHTTP-TLS-PacketUp"
         else
             if [ -n "$pub_ip4" ]; then
-                xhttp_auto_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=none&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-StreamOne"
-                xhttp_fast_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=none&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-FastDirect"
-                xhttp_packet_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=none&security=reality&sni=${x_sni}&fp=firefox&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=packet-up&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-PacketUp"
+                xhttp_auto_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=${enc_q}&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-StreamOne"
+                xhttp_fast_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=${enc_q}&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-XHTTP-FastDirect"
+                xhttp_packet_v4="vless://${x_uuid}@${pub_ip4}:${x_port}?encryption=${enc_q}&security=reality&sni=${x_sni}&fp=firefox&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=packet-up&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-PacketUp"
             fi
             if [ -n "$pub_ip6" ]; then
-                xhttp_auto_v6="vless://${x_uuid}@[${pub_ip6}]:${x_port}?encryption=none&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-IPv6"
+                xhttp_auto_v6="vless://${x_uuid}@[${pub_ip6}]:${x_port}?encryption=${enc_q}&security=reality&sni=${x_sni}&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-IPv6"
             fi
         fi
 
@@ -4310,7 +4346,7 @@ render_xray_cloudflare_cdn_config() {
     [ -n "$(get_wan_global_ipv6)" ] && has_ipv6="true"
 
     mkdir -p /etc/xray
-    python3 - "$direct_port" "$x_uuid" "$x_priv" "$x_short_id" "$cf_domain" "$exit_mode" "$x_path" "$front_mode" "$cf_listen_port" "$ssl_cert" "$ssl_key" "$wan_dev" "$cf_transport" "$has_ipv6" << 'PY_XRAY_CF_EOF'
+    XRAY_VLESS_DEC="${XRAY_VLESS_DEC:-none}" python3 - "$direct_port" "$x_uuid" "$x_priv" "$x_short_id" "$cf_domain" "$exit_mode" "$x_path" "$front_mode" "$cf_listen_port" "$ssl_cert" "$ssl_key" "$wan_dev" "$cf_transport" "$has_ipv6" << 'PY_XRAY_CF_EOF'
 import json
 import sys
 from pathlib import Path
@@ -4342,7 +4378,7 @@ if cf_transport in ("ws", "dual"):
         "protocol": "vless",
         "settings": {
             "clients": [{"id": x_uuid}],
-            "decryption": "none"
+            "decryption": os.environ.get("XRAY_VLESS_DEC", "none")
         },
         "streamSettings": {
             "network": "ws",
@@ -4370,7 +4406,7 @@ if cf_transport == "dual":
         "protocol": "vless",
         "settings": {
             "clients": [{"id": x_uuid}],
-            "decryption": "none"
+            "decryption": os.environ.get("XRAY_VLESS_DEC", "none")
         },
         "streamSettings": {
             "network": "xhttp",
@@ -4411,7 +4447,7 @@ elif cf_transport != "ws":
         "protocol": "vless",
         "settings": {
             "clients": [{"id": x_uuid}],
-            "decryption": "none"
+            "decryption": os.environ.get("XRAY_VLESS_DEC", "none")
         },
         "streamSettings": {
             "network": "xhttp",
@@ -4459,7 +4495,7 @@ if front_mode == "hybrid" and x_priv:
         "protocol": "vless",
         "settings": {
             "clients": [{"id": x_uuid}],
-            "decryption": "none"
+            "decryption": os.environ.get("XRAY_VLESS_DEC", "none")
         },
         "streamSettings": {
             "network": "xhttp",
@@ -4672,8 +4708,8 @@ print_cloudflare_cdn_vless_links() {
     echo -e " Транспорт / Выход:    ${C_GREEN}${cf_transport^^} + TLS (${cf_front_mode})${C_RESET} | Выход: ${C_GREEN}${VLESS_OUT_MODE:-direct}${C_RESET}"
 
     if [ "$cf_transport" = "ws" ] || [ "$cf_transport" = "dual" ]; then
-        local cf_ws_link="vless://${x_uuid}@${cf_domain}:443?encryption=none&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=http%2F1.1&type=ws&path=${encoded_ws_ed_path}#${hname}-CF-WS-TLS"
-        local cf_ws_clean="vless://${x_uuid}@${cf_clean_ip}:443?encryption=none&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=http%2F1.1&type=ws&path=${encoded_ws_ed_path}&${frag_params}&fm=${fm_encoded}#${hname}-CF-WS-CleanIP-${cf_clean_ip}"
+        local cf_ws_link="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=http%2F1.1&type=ws&path=${encoded_ws_ed_path}#${hname}-CF-WS-TLS"
+        local cf_ws_clean="vless://${x_uuid}@${cf_clean_ip}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=http%2F1.1&type=ws&path=${encoded_ws_ed_path}&${frag_params}&fm=${fm_encoded}#${hname}-CF-WS-CleanIP-${cf_clean_ip}"
 
         echo -e "\n ${C_GREEN}1) Основная ссылка через Cloudflare CDN (VLESS + WebSocket + TLS — для Shadowrocket):${C_RESET}"
         echo -e " ${C_BOLD}${C_GREEN}${cf_ws_link}${C_RESET}"
@@ -4683,8 +4719,8 @@ print_cloudflare_cdn_vless_links() {
 
         if [ "$cf_transport" = "dual" ]; then
             local encoded_xh_path="%2F${x_path#/}-xh%2F"
-            local cf_xh_link="vless://${x_uuid}@${cf_domain}:443?encryption=none&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_xh_path}&mode=packet-up&extra=${xhttp_extra_encoded}#${hname}-CF-XHTTP-PacketUp"
-            local cf_xh_clean="vless://${x_uuid}@${cf_clean_ip}:443?encryption=none&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_xh_path}&mode=packet-up&extra=${xhttp_extra_encoded}&${frag_params}&fm=${fm_encoded}#${hname}-CF-XHTTP-CleanIP-${cf_clean_ip}"
+            local cf_xh_link="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_xh_path}&mode=packet-up&extra=${xhttp_extra_encoded}#${hname}-CF-XHTTP-PacketUp"
+            local cf_xh_clean="vless://${x_uuid}@${cf_clean_ip}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_xh_path}&mode=packet-up&extra=${xhttp_extra_encoded}&${frag_params}&fm=${fm_encoded}#${hname}-CF-XHTTP-CleanIP-${cf_clean_ip}"
             echo -e "\n ${C_GREEN}3) Параллельная ссылка XHTTP (mode=packet-up — для Podkop / v2rayN / v2rayNG):${C_RESET}"
             echo -e " ${C_BOLD}${C_GREEN}${cf_xh_link}${C_RESET}"
             echo -e "\n ${C_YELLOW}4) XHTTP через чистый Anycast IP Cloudflare (${cf_clean_ip}:443):${C_RESET}"
@@ -4692,7 +4728,7 @@ print_cloudflare_cdn_vless_links() {
         fi
 
         if [ "$cf_front_mode" = "hybrid" ] && [ -n "$pub_ip4" ] && [ -n "$x_pub" ]; then
-            local direct_reality="vless://${x_uuid}@${pub_ip4}:${direct_port}?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-Direct-REALITY-${direct_port}"
+            local direct_reality="vless://${x_uuid}@${pub_ip4}:${direct_port}?encryption=${XRAY_VLESS_ENC:-none}&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-Direct-REALITY-${direct_port}"
             echo -e "\n ${C_CYAN}5) Прямая ссылка VLESS-XHTTP + REALITY по IP сервера (${pub_ip4}:${direct_port} — мимо Cloudflare):${C_RESET}"
             echo -e " ${C_CYAN}${direct_reality}${C_RESET}"
         fi
@@ -4704,10 +4740,10 @@ print_cloudflare_cdn_vless_links() {
             qrencode -t ansiutf8 "${cf_ws_clean}" 2>/dev/null || true
         fi
     else
-        local cf_link_packet="vless://${x_uuid}@${cf_domain}:443?encryption=none&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=packet-up&extra=${xhttp_extra_encoded}#${hname}-CF-PacketUp"
-        local cf_link_auto="vless://${x_uuid}@${cf_domain}:443?encryption=none&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2&type=xhttp&path=${encoded_path}&mode=auto&extra=${xhttp_extra_encoded}#${hname}-CF-Auto-H2"
-        local cf_link_h3="vless://${x_uuid}@${cf_domain}:443?encryption=none&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h3&type=xhttp&path=${encoded_path}&mode=packet-up&extra=${xhttp_extra_encoded}#${hname}-CF-HTTP3-QUIC"
-        local cf_link_clean_ip="vless://${x_uuid}@${cf_clean_ip}:443?encryption=none&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=packet-up&extra=${xhttp_extra_encoded}&${frag_params}&fm=${fm_encoded}#${hname}-CF-CleanIP-${cf_clean_ip}"
+        local cf_link_packet="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=packet-up&extra=${xhttp_extra_encoded}#${hname}-CF-PacketUp"
+        local cf_link_auto="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2&type=xhttp&path=${encoded_path}&mode=auto&extra=${xhttp_extra_encoded}#${hname}-CF-Auto-H2"
+        local cf_link_h3="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h3&type=xhttp&path=${encoded_path}&mode=packet-up&extra=${xhttp_extra_encoded}#${hname}-CF-HTTP3-QUIC"
+        local cf_link_clean_ip="vless://${x_uuid}@${cf_clean_ip}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=packet-up&extra=${xhttp_extra_encoded}&${frag_params}&fm=${fm_encoded}#${hname}-CF-CleanIP-${cf_clean_ip}"
 
         echo -e "\n ${C_GREEN}1) Основная ссылка через Cloudflare CDN (XHTTP mode=packet-up, порт 443):${C_RESET}"
         echo -e " ${C_BOLD}${C_GREEN}${cf_link_packet}${C_RESET}"
@@ -4719,7 +4755,7 @@ print_cloudflare_cdn_vless_links() {
         echo -e " ${C_BOLD}${C_YELLOW}${cf_link_clean_ip}${C_RESET}"
 
         if [ "$cf_front_mode" = "hybrid" ] && [ -n "$pub_ip4" ] && [ -n "$x_pub" ]; then
-            local direct_reality="vless://${x_uuid}@${pub_ip4}:${direct_port}?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-Direct-REALITY-${direct_port}"
+            local direct_reality="vless://${x_uuid}@${pub_ip4}:${direct_port}?encryption=${XRAY_VLESS_ENC:-none}&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${x_pub}&sid=${x_sid}&type=xhttp&path=${encoded_path}&mode=stream-one#${hname}-Direct-REALITY-${direct_port}"
             echo -e "\n ${C_GREEN}5) Прямая ссылка VLESS-XHTTP + REALITY по IP сервера (${pub_ip4}:${direct_port} — мимо Cloudflare):${C_RESET}"
             echo -e " ${C_GREEN}${direct_reality}${C_RESET}"
         fi
@@ -5301,6 +5337,7 @@ render_xray_cloudflare_nginx_mtls_config() {
     local x_path="${3:-/api/v1/stream}"
     local out_m="${4:-direct}"
     local x_trans="${5:-${CF_TRANSPORT:-xhttp}}"
+    local dec_key="${6:-${CF_VLESS_DEC:-none}}"
     [[ "$x_path" != /* ]] && x_path="/${x_path}"
     local stream_json=""
     if [ "$x_trans" = "ws" ]; then
@@ -5360,7 +5397,7 @@ render_xray_cloudflare_nginx_mtls_config() {
       "protocol": "vless",
       "settings": {
         "clients": [{ "id": "${x_uuid}" }],
-        "decryption": "none"
+        "decryption": "${dec_key}"
       },
       "streamSettings": {
         "network": "xhttp",
@@ -5403,6 +5440,7 @@ print_cloudflare_nginx_mtls_links() {
     local x_path="${CF_XHTTP_PATH:-/api/v1/stream}"
     local x_trans="${CF_TRANSPORT:-xhttp}"
     local cf_clean="${CF_CLEAN_IP:-104.16.132.229}"
+    local x_enc="${CF_VLESS_ENC:-none}"
     local hname
     hname=$(hostname -s 2>/dev/null || echo "VPS")
     if [ -z "$cf_dom" ] || [ -z "$x_uuid" ]; then
@@ -5413,14 +5451,16 @@ print_cloudflare_nginx_mtls_links() {
     enc_path=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$x_path")
     frag_params="fragment=40-60,30-50,tlshello"
     fm_encoded="%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2240-60%22%2C%22delay%22%3A%2230-50%22%7D%7D%5D%7D"
+    local enc_q
+    enc_q=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe='._-~'))" "$x_enc")
     if [ "$x_trans" = "ws" ]; then
-        link_dom="vless://${x_uuid}@${cf_dom}:443?type=ws&encryption=none&path=${enc_path}&host=${cf_dom}&security=tls&fp=chrome&alpn=http%2F1.1&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-WS-CDN"
-        link_clean="vless://${x_uuid}@${cf_clean}:443?type=ws&encryption=none&path=${enc_path}&host=${cf_dom}&security=tls&fp=chrome&alpn=http%2F1.1&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-WS-CDN-CleanIP"
+        link_dom="vless://${x_uuid}@${cf_dom}:443?type=ws&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&security=tls&fp=chrome&alpn=http%2F1.1&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-WS-CDN"
+        link_clean="vless://${x_uuid}@${cf_clean}:443?type=ws&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&security=tls&fp=chrome&alpn=http%2F1.1&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-WS-CDN-CleanIP"
         trans_label="WebSocket (ws)"
         note_label="alpn=http/1.1, WebSocket + TLS Fragment"
     else
-        link_dom="vless://${x_uuid}@${cf_dom}:443?type=xhttp&encryption=none&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-CDN"
-        link_clean="vless://${x_uuid}@${cf_clean}:443?type=xhttp&encryption=none&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-CDN-CleanIP"
+        link_dom="vless://${x_uuid}@${cf_dom}:443?type=xhttp&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-CDN"
+        link_clean="vless://${x_uuid}@${cf_clean}:443?type=xhttp&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=chrome&alpn=h2&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-CDN-CleanIP"
         trans_label="XHTTP packet-up"
         note_label="alpn=h2, mode=packet-up + TLS Fragment"
     fi
@@ -5635,7 +5675,22 @@ server {
 NGINX_CF
     ln -sf /etc/nginx/sites-available/cf-decoy /etc/nginx/sites-enabled/cf-decoy
 
-    render_xray_cloudflare_nginx_mtls_config "$x_in_port" "$XRAY_UUID" "$x_path" "$out_m" "$x_trans"
+    local cf_dec="none" cf_enc="none" cf_enc_algo="none"
+    if prompt_yn "Включить постквантовое шифрование PQC VLESS (ML-KEM-768) поверх CDN? (стандарт по умолчанию, скрывает UUID/SNI от Cloudflare)" "true"; then
+        local cf_pqc_res
+        cf_pqc_res=$(generate_vless_pqc_keys)
+        IFS='|' read -r cf_enc_algo cf_dec cf_enc <<< "$cf_pqc_res"
+        if [ -z "$cf_dec" ] || [ -z "$cf_enc" ]; then
+            echo -e "${C_YELLOW} Не удалось сгенерировать ключи через xray vlessenc — используется encryption=none.${C_RESET}"
+            cf_dec="none"
+            cf_enc="none"
+            cf_enc_algo="none"
+        else
+            echo -e "${C_GREEN} ✔ Включён PQC VLESS Encryption (${cf_enc_algo}).${C_RESET}"
+        fi
+    fi
+
+    render_xray_cloudflare_nginx_mtls_config "$x_in_port" "$XRAY_UUID" "$x_path" "$out_m" "$x_trans" "$cf_dec"
 
     if ! $XRAY_BIN run -test -c /etc/xray/config.json; then
         echo -e "${C_RED} Ошибка проверки /etc/xray/config.json.${C_RESET}"
@@ -5665,6 +5720,9 @@ CF_XRAY_LOCAL_PORT="${x_in_port}"
 CF_TRANSPORT="${x_trans}"
 CF_XHTTP_PATH="${x_path}"
 CF_CLEAN_IP="${CF_CLEAN_IP:-104.16.132.229}"
+CF_VLESS_DEC="${cf_dec}"
+CF_VLESS_ENC="${cf_enc}"
+CF_VLESS_ALGO="${cf_enc_algo}"
 VLESS_OUT_MODE="${out_m}"
 EOF
     chmod 600 /etc/default/bobarev-cascade
@@ -7482,7 +7540,7 @@ render_xray_server_config() {
             "id": "${x_uuid}"
           }
         ],
-        "decryption": "none"
+        "decryption": "${XRAY_VLESS_DEC:-none}"
       },
       "streamSettings": {
         "network": "xhttp",
@@ -7698,7 +7756,7 @@ EOF
             "id": "${x_uuid}"
           }
         ],
-        "decryption": "none"
+        "decryption": "${XRAY_VLESS_DEC:-none}"
       },
       "streamSettings": {
         "network": "xhttp",
@@ -7871,7 +7929,7 @@ render_xray_cascade_s1_config() {
             "id": "${s1_uuid}"
           }
         ],
-        "decryption": "none"
+        "decryption": "${XRAY_VLESS_DEC:-none}"
       },
       "streamSettings": {
         "network": "xhttp",
@@ -15829,7 +15887,7 @@ render_xray_ygg_entry_config() {
       "protocol": "vless",
       "settings": {
         "clients": [{ "id": "${c_uuid}" }],
-        "decryption": "none"
+        "decryption": "${XRAY_VLESS_DEC:-none}"
       },
       "streamSettings": {
         "network": "xhttp",
@@ -15999,25 +16057,17 @@ PY_YGG_EXIT_CONF
                     fi
                 fi
 
-                local y_uuid dec_key enc_key
+                local y_uuid enc_algo dec_key enc_key
                 y_uuid=$($XRAY_BIN uuid)
                 local enc_pair
-                enc_pair=$($XRAY_BIN vlessenc | python3 -c "
-import sys, re
-txt = sys.stdin.read()
-m = re.search(r'Authentication:\s*X25519.*?(?=Authentication:|\Z)', txt, re.S)
-blk = m.group(0) if m else txt
-dec = re.search(r'\"decryption\":\s*\"([^\"]+)\"', blk)
-enc = re.search(r'\"encryption\":\s*\"([^\"]+)\"', blk)
-print((dec.group(1) if dec else '') + '|' + (enc.group(1) if enc else ''))
-")
-                dec_key="${enc_pair%%|*}"
-                enc_key="${enc_pair##*|}"
+                enc_pair=$(generate_vless_pqc_keys)
+                IFS='|' read -r enc_algo dec_key enc_key <<< "$enc_pair"
                 if [ -z "$dec_key" ] || [ -z "$enc_key" ]; then
-                    echo -e "${C_RED} Ошибка генерации ключей VLESS Encryption (X25519) через xray vlessenc.${C_RESET}"
+                    echo -e "${C_RED} Ошибка генерации ключей VLESS Encryption (ML-KEM-768 / X25519) через xray vlessenc.${C_RESET}"
                     pause_enter
                     continue
                 fi
+                echo -e "${C_GREEN} ✔ Сгенерирован VLESS Encryption (${enc_algo}).${C_RESET}"
 
                 local block_ru="false"
                 if [ -s /usr/local/share/xray/geoip.dat ] || [ -s /usr/share/xray/geoip.dat ]; then
@@ -16405,6 +16455,277 @@ PY_YGG_PRUNE
     done
 }
 
+
+print_xdns_client_link() {
+    if [ ! -f /etc/default/bobarev-xdns ]; then
+        echo -e "${C_YELLOW} Аварийный XDNS ещё не настроен (выберите пункт 1).${C_RESET}"
+        return 0
+    fi
+    # shellcheck disable=SC1091
+    source /etc/default/bobarev-xdns
+    local hname
+    hname=$(hostname -s 2>/dev/null || echo "VPS")
+    local resolver_host="${XDNS_RESOLVER%%:*}"
+    local resolver_port="${XDNS_RESOLVER##*:}"
+    [ "$resolver_host" = "$resolver_port" ] && resolver_port="53"
+    local fm_json fm_enc xdns_link
+    fm_json="{\"udp\":[{\"type\":\"xdns\",\"settings\":{\"resolvers\":[\"${XDNS_DOMAIN}+udp://${resolver_host}:${resolver_port}\"]}}]}"
+    fm_enc=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$fm_json")
+    xdns_link="vless://${XDNS_UUID}@${resolver_host}:${resolver_port}?security=none&encryption=none&fm=${fm_enc}&headerType=none&type=kcp&mtu=130#${hname}-XDNS"
+
+    echo -e "\n${C_CYAN} === АВАРИЙНЫЙ КАНАЛ XDNS (VLESS + mKCP поверх DNS 53/udp) ===${C_RESET}"
+    echo -e " NS-домен: ${C_BOLD}${C_GREEN}${XDNS_DOMAIN}${C_RESET} | Резолвер: ${resolver_host}:${resolver_port} | Выход: ${XDNS_OUT_MODE:-direct}"
+    echo -e "\n ${C_GREEN}Ссылка для v2rayNG / v2rayN (ядро Xray v26.x+):${C_RESET}"
+    echo -e " ${C_BOLD}${C_GREEN}${xdns_link}${C_RESET}"
+    if command -v qrencode >/dev/null 2>&1; then
+        qrencode -t ANSIUTF8 -m 1 "$xdns_link" 2>/dev/null || true
+    fi
+    echo -e "\n${C_CYAN} Требования к DNS и клиенту:${C_RESET}"
+    echo -e "  • A-запись: vps.<ваш_домен> -> ${XDNS_LISTEN_IP:-IP_VPS}"
+    echo -e "  • NS-запись: ${XDNS_DOMAIN} -> vps.<ваш_домен>"
+    echo -e "  • Клиент должен поддерживать параметр fm (finalmask xdns) и mKCP с mtu=130.\n"
+}
+
+setup_emergency_xdns_interactive() {
+    ensure_xray_installed || return 1
+
+    echo -e "${C_CYAN} === НАСТРОЙКА АВАРИЙНОГО КАНАЛА XDNS (53/udp) ===${C_RESET}"
+    echo -e " Работает как отдельный сервис bobarev-xdns.service (/etc/xray/xdns.json)"
+    echo -e " и не затрагивает ваш основной Xray/REALITY/Yggdrasil конфиг.\n"
+
+    local def_dom="" def_res="1.1.1.1:53" cur_uuid=""
+    if [ -f /etc/default/bobarev-xdns ]; then
+        # shellcheck disable=SC1091
+        source /etc/default/bobarev-xdns
+        def_dom="${XDNS_DOMAIN:-}"
+        def_res="${XDNS_RESOLVER:-1.1.1.1:53}"
+        cur_uuid="${XDNS_UUID:-}"
+    fi
+
+    local xdns_dom=""
+    read -r -p "Делегированный NS-домен (например, ns1.example.com)${def_dom:+ [$def_dom]}: " xdns_dom
+    xdns_dom="${xdns_dom:-$def_dom}"
+    xdns_dom="${xdns_dom// /}"
+    if [ -z "$xdns_dom" ]; then
+        echo -e "${C_RED} NS-домен не указан — отмена.${C_RESET}"
+        return 1
+    fi
+
+    local xdns_res=""
+    read -r -p "Публичный DNS-резолвер для клиентской ссылки [${def_res}]: " xdns_res
+    xdns_res="${xdns_res:-$def_res}"
+    xdns_res="${xdns_res// /}"
+    [[ "$xdns_res" != *:* ]] && xdns_res="${xdns_res}:53"
+
+    local pub_ip=""
+    pub_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '/src/ {for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true)
+    [ -z "$pub_ip" ] && pub_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+    [ -z "$pub_ip" ] && pub_ip="0.0.0.0"
+
+    local listen_ip="$pub_ip"
+    local p53_busy=""
+    p53_busy=$(ss -ulnp 2>/dev/null | grep -E '(:53\s)' || true)
+    if echo "$p53_busy" | grep -qE "(0\.0\.0\.0:53|\*:53|${pub_ip}:53)"; then
+        if echo "$p53_busy" | grep -q "systemd-resolved"; then
+            echo -e "${C_YELLOW} Порт 53/udp занят systemd-resolved:${C_RESET}"
+            echo "$p53_busy"
+            if prompt_yn "Отключить DNSStubListener в systemd-resolved, чтобы освободить порт 53/udp?" "true"; then
+                mkdir -p /etc/systemd/resolved.conf.d
+                cat << 'RESCONF' > /etc/systemd/resolved.conf.d/99-bobarev-xdns.conf
+[Resolve]
+DNSStubListener=no
+RESCONF
+                systemctl restart systemd-resolved 2>/dev/null || true
+                sleep 1
+            else
+                echo -e "${C_RED} Порт 53/udp занят — невозможно запустить XDNS.${C_RESET}"
+                return 1
+            fi
+        else
+            echo -e "${C_RED} Порт 53/udp уже занят другим процессом:${C_RESET}"
+            echo "$p53_busy"
+            return 1
+        fi
+    elif echo "$p53_busy" | grep -q "127.0.0.53:53"; then
+        echo -e "${C_GREEN} ✔ systemd-resolved слушает только 127.0.0.53:53 — привязываем XDNS к ${listen_ip}:53 без конфликта.${C_RESET}"
+    fi
+
+    local xdns_uuid="$cur_uuid"
+    [ -z "$xdns_uuid" ] && xdns_uuid=$($XRAY_BIN uuid)
+
+    local out_mode="direct"
+    local out_json='{
+      "tag": "direct",
+      "protocol": "freedom",
+      "settings": { "domainStrategy": "UseIPv4" }
+    }'
+    if is_usque_tun_active 2>/dev/null; then
+        if prompt_yn "На этом сервере активен usque0 (MASQUE). Пустить выход XDNS через usque0?" "true"; then
+            out_mode="masque"
+            out_json='{
+      "tag": "masque-out",
+      "protocol": "freedom",
+      "settings": { "domainStrategy": "UseIPv4" },
+      "streamSettings": { "sockopt": { "mark": 520, "tcpNoDelay": true } }
+    }'
+        fi
+    fi
+
+    mkdir -p /etc/xray
+    cat << XRAY_XDNS > /etc/xray/xdns.json
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "xdns-in",
+      "port": 53,
+      "listen": "${listen_ip}",
+      "protocol": "vless",
+      "sniffing": { "enabled": false },
+      "settings": {
+        "clients": [
+          { "id": "${xdns_uuid}", "level": 0 }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "mkcp",
+        "security": "none",
+        "kcpSettings": {
+          "mtu": 900,
+          "tti": 20,
+          "uplinkCapacity": 5,
+          "downlinkCapacity": 20,
+          "congestion": false,
+          "readBufferSize": 2,
+          "writeBufferSize": 2
+        },
+        "finalmask": {
+          "udp": [
+            {
+              "type": "xdns",
+              "settings": {
+                "domains": ["${xdns_dom}:txt"]
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    ${out_json},
+    { "tag": "block", "protocol": "blackhole" }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      { "type": "field", "protocol": ["bittorrent"], "outboundTag": "block" }
+    ]
+  }
+}
+XRAY_XDNS
+    chmod 600 /etc/xray/xdns.json
+
+    if ! $XRAY_BIN run -test -c /etc/xray/xdns.json; then
+        echo -e "${C_RED} Ошибка проверки /etc/xray/xdns.json (убедитесь, что установлен Xray-core v26.x+ с поддержкой xdns).${C_RESET}"
+        return 1
+    fi
+
+    cat << XDNS_SVC > /etc/systemd/system/bobarev-xdns.service
+[Unit]
+Description=Bobarev Shell Emergency XDNS (VLESS + mKCP over DNS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${XRAY_BIN} run -c /etc/xray/xdns.json
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+XDNS_SVC
+
+    systemctl daemon-reload
+    systemctl enable bobarev-xdns.service >/dev/null 2>&1 || true
+    systemctl restart bobarev-xdns.service
+
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw allow 53/udp comment 'Bobarev XDNS' >/dev/null 2>&1 || true
+    fi
+
+    cat << XDNS_ENV > /etc/default/bobarev-xdns
+XDNS_DOMAIN="${xdns_dom}"
+XDNS_RESOLVER="${xdns_res}"
+XDNS_LISTEN_IP="${listen_ip}"
+XDNS_UUID="${xdns_uuid}"
+XDNS_OUT_MODE="${out_mode}"
+XDNS_ENV
+    chmod 600 /etc/default/bobarev-xdns
+
+    echo -e "${C_GREEN} ✔ Служба bobarev-xdns.service запущена на ${listen_ip}:53/udp.${C_RESET}"
+    print_xdns_client_link
+}
+
+manage_emergency_xdns_menu() {
+    while true; do
+        MODULE_CANCELED=false
+        local xdns_state="Не активен"
+        if systemctl is-active --quiet bobarev-xdns.service 2>/dev/null; then
+            local cur_d="" cur_ip=""
+            if [ -f /etc/default/bobarev-xdns ]; then
+                # shellcheck disable=SC1091
+                source /etc/default/bobarev-xdns
+                cur_d="${XDNS_DOMAIN:-}"
+                cur_ip="${XDNS_LISTEN_IP:-0.0.0.0}"
+            fi
+            xdns_state="Активен (${cur_ip}:53/udp | NS: ${cur_d})"
+        fi
+
+        local x_choice=""
+        if ! smart_menu "Аварийный канал XDNS (VLESS + mKCP поверх DNS 53/udp)" "
+Статус: ${xdns_state}
+Отдельный сервис bobarev-xdns.service для прохождения captive-порталов и белых списков:" 18 "$WT_WIDTH" 5 "x_choice"             "1" " Настроить / перезапустить аварийный XDNS (53/udp)"             "2" " Показать клиентскую ссылку vless:// и QR-код"             "3" " Проверить статус порта 53/udp и службы bobarev-xdns"             "4" " Остановить и удалить аварийный XDNS"             "0" " ⬅ Назад"; then
+            return 0
+        fi
+        if [ -z "$x_choice" ] || [ "$x_choice" = "0" ]; then return 0; fi
+        clear
+        case "$x_choice" in
+            1)
+                setup_emergency_xdns_interactive || true
+                pause_enter
+                ;;
+            2)
+                print_xdns_client_link
+                pause_enter
+                ;;
+            3)
+                echo -e "${C_CYAN} === СТАТУС BOBAREV-XDNS ===${C_RESET}"
+                systemctl status bobarev-xdns.service --no-pager -l 2>/dev/null || echo "Служба не установлена."
+                echo -e "
+${C_CYAN} Слушающие сокеты на порту 53:${C_RESET}"
+                ss -ulnp 2>/dev/null | grep -E '(:53\s)' || echo "Нет активных сокетов на 53/udp."
+                pause_enter
+                ;;
+            4)
+                if prompt_yn "Остановить и удалить bobarev-xdns.service и /etc/xray/xdns.json?" "false"; then
+                    systemctl disable --now bobarev-xdns.service 2>/dev/null || true
+                    rm -f /etc/systemd/system/bobarev-xdns.service /etc/xray/xdns.json /etc/default/bobarev-xdns
+                    systemctl daemon-reload
+                    if command -v ufw >/dev/null 2>&1; then
+                        ufw delete allow 53/udp >/dev/null 2>&1 || true
+                    fi
+                    echo -e "${C_GREEN} ✔ Аварийный XDNS остановлен и удалён.${C_RESET}"
+                fi
+                pause_enter
+                ;;
+        esac
+    done
+}
+
 menu_connections_proxies() {
     while true; do
         MODULE_CANCELED=false
@@ -16418,6 +16739,7 @@ menu_connections_proxies() {
             "6" "Резервный L3-VPN: AmneziaWG 3.1 (HeaderKey + RandomTrailers)" \
             "7" "Каскад / Шлюз: VLESS-XHTTP + Yggdrasil (TLS + 200::/7)" \
             "8" "Отдельный шлюз Cloudflare MASQUE (usque0 TUN + SOCKS5 :1080)" \
+            "9" "Аварийный канал XDNS (VLESS + mKCP поверх DNS 53/udp)" \
             "0" "⬅ Назад"; then
             return 0
         fi
@@ -16432,6 +16754,7 @@ menu_connections_proxies() {
             6) manage_amneziawg_31_menu || true ;;
             7) manage_cascade_yggdrasil_menu || true ;;
             8) manage_standalone_masque_submenu || true ;;
+            9) manage_emergency_xdns_menu || true ;;
         esac
     done
 }

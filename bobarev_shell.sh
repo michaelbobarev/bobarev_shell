@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.0 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.1 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.0"
+SCRIPT_VERSION="3.22.1"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -762,6 +762,46 @@ scan_and_warn_occupied_ports_interactive() {
         return 1
     fi
     return 0
+}
+
+run_tailscale_set_checked() {
+    local err_out
+    if ! err_out=$(tailscale set "$@" 2>&1); then
+        echo -e "${C_YELLOW} ⚠ tailscale set $* -> ${err_out}${C_RESET}" >&2
+        return 1
+    fi
+    return 0
+}
+
+render_xhttp_extra_json() {
+    local indent="${1:-            }"
+    printf '%s"extra": {
+' "$indent"
+    printf '%s  "xPaddingBytes": "%s",
+' "$indent" "${XRAY_XHTTP_PAD:-100-1000}"
+    printf '%s  "noGRPCHeader": true,
+' "$indent"
+    printf '%s  "scMaxEachPostBytes": 1000000,
+' "$indent"
+    printf '%s  "scMinPostsIntervalMs": "%s",
+' "$indent" "${XRAY_XHTTP_INT:-10-50}"
+    printf '%s  "xmux": {
+' "$indent"
+    printf '%s    "maxConcurrency": "%s",
+' "$indent" "${XRAY_XMUX_CONC:-16-32}"
+    printf '%s    "maxConnections": 0,
+' "$indent"
+    printf '%s    "cMaxReuseTimes": 0,
+' "$indent"
+    printf '%s    "hMaxRequestTimes": "%s",
+' "$indent" "${XRAY_XMUX_REQS:-600-900}"
+    printf '%s    "hMaxReusableSecs": "%s",
+' "$indent" "${XRAY_XMUX_SECS:-1800-3000}"
+    printf '%s    "hKeepAlivePeriod": 0
+' "$indent"
+    printf '%s  }
+' "$indent"
+    printf '%s}' "$indent"
 }
 
 init_random_behavioral_profile() {
@@ -1781,7 +1821,7 @@ NFT_IP6_EOF
     while ip -6 route del default dev tailscale0 table 52 proto boot 2>/dev/null; do :; done
     while ip -6 route del default dev tailscale0 table 52 metric 1024 2>/dev/null; do :; done
     if [ -n "${EXIT_TS_IP:-}" ] && command -v tailscale &>/dev/null; then
-        tailscale set --advertise-exit-node=false --exit-node="$EXIT_TS_IP" --exit-node-allow-lan-access=true --accept-routes=true --accept-dns=false 2>/dev/null || true
+        if ! ts_err=$(tailscale set --advertise-exit-node=false --exit-node="$EXIT_TS_IP" --exit-node-allow-lan-access=true --accept-routes=true --accept-dns=false 2>&1); then echo "⚠ tailscale set: $ts_err" >&2; fi
     fi
     ip tcp_metrics flush all 2>/dev/null || true
 elif [ "${CASCADE_ROLE:-}" = "foreign_warp_exit" ]; then
@@ -2027,7 +2067,7 @@ EOF
     fi
 
     if command -v tailscale &>/dev/null; then
-        silent_run tailscale set --advertise-exit-node=true
+        run_tailscale_set_checked --advertise-exit-node=true || true
     fi
 
     ensure_ufw_nat_rule "-A POSTROUTING -o wg0 -j MASQUERADE"
@@ -4843,27 +4883,35 @@ scan_cloudflare_anycast_101_interactive() {
 
     local scan_dom="$arg_dom" scan_path="$arg_path"
     if [ -z "$scan_dom" ]; then
-        prompt_default "Домен за Cloudflare для проверки TLS + WebSocket 101:" "$def_dom" scan_dom
+        prompt_default "Домен за Cloudflare для проверки TLS + WebSocket/XHTTP:" "$def_dom" scan_dom
         if [ "$MODULE_CANCELED" = true ] || [ -z "$scan_dom" ]; then return 1; fi
         scan_dom=$(printf '%s' "$scan_dom" | tr -d '[:space:]')
     fi
 
     if [ -z "$scan_path" ]; then
-        prompt_default "WebSocket Path на сервере:" "$def_path" scan_path
+        prompt_default "Путь на сервере (например, /api/v1/stream):" "$def_path" scan_path
         if [ "$MODULE_CANCELED" = true ] || [ -z "$scan_path" ]; then return 1; fi
     fi
     [[ "$scan_path" != /* ]] && scan_path="/${scan_path}"
 
-    echo -e "${C_BLUE} Многопоточное сканирование Anycast IP Cloudflare для ${scan_dom} (${scan_path})...${C_RESET}"
-    echo -e " (Для проверки фильтрации в РФ запускайте сканер именно на российском сервере / NanoPi.)\n"
+    local scan_ports="443"
+    if prompt_yn "Сканировать также альтернативные HTTPS-порты Cloudflare (8443, 2053, 2083, 2087, 2096)?" "false"; then
+        scan_ports="443,8443,2053,2083,2087,2096"
+    fi
+
+    echo -e "${C_BLUE} Многопоточное сканирование Anycast IP Cloudflare (${scan_dom}${scan_path}, порты: ${scan_ports})...${C_RESET}"
+    echo -e " Этап 1: TLS + отклик сервера (101 / Origin 200) | Этап 2: проверка порога 16 КБ (128 КБ тест)\n"
 
     local scan_out
-    scan_out=$(python3 - "$scan_dom" "$scan_path" << 'PY_CF_101'
-import sys, ssl, socket, base64, os, time, random, ipaddress
+    scan_out=$(python3 - "$scan_dom" "$scan_path" "$scan_ports" << 'PY_CF_101'
+import sys, ssl, socket, base64, os, time, random, ipaddress, urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 domain = sys.argv[1]
 path = sys.argv[2]
+ports = [int(p.strip()) for p in sys.argv[3].split(",") if p.strip().isdigit()]
+if not ports:
+    ports = [443]
 
 static_ips = [
     "104.16.132.229", "104.16.133.229", "104.16.124.96", "104.16.248.242",
@@ -4876,7 +4924,6 @@ static_ips = [
     "108.162.192.1", "108.162.198.1"
 ]
 
-import urllib.request
 fallback_cidrs = [
     "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
@@ -4896,10 +4943,11 @@ if not cidrs:
     cidrs = fallback_cidrs
 
 candidates = list(static_ips)
+per_cidr = 4 if len(ports) == 1 else 2
 for c in cidrs:
     try:
         net = ipaddress.IPv4Network(c, strict=False)
-        for _ in range(5):
+        for _ in range(per_cidr):
             rnd = random.randint(1, net.num_addresses - 2)
             ip = str(net.network_address + rnd)
             if ip not in candidates:
@@ -4909,10 +4957,10 @@ for c in cidrs:
 
 ctx = ssl.create_default_context()
 
-def probe(ip):
+def probe(ip, port):
     t0 = time.time()
     try:
-        with socket.create_connection((ip, 443), timeout=2.5) as sock:
+        with socket.create_connection((ip, port), timeout=2.5) as sock:
             sock.settimeout(2.5)
             with ctx.wrap_socket(sock, server_hostname=domain) as ssock:
                 key = base64.b64encode(os.urandom(16)).decode()
@@ -4930,39 +4978,72 @@ def probe(ip):
                 line = raw.split(b"\r\n", 1)[0].decode(errors="ignore").strip()
                 ms = int((time.time() - t0) * 1000)
                 if " 101" in line:
-                    return ("OK101", ip, ms, line)
+                    return ("OK101", ip, port, ms, line)
                 if " 404" in line:
-                    # Для XHTTP Xray отдает 404 на bare GET; проверяем, что это не чужой 404, а наш origin (200 на /)
-                    with socket.create_connection((ip, 443), timeout=2.5) as s2:
+                    with socket.create_connection((ip, port), timeout=2.5) as s2:
                         s2.settimeout(2.5)
                         with ctx.wrap_socket(s2, server_hostname=domain) as ss2:
                             ss2.sendall(f"GET / HTTP/1.1\r\nHost: {domain}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n".encode())
                             r2 = ss2.recv(512).decode(errors="ignore")
                             l2 = r2.split("\r\n", 1)[0].strip()
                             if " 200" in l2:
-                                return ("OKXHTTP", ip, ms, f"Origin 200 + Xray 404 (XHTTP OK)")
-                return ("OTHER", ip, ms, line)
+                                return ("OKXHTTP", ip, port, ms, "Origin 200 + Xray 404")
+                return ("OTHER", ip, port, ms, line)
     except Exception:
-        return ("ERR", ip, 9999, "ERR")
+        return ("ERR", ip, port, 9999, "ERR")
 
 ok_list = []
 other_http = []
+targets = [(ip, p) for ip in candidates for p in ports]
 with ThreadPoolExecutor(max_workers=32) as ex:
-    futs = [ex.submit(probe, ip) for ip in candidates]
+    futs = [ex.submit(probe, ip, p) for ip, p in targets]
     for f in as_completed(futs):
-        kind, ip, ms, line = f.result()
+        kind, ip, port, ms, line = f.result()
         if kind in ("OK101", "OKXHTTP"):
-            ok_list.append((ms, ip, line))
+            ok_list.append((ms, ip, port, line))
         elif kind == "OTHER":
-            other_http.append((ms, ip, line))
+            other_http.append((ms, ip, port, line))
 
 ok_list.sort()
 other_http.sort()
-for ms, ip, line in ok_list[:12]:
-    print(f"OK|{ms}|{ip}|{line}")
-if not ok_list:
-    for ms, ip, line in other_http[:5]:
-        print(f"OTHER|{ms}|{ip}|{line}")
+
+# Stage 2: 128KB download test to detect 16KB DPI throttling
+def test_128kb(item):
+    ms, ip, port, line = item
+    t0 = time.time()
+    total = 0
+    try:
+        with socket.create_connection((ip, port), timeout=3.0) as sock:
+            sock.settimeout(4.0)
+            with ctx.wrap_socket(sock, server_hostname="speed.cloudflare.com") as ssock:
+                ssock.sendall(b"GET /__down?bytes=131072 HTTP/1.1\r\nHost: speed.cloudflare.com\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n")
+                while True:
+                    chunk = ssock.recv(16384)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total >= 131072:
+                        break
+    except Exception:
+        pass
+    dt = max(time.time() - t0, 0.01)
+    kbps = int((total / 1024.0) / dt)
+    ok_16k = 1 if total >= 102400 else 0
+    return (ok_16k, ms, ip, port, line, total, kbps)
+
+tested = []
+if ok_list:
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        tested = list(ex.map(test_128kb, ok_list[:15]))
+    tested.sort(key=lambda x: (-x[0], x[1]))
+
+for ok_16k, ms, ip, port, line, total, kbps in tested[:12]:
+    tag = f"128KB OK ({kbps} KB/s)" if ok_16k else f"⚠ {total//1024}KB stall"
+    print(f"OK|{ms}|{ip}|{port}|{line} | {tag}")
+
+if not tested:
+    for ms, ip, port, line in other_http[:5]:
+        print(f"OTHER|{ms}|{ip}|{port}|{line}")
 PY_CF_101
 )
 
@@ -4974,17 +5055,22 @@ PY_CF_101
         other_lines=$(printf '%s\n' "$scan_out" | grep '^OTHER|' || true)
         if [ -n "$other_lines" ]; then
             echo -e "${C_YELLOW} Ответы Cloudflare Edge (403 = Edge IP Restricted 1034 или блокировка WAF):${C_RESET}"
-            printf '%s\n' "$other_lines" | awk -F'|' '{printf "   • %-16s (%4s ms) -> %s\n", $3, $2, $4}'
+            printf '%s\n' "$other_lines" | awk -F'|' '{printf "   • %-16s:%-4s (%4s ms) -> %s\n", $3, $4, $2, $5}'
         fi
         return 1
     fi
 
-    echo -e "${C_GREEN} ✔ Найдены рабочие Anycast IP Cloudflare, дошедшие до твоего сервера:${C_RESET}"
-    local idx=1 ips=()
-    while IFS='|' read -r _ ms ip line; do
+    mkdir -p /etc/xray
+    printf '%s\n' "$ok_lines" | head -n 5 | awk -F'|' '{printf "%s:%s # %sms %s\n", $3, $4, $2, $5}' > /etc/xray/cf_clean_ips.txt
+    chmod 600 /etc/xray/cf_clean_ips.txt
+
+    echo -e "${C_GREEN} ✔ Найдены рабочие Anycast IP Cloudflare (топ-5 сохранены в /etc/xray/cf_clean_ips.txt):${C_RESET}"
+    local idx=1 ips=() ports=()
+    while IFS='|' read -r _ ms ip port line; do
         [ -z "$ip" ] && continue
         ips+=("$ip")
-        printf "  %2d) %-16s  %4s ms  (%s)\n" "$idx" "$ip" "$ms" "$line"
+        ports+=("${port:-443}")
+        printf "  %2d) %-16s:%-4s  %4s ms  (%s)\n" "$idx" "$ip" "${port:-443}" "$ms" "$line"
         idx=$((idx + 1))
     done <<< "$ok_lines"
 
@@ -4997,6 +5083,7 @@ PY_CF_101
         return 1
     fi
     SCANNED_CF_CLEAN_IP="${ips[$((pick - 1))]}"
+    SCANNED_CF_CLEAN_PORT="${ports[$((pick - 1))]}"
     return 0
 }
 
@@ -5046,8 +5133,9 @@ select_cloudflare_clean_ip_interactive() {
 
     mkdir -p /etc/default
     touch /etc/default/bobarev-cascade
-    sed -i '/^CF_CLEAN_IP=/d' /etc/default/bobarev-cascade 2>/dev/null || true
+    sed -i '/^CF_CLEAN_IP=/d;/^CF_CLEAN_PORT=/d' /etc/default/bobarev-cascade 2>/dev/null || true
     printf 'CF_CLEAN_IP="%s"\n' "$new_clean_ip" >> /etc/default/bobarev-cascade
+    printf 'CF_CLEAN_PORT="%s"\n' "${SCANNED_CF_CLEAN_PORT:-443}" >> /etc/default/bobarev-cascade
     chmod 600 /etc/default/bobarev-cascade
 
     echo -e "${C_GREEN} ✔ Чистый Anycast IP Cloudflare обновлен на: ${C_BOLD}${new_clean_ip}${C_RESET}"
@@ -5658,7 +5746,7 @@ print_cloudflare_nginx_mtls_links() {
     local x_uuid="${XRAY_UUID:-}"
     local x_path="${CF_XHTTP_PATH:-/api/v1/stream}"
     local x_trans="${CF_TRANSPORT:-xhttp}"
-    local cf_clean="${CF_CLEAN_IP:-104.16.132.229}"
+    local cf_clean="${CF_CLEAN_IP:-104.16.132.229}" cf_clean_port="${CF_CLEAN_PORT:-443}"
     local x_enc="${CF_VLESS_ENC:-none}"
     local hname
     hname=$(hostname -s 2>/dev/null || echo "VPS")
@@ -5677,12 +5765,12 @@ print_cloudflare_nginx_mtls_links() {
     enc_q=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe='._-~'))" "$x_enc")
     if [ "$x_trans" = "ws" ]; then
         link_dom="vless://${x_uuid}@${cf_dom}:443?type=ws&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&security=tls&fp=firefox&alpn=http%2F1.1&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-WS-CDN"
-        link_clean="vless://${x_uuid}@${cf_clean}:443?type=ws&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&security=tls&fp=firefox&alpn=http%2F1.1&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-WS-CDN-CleanIP"
+        link_clean="vless://${x_uuid}@${cf_clean}:${cf_clean_port}?type=ws&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&security=tls&fp=firefox&alpn=http%2F1.1&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-WS-CDN-CleanIP"
         trans_label="WebSocket (ws)"
         note_label="alpn=http/1.1, WebSocket + TLS Fragment"
     else
         link_dom="vless://${x_uuid}@${cf_dom}:443?type=xhttp&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=firefox&alpn=h2&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-CDN"
-        link_clean="vless://${x_uuid}@${cf_clean}:443?type=xhttp&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=firefox&alpn=h2&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-CDN-CleanIP"
+        link_clean="vless://${x_uuid}@${cf_clean}:${cf_clean_port}?type=xhttp&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=firefox&alpn=h2&sni=${cf_dom}&${frag_params}&fm=${fm_encoded}#${hname}-XHTTP-CDN-CleanIP"
         trans_label="XHTTP packet-up"
         note_label="alpn=h2, mode=packet-up + TLS Fragment"
     fi
@@ -5954,8 +6042,9 @@ EOF
 
     if prompt_yn "Провести автотест и поиск рабочего Anycast IP Cloudflare (${x_trans^^}) прямо сейчас?" "true"; then
         if scan_cloudflare_anycast_101_interactive "$cf_dom" "$x_path"; then
-            sed -i '/^CF_CLEAN_IP=/d' /etc/default/bobarev-cascade 2>/dev/null || true
+            sed -i '/^CF_CLEAN_IP=/d;/^CF_CLEAN_PORT=/d' /etc/default/bobarev-cascade 2>/dev/null || true
             printf 'CF_CLEAN_IP="%s"\n' "$SCANNED_CF_CLEAN_IP" >> /etc/default/bobarev-cascade
+            printf 'CF_CLEAN_PORT="%s"\n' "${SCANNED_CF_CLEAN_PORT:-443}" >> /etc/default/bobarev-cascade
             chmod 600 /etc/default/bobarev-cascade
             echo -e "${C_GREEN} ✔ Найденный IP (${SCANNED_CF_CLEAN_IP}) сохранён в резервную ссылку.${C_RESET}"
         fi
@@ -6173,7 +6262,7 @@ setup_cascade_server2_warp() {
         fi
     fi
 
-    silent_run tailscale set --advertise-exit-node=true
+    run_tailscale_set_checked --advertise-exit-node=true || true
     apply_naive_tcp_tuning_profile "balanced"
     install_universal_dns_boot_guard >/dev/null 2>&1 || true
     cat << EOF > /etc/default/bobarev-cascade
@@ -7781,20 +7870,7 @@ render_xray_server_config() {
         "xhttpSettings": {
           "path": "${x_path}",
           "mode": "auto",
-          "extra": {
-            "xPaddingBytes": "${XRAY_XHTTP_PAD:-100-1000}",
-            "noGRPCHeader": true,
-            "scMaxEachPostBytes": 1000000,
-            "scMinPostsIntervalMs": "${XRAY_XHTTP_INT:-10-50}",
-            "xmux": {
-              "maxConcurrency": "${XRAY_XMUX_CONC:-16-32}",
-              "maxConnections": 0,
-              "cMaxReuseTimes": 0,
-              "hMaxRequestTimes": "${XRAY_XMUX_REQS:-600-900}",
-              "hMaxReusableSecs": "${XRAY_XMUX_SECS:-1800-3000}",
-              "hKeepAlivePeriod": 0
-            }
-          }
+$(render_xhttp_extra_json "          ")
         },
         ${sec_settings_json}
       },
@@ -7997,20 +8073,7 @@ EOF
         "xhttpSettings": {
           "path": "${x_path}",
           "mode": "auto",
-          "extra": {
-            "xPaddingBytes": "${XRAY_XHTTP_PAD:-100-1000}",
-            "noGRPCHeader": true,
-            "scMaxEachPostBytes": 1000000,
-            "scMinPostsIntervalMs": "${XRAY_XHTTP_INT:-10-50}",
-            "xmux": {
-              "maxConcurrency": "${XRAY_XMUX_CONC:-16-32}",
-              "maxConnections": 0,
-              "cMaxReuseTimes": 0,
-              "hMaxRequestTimes": "${XRAY_XMUX_REQS:-600-900}",
-              "hMaxReusableSecs": "${XRAY_XMUX_SECS:-1800-3000}",
-              "hKeepAlivePeriod": 0
-            }
-          }
+$(render_xhttp_extra_json "          ")
         },
         ${sec_settings_json}
       },
@@ -8170,20 +8233,7 @@ render_xray_cascade_s1_config() {
         "xhttpSettings": {
           "path": "${s1_path}",
           "mode": "auto",
-          "extra": {
-            "xPaddingBytes": "${XRAY_XHTTP_PAD:-100-1000}",
-            "noGRPCHeader": true,
-            "scMaxEachPostBytes": 1000000,
-            "scMinPostsIntervalMs": "${XRAY_XHTTP_INT:-10-50}",
-            "xmux": {
-              "maxConcurrency": "${XRAY_XMUX_CONC:-16-32}",
-              "maxConnections": 0,
-              "cMaxReuseTimes": 0,
-              "hMaxRequestTimes": "${XRAY_XMUX_REQS:-600-900}",
-              "hMaxReusableSecs": "${XRAY_XMUX_SECS:-1800-3000}",
-              "hKeepAlivePeriod": 0
-            }
-          }
+$(render_xhttp_extra_json "          ")
         },
         "realitySettings": {
           "show": false,
@@ -11113,7 +11163,7 @@ mod_tailscale() {
                             local active_nf=$(get_tailscale_netfilter_mode)
                             [ "$active_nf" = "none" ] && active_nf="off"
 
-                            silent_run tailscale set --advertise-exit-node=true
+                            run_tailscale_set_checked --advertise-exit-node=true || true
 
                             local wan_dev=$(get_wan_if)
                             if [ -n "$wan_dev" ]; then
@@ -16128,20 +16178,7 @@ render_xray_ygg_entry_config() {
         "xhttpSettings": {
           "path": "${c_path}",
           "mode": "auto",
-          "extra": {
-            "xPaddingBytes": "${XRAY_XHTTP_PAD:-100-1000}",
-            "noGRPCHeader": true,
-            "scMaxEachPostBytes": 1000000,
-            "scMinPostsIntervalMs": "${XRAY_XHTTP_INT:-10-50}",
-            "xmux": {
-              "maxConcurrency": "${XRAY_XMUX_CONC:-16-32}",
-              "maxConnections": 0,
-              "cMaxReuseTimes": 0,
-              "hMaxRequestTimes": "${XRAY_XMUX_REQS:-600-900}",
-              "hMaxReusableSecs": "${XRAY_XMUX_SECS:-1800-3000}",
-              "hKeepAlivePeriod": 0
-            }
-          }
+$(render_xhttp_extra_json "          ")
         },
         ${sec_settings_json}
       },

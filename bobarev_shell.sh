@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.21.6 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.21.7 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.21.6"
+SCRIPT_VERSION="3.21.7"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -1734,7 +1734,7 @@ NFT_IP6_EOF
     while ip -6 route del default dev tailscale0 table 52 proto boot 2>/dev/null; do :; done
     while ip -6 route del default dev tailscale0 table 52 metric 1024 2>/dev/null; do :; done
     if [ -n "${EXIT_TS_IP:-}" ] && command -v tailscale &>/dev/null; then
-        tailscale set --exit-node="$EXIT_TS_IP" --exit-node-allow-lan-access=true --accept-routes=true --accept-dns=false 2>/dev/null || true
+        tailscale set --advertise-exit-node=false --exit-node="$EXIT_TS_IP" --exit-node-allow-lan-access=true --accept-routes=true --accept-dns=false 2>/dev/null || true
     fi
     ip tcp_metrics flush all 2>/dev/null || true
 elif [ "${CASCADE_ROLE:-}" = "foreign_warp_exit" ]; then
@@ -6268,13 +6268,12 @@ verify_tailscale_exit_node_or_rollback() {
     local pub_ip="${3:-}"
     echo -e "${C_BLUE} Проверка прохождения интернет-трафика через Exit Node (${target_exit})...${C_RESET}"
 
-    local ts_out_ip="" attempt
+    local ts_out_ip="" attempt ts_iface_flag=""
+    ip link show tailscale0 >/dev/null 2>&1 && ts_iface_flag="--interface tailscale0"
     for attempt in 1 2 3; do
-        if ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
-            ts_out_ip=$(curl -4 -s --max-time 4 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | awk -F= '/^ip=/{print $2; exit}' | tr -d '[:space:]' || true)
-            [ -z "$ts_out_ip" ] && ts_out_ip=$(curl -4 -s --max-time 4 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)
-            [ -n "$ts_out_ip" ] && break
-        fi
+        ts_out_ip=$(curl -4 ${ts_iface_flag} -s --max-time 5 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | awk -F= '/^ip=/{print $2; exit}' | tr -d '[:space:]' || true)
+        [ -z "$ts_out_ip" ] && ts_out_ip=$(curl -4 ${ts_iface_flag} -s --max-time 5 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)
+        [ -n "$ts_out_ip" ] && break
         sleep 1
     done
 
@@ -6293,7 +6292,7 @@ verify_tailscale_exit_node_or_rollback() {
 
     if [ -n "$prev_exit" ] && [ "$prev_exit" != "$target_exit" ]; then
         echo -e "${C_BLUE} Пробую вернуть предыдущий рабочий узел (${prev_exit})...${C_RESET}"
-        tailscale set --exit-node="$prev_exit" --exit-node-allow-lan-access=true --accept-routes=true --accept-dns=false 2>/dev/null || true
+        tailscale set --advertise-exit-node=false --exit-node="$prev_exit" --exit-node-allow-lan-access=true --accept-routes=true --accept-dns=false 2>/dev/null || true
         sleep 2
         if ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
             sed -i "s|^EXIT_TS_IP=.*|EXIT_TS_IP=\"${prev_exit}\"|" /etc/default/bobarev-cascade 2>/dev/null || true

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.20.98 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.20.99 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.20.98"
+SCRIPT_VERSION="3.20.99"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -5400,12 +5400,7 @@ render_xray_cloudflare_nginx_mtls_config() {
         "decryption": "${dec_key}"
       },
       "streamSettings": {
-        "network": "xhttp",
-        "security": "none",
-        "xhttpSettings": {
-          "path": "${x_path}",
-          "mode": "packet-up"
-        }
+        ${stream_json}
       },
       "sniffing": {
         "enabled": true,
@@ -5513,8 +5508,11 @@ setup_cloudflare_cdn_nginx_mtls_wizard() {
     prompt_default "4/5. Локальный порт Xray (127.0.0.1):" "10000" x_in_port
     [ "$MODULE_CANCELED" = true ] && return 0
 
-    ensure_or_init_global_vless_inbound_interactive "Cloudflare CDN (Nginx mTLS -> Xray 127.0.0.1:${x_in_port})" || return 0
-    load_global_vless_credentials || return 1
+    audit_and_clean_stale_tunnel_processes "Cloudflare CDN (Nginx mTLS -> Xray 127.0.0.1:${x_in_port})" "/etc/xray/config\\.json|/usr/local/bin/usque" || return 0
+    if ! load_global_vless_credentials; then
+        generate_xray_reality_credentials || return 1
+        save_global_vless_credentials "443" "$GEN_X_UUID" "$GEN_X_PRIV" "$GEN_X_PUB" "$GEN_X_SHORT_ID" "$cf_dom" "TLS_DIRECT" "$x_path" "tls"
+    fi
 
     mkdir -p /etc/ssl/cf
     if [ ! -s /etc/ssl/cf/origin.crt ] || [ ! -s /etc/ssl/cf/origin.key ] || prompt_yn "Вставить/обновить сертификат Cloudflare Origin CA (15 лет) в /etc/ssl/cf/?" "false"; then

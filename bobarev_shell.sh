@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.21.5 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.21.6 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.21.5"
+SCRIPT_VERSION="3.21.6"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -17001,7 +17001,7 @@ setup_transparent_relay_foreign_exit() {
         fi
     fi
 
-    render_xray_server_config "${XRAY_PORT:-443}" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "${XRAY_SNI:-www.microsoft.com}" "${XRAY_REALITY_DEST:-${XRAY_SNI:-www.microsoft.com}:443}" "$out_mode" "${XRAY_XHTTP_PATH:-/xhttp-stream}"
+    render_xray_server_config "${XRAY_PORT:-443}" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "${XRAY_SNI:-www.microsoft.com}" "$out_mode" "${XRAY_XHTTP_PATH:-/xhttp-stream}" "${XRAY_REALITY_DEST:-${XRAY_SNI:-www.microsoft.com}:443}"
     if ! $XRAY_BIN run -test -c /etc/xray/config.json; then
         echo -e "${C_RED} Ошибка проверки /etc/xray/config.json.${C_RESET}"
         return 1

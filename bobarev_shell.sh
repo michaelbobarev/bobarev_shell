@@ -1,12 +1,13 @@
+
 #!/bin/bash
-# Bobarev Shell v3.21.1 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.21.2 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.21.1"
+SCRIPT_VERSION="3.21.2"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -4785,6 +4786,7 @@ print_cloudflare_cdn_vless_links() {
 }
 
 scan_cloudflare_anycast_101_interactive() {
+    local arg_dom="${1:-}" arg_path="${2:-}"
     local def_dom="" def_path="/api/v1/stream"
     if [ -f /etc/default/bobarev-cascade ]; then
         # shellcheck disable=SC1091
@@ -4793,13 +4795,17 @@ scan_cloudflare_anycast_101_interactive() {
         def_path="${CF_XHTTP_PATH:-/api/v1/stream}"
     fi
 
-    local scan_dom="" scan_path=""
-    prompt_default "Домен за Cloudflare для проверки TLS + WebSocket 101:" "$def_dom" scan_dom
-    if [ "$MODULE_CANCELED" = true ] || [ -z "$scan_dom" ]; then return 1; fi
-    scan_dom=$(printf '%s' "$scan_dom" | tr -d '[:space:]')
+    local scan_dom="$arg_dom" scan_path="$arg_path"
+    if [ -z "$scan_dom" ]; then
+        prompt_default "Домен за Cloudflare для проверки TLS + WebSocket 101:" "$def_dom" scan_dom
+        if [ "$MODULE_CANCELED" = true ] || [ -z "$scan_dom" ]; then return 1; fi
+        scan_dom=$(printf '%s' "$scan_dom" | tr -d '[:space:]')
+    fi
 
-    prompt_default "WebSocket Path на сервере:" "$def_path" scan_path
-    if [ "$MODULE_CANCELED" = true ] || [ -z "$scan_path" ]; then return 1; fi
+    if [ -z "$scan_path" ]; then
+        prompt_default "WebSocket Path на сервере:" "$def_path" scan_path
+        if [ "$MODULE_CANCELED" = true ] || [ -z "$scan_path" ]; then return 1; fi
+    fi
     [[ "$scan_path" != /* ]] && scan_path="/${scan_path}"
 
     echo -e "${C_BLUE} Многопоточное сканирование Anycast IP Cloudflare для ${scan_dom} (${scan_path})...${C_RESET}"
@@ -5883,6 +5889,17 @@ CF_VLESS_ALGO="${cf_enc_algo}"
 VLESS_OUT_MODE="${out_m}"
 EOF
     chmod 600 /etc/default/bobarev-cascade
+
+    if [ "$x_trans" = "ws" ]; then
+        if prompt_yn "Провести автотест и поиск рабочего Anycast IP Cloudflare (HTTP 101) прямо сейчас?" "true"; then
+            if scan_cloudflare_anycast_101_interactive "$cf_dom" "$x_path"; then
+                sed -i '/^CF_CLEAN_IP=/d' /etc/default/bobarev-cascade 2>/dev/null || true
+                printf 'CF_CLEAN_IP="%s"\n' "$SCANNED_CF_CLEAN_IP" >> /etc/default/bobarev-cascade
+                chmod 600 /etc/default/bobarev-cascade
+                echo -e "${C_GREEN} ✔ Найденный IP (${SCANNED_CF_CLEAN_IP}) сохранён в резервную ссылку.${C_RESET}"
+            fi
+        fi
+    fi
 
     print_cloudflare_nginx_mtls_links
 }

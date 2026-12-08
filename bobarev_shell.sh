@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.21.4 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.21.5 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.21.4"
+SCRIPT_VERSION="3.21.5"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -4784,215 +4784,6 @@ print_cloudflare_cdn_vless_links() {
     fi
 }
 
-ensure_cf_knife_installed() {
-    if command -v cf-knife >/dev/null 2>&1; then
-        CF_KNIFE_BIN=$(command -v cf-knife)
-        return 0
-    fi
-    if [ -x /usr/local/bin/cf-knife ]; then
-        CF_KNIFE_BIN="/usr/local/bin/cf-knife"
-        return 0
-    fi
-
-    local os_n arch_n
-    os_n=$(uname -s | tr '[:upper:]' '[:lower:]')
-    arch_n=$(uname -m)
-    case "$arch_n" in
-        x86_64|amd64) arch_n="amd64" ;;
-        aarch64|arm64) arch_n="arm64" ;;
-        *)
-            echo -e "${C_RED} Неподдерживаемая архитектура для cf-knife: ${arch_n}.${C_RESET}"
-            return 1
-            ;;
-    esac
-
-    echo -e "${C_BLUE} Загрузка cf-knife (Danialsamadi/cf-knife) для ${os_n}/${arch_n}...${C_RESET}"
-    local dl_url=""
-    dl_url=$(python3 - "$os_n" "$arch_n" << 'PY_CFK_DL'
-import json, sys, urllib.request
-os_n, arch_n = sys.argv[1], sys.argv[2]
-req = urllib.request.Request("https://api.github.com/repos/Danialsamadi/cf-knife/releases/latest", headers={"User-Agent": "curl"})
-with urllib.request.urlopen(req, timeout=12) as r:
-    data = json.load(r)
-for a in data.get("assets", []):
-    name = a.get("name", "").lower()
-    if os_n in name and arch_n in name and not name.endswith(".sha256"):
-        print(a["browser_download_url"])
-        break
-PY_CFK_DL
-)
-    if [ -z "$dl_url" ]; then
-        echo -e "${C_RED} Не удалось получить ссылку на релиз cf-knife с GitHub.${C_RESET}"
-        return 1
-    fi
-
-    local tmpdir arc bin_found
-    tmpdir=$(mktemp -d)
-    arc="${tmpdir}/$(basename "$dl_url")"
-    if ! curl -fsSL --max-time 30 "$dl_url" -o "$arc"; then
-        rm -rf "$tmpdir"
-        echo -e "${C_RED} Ошибка скачивания cf-knife.${C_RESET}"
-        return 1
-    fi
-    case "$arc" in
-        *.tar.gz|*.tgz) tar -xzf "$arc" -C "$tmpdir" ;;
-        *.zip) unzip -o "$arc" -d "$tmpdir" >/dev/null 2>&1 || true ;;
-        *) mv -f "$arc" "${tmpdir}/cf-knife" ;;
-    esac
-    bin_found=$(find "$tmpdir" -maxdepth 3 -type f -name "cf-knife*" ! -name "*.tar.gz" ! -name "*.tgz" ! -name "*.zip" | head -n1 || true)
-    if [ -z "$bin_found" ]; then
-        rm -rf "$tmpdir"
-        echo -e "${C_RED} Бинарник cf-knife не найден в архиве.${C_RESET}"
-        return 1
-    fi
-    mv -f "$bin_found" /usr/local/bin/cf-knife
-    chmod +x /usr/local/bin/cf-knife
-    rm -rf "$tmpdir"
-    CF_KNIFE_BIN="/usr/local/bin/cf-knife"
-    echo -e "${C_GREEN} ✔ Установлен /usr/local/bin/cf-knife.${C_RESET}"
-    return 0
-}
-
-scan_cloudflare_cf_knife_interactive() {
-    local arg_dom="${1:-}" arg_path="${2:-}"
-    local def_dom="" def_path="/api/v1/stream"
-    if [ -f /etc/default/bobarev-cascade ]; then
-        # shellcheck disable=SC1091
-        source /etc/default/bobarev-cascade
-        def_dom="${CF_CDN_DOMAIN:-}"
-        def_path="${CF_XHTTP_PATH:-/api/v1/stream}"
-    fi
-
-    local scan_dom="$arg_dom" scan_path="$arg_path"
-    if [ -z "$scan_dom" ]; then
-        prompt_default "Домен за Cloudflare для cf-knife (--sni):" "$def_dom" scan_dom
-        if [ "$MODULE_CANCELED" = true ] || [ -z "$scan_dom" ]; then return 1; fi
-        scan_dom=$(printf '%s' "$scan_dom" | tr -d '[:space:]')
-    fi
-    if [ -z "$scan_path" ]; then
-        prompt_default "Путь на сервере (для проверки отклика):" "$def_path" scan_path
-        if [ "$MODULE_CANCELED" = true ] || [ -z "$scan_path" ]; then return 1; fi
-    fi
-    [[ "$scan_path" != /* ]] && scan_path="/${scan_path}"
-
-    ensure_cf_knife_installed || return 1
-
-    local workdir
-    workdir=$(mktemp -d)
-    if ! curl -fsSL --max-time 6 https://www.cloudflare.com/ips-v4 -o "${workdir}/ranges.txt" || [ ! -s "${workdir}/ranges.txt" ]; then
-        cat << 'CFK_FALLBACK' > "${workdir}/ranges.txt"
-173.245.48.0/20
-103.21.244.0/22
-103.22.200.0/22
-103.31.4.0/22
-141.101.64.0/18
-108.162.192.0/18
-190.93.240.0/20
-188.114.96.0/20
-197.234.240.0/22
-198.41.128.0/17
-162.158.0.0/15
-104.16.0.0/13
-104.24.0.0/14
-172.64.0.0/13
-131.0.72.0/22
-CFK_FALLBACK
-    fi
-
-    echo -e "${C_BLUE} Запуск cf-knife по всем CIDR cloudflare.com/ips-v4 (--sni ${scan_dom}, --cert-check, --http-fragment)...${C_RESET}"
-    echo -e " (Для точного подбора под РФ запускайте на российском VPS или NanoPi.)\n"
-
-    (cd "$workdir" && "$CF_KNIFE_BIN" scan         -i "${workdir}/ranges.txt"         -p 443         --sample 20         --sni "$scan_dom"         --script cloudflare         --cert-check         --http-fragment         --smart-retry         --timing 4         --output-format csv         -o "${workdir}/cfk_out") || true
-
-    local csv_file
-    csv_file=$(ls -t "${workdir}"/cfk_out*.csv 2>/dev/null | head -n1 || true)
-    if [ -z "$csv_file" ] || [ ! -s "$csv_file" ]; then
-        rm -rf "$workdir"
-        echo -e "${C_RED} ✘ cf-knife не вернул CSV с результатами.${C_RESET}"
-        return 1
-    fi
-
-    echo -e "\n${C_BLUE} Фильтрация кандидатов из cf-knife (отсев Cloudflare 1034/403 и проверка до origin)...${C_RESET}"
-    local verified_out
-    verified_out=$(python3 - "$csv_file" "$scan_dom" "$scan_path" << 'PY_CFK_CHK'
-import csv, ssl, socket, sys, time, base64, os
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
-csv_file, domain, path = sys.argv[1], sys.argv[2], sys.argv[3]
-ips = []
-with open(csv_file, newline="", encoding="utf-8", errors="ignore") as f:
-    reader = csv.reader(f)
-    header = next(reader, [])
-    ip_idx = 0
-    for i, col in enumerate(header):
-        if col.strip().lower() in ("ip", "host", "address"):
-            ip_idx = i
-            break
-    for row in reader:
-        if row and len(row) > ip_idx:
-            val = row[ip_idx].strip()
-            if val.count(".") == 3 and val not in ips:
-                ips.append(val)
-
-ctx = ssl.create_default_context()
-def check_ip(ip):
-    t0 = time.time()
-    try:
-        with socket.create_connection((ip, 443), timeout=2.5) as s:
-            s.settimeout(2.5)
-            with ctx.wrap_socket(s, server_hostname=domain) as ss:
-                ss.sendall(f"GET / HTTP/1.1\r\nHost: {domain}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n".encode())
-                resp = ss.recv(512).decode(errors="ignore")
-                code = resp.split("\r\n", 1)[0].strip()
-                ms = int((time.time() - t0) * 1000)
-                if "1034" in resp or " 403" in code:
-                    return None
-                if " 200" in code or " 301" in code or " 302" in code:
-                    return (ms, ip, code)
-    except Exception:
-        return None
-    return None
-
-good = []
-with ThreadPoolExecutor(max_workers=24) as ex:
-    for res in ex.map(check_ip, ips[:60]):
-        if res:
-            good.append(res)
-good.sort()
-for ms, ip, code in good[:12]:
-    print(f"OK|{ms}|{ip}|{code}")
-PY_CFK_CHK
-)
-    rm -rf "$workdir"
-
-    local ok_lines
-    ok_lines=$(printf '%s\n' "$verified_out" | grep '^OK|' || true)
-    if [ -z "$ok_lines" ]; then
-        echo -e "${C_RED} ✘ Подходящие IP без ошибки 1034/403 не найдены.${C_RESET}"
-        return 1
-    fi
-
-    echo -e "${C_GREEN} ✔ Рабочие Anycast IP Cloudflare от cf-knife (дошли до ${scan_dom}):${C_RESET}"
-    local idx=1 ips=()
-    while IFS='|' read -r _ ms ip code; do
-        [ -z "$ip" ] && continue
-        ips+=("$ip")
-        printf "  %2d) %-16s  %4s ms  (%s)\n" "$idx" "$ip" "$ms" "$code"
-        idx=$((idx + 1))
-    done <<< "$ok_lines"
-
-    local pick="1"
-    read -r -p $'\nВыберите номер IP для сохранения (Enter = 1, 0 = отмена): ' pick
-    pick="${pick:-1}"
-    if [ "$pick" = "0" ]; then return 1; fi
-    if ! [[ "$pick" =~ ^[0-9]+$ ]] || [ "$pick" -lt 1 ] || [ "$pick" -gt "${#ips[@]}" ]; then
-        echo -e "${C_RED} Некорректный выбор.${C_RESET}"
-        return 1
-    fi
-    SCANNED_CF_CLEAN_IP="${ips[$((pick - 1))]}"
-    return 0
-}
-
 scan_cloudflare_anycast_101_interactive() {
     local arg_dom="${1:-}" arg_path="${2:-}"
     local def_dom="" def_path="/api/v1/stream"
@@ -5174,40 +4965,32 @@ select_cloudflare_clean_ip_interactive() {
     if ! smart_menu "Выбор чистого Anycast IP Cloudflare для клиентских ссылок" "
 Текущий Anycast IP в ссылке: ${cur_clean_ip}
 
-Выберите сканер (cf-knife с GitHub или встроенный Python-тест) или укажите IP вручную:" 23 "$WT_WIDTH" 8 "ip_choice" \
-        "1" " Автосканер cf-knife (Go, --cert-check + --http-fragment + фильтр 1034)" \
-        "2" " Встроенный Python-сканер (проверка HTTP 101 / XHTTP без скачивания)" \
-        "3" " 104.16.132.229 (Cloudflare Anycast — пул 104.16.0.0/12)" \
-        "4" " 104.17.147.22  (Cloudflare Anycast — пул 104.17.0.0/16)" \
-        "5" " 172.64.155.209 (Cloudflare Anycast — пул 172.64.0.0/13)" \
-        "6" " 162.159.135.42 (Cloudflare Anycast — пул 162.159.0.0/16)" \
-        "7" " 104.18.32.47   (Cloudflare Anycast — пул 104.18.0.0/16)" \
-        "8" " Ввести свой найденный чистый IP Cloudflare вручную"; then
+Если провайдер ограничивает дефолтный IP вашего домена в Cloudflare, можно просканировать пулы Cloudflare на реальный ответ HTTP 101 Switching Protocols или выбрать вручную:" 22 "$WT_WIDTH" 7 "ip_choice" \
+        "1" " Автосканер Cloudflare IP (многопоточный тест HTTP 101 + пинг)" \
+        "2" " 104.16.132.229 (Cloudflare Anycast — пул 104.16.0.0/12)" \
+        "3" " 104.17.147.22  (Cloudflare Anycast — пул 104.17.0.0/16)" \
+        "4" " 172.64.155.209 (Cloudflare Anycast — пул 172.64.0.0/13)" \
+        "5" " 162.159.135.42 (Cloudflare Anycast — пул 162.159.0.0/16)" \
+        "6" " 104.18.32.47   (Cloudflare Anycast — пул 104.18.0.0/16)" \
+        "7" " Ввести свой найденный чистый IP Cloudflare вручную"; then
         return 0
     fi
 
     local new_clean_ip="$cur_clean_ip"
     case "$ip_choice" in
         1)
-            if scan_cloudflare_cf_knife_interactive; then
-                new_clean_ip="$SCANNED_CF_CLEAN_IP"
-            else
-                return 0
-            fi
-            ;;
-        2)
             if scan_cloudflare_anycast_101_interactive; then
                 new_clean_ip="$SCANNED_CF_CLEAN_IP"
             else
                 return 0
             fi
             ;;
-        3) new_clean_ip="104.16.132.229" ;;
-        4) new_clean_ip="104.17.147.22" ;;
-        5) new_clean_ip="172.64.155.209" ;;
-        6) new_clean_ip="162.159.135.42" ;;
-        7) new_clean_ip="104.18.32.47" ;;
-        8)
+        2) new_clean_ip="104.16.132.229" ;;
+        3) new_clean_ip="104.17.147.22" ;;
+        4) new_clean_ip="172.64.155.209" ;;
+        5) new_clean_ip="162.159.135.42" ;;
+        6) new_clean_ip="104.18.32.47" ;;
+        7)
             prompt_default "Введите чистый IPv4-адрес Cloudflare:" "$cur_clean_ip" new_clean_ip
             if [ "$MODULE_CANCELED" = true ] || [ -z "$new_clean_ip" ]; then return 0; fi
             new_clean_ip=$(printf '%s' "$new_clean_ip" | tr -d '[:space:]')
@@ -6119,8 +5902,8 @@ VLESS_OUT_MODE="${out_m}"
 EOF
     chmod 600 /etc/default/bobarev-cascade
 
-    if prompt_yn "Провести автотест и поиск рабочего Anycast IP Cloudflare через cf-knife (${x_trans^^}) прямо сейчас?" "true"; then
-        if scan_cloudflare_cf_knife_interactive "$cf_dom" "$x_path" || scan_cloudflare_anycast_101_interactive "$cf_dom" "$x_path"; then
+    if prompt_yn "Провести автотест и поиск рабочего Anycast IP Cloudflare (${x_trans^^}) прямо сейчас?" "true"; then
+        if scan_cloudflare_anycast_101_interactive "$cf_dom" "$x_path"; then
             sed -i '/^CF_CLEAN_IP=/d' /etc/default/bobarev-cascade 2>/dev/null || true
             printf 'CF_CLEAN_IP="%s"\n' "$SCANNED_CF_CLEAN_IP" >> /etc/default/bobarev-cascade
             chmod 600 /etc/default/bobarev-cascade

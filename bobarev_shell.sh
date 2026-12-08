@@ -1,13 +1,12 @@
-
 #!/bin/bash
-# Bobarev Shell v3.21.2 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.21.3 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.21.2"
+SCRIPT_VERSION="3.21.3"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -4873,54 +4872,67 @@ def probe(ip):
                 req = (
                     f"GET {path} HTTP/1.1\r\n"
                     f"Host: {domain}\r\n"
+                    f"User-Agent: Mozilla/5.0\r\n"
                     f"Upgrade: websocket\r\n"
                     f"Connection: Upgrade\r\n"
                     f"Sec-WebSocket-Key: {key}\r\n"
                     f"Sec-WebSocket-Version: 13\r\n\r\n"
                 ).encode()
                 ssock.sendall(req)
-                raw = ssock.recv(256)
+                raw = ssock.recv(512)
                 line = raw.split(b"\r\n", 1)[0].decode(errors="ignore").strip()
                 ms = int((time.time() - t0) * 1000)
-                return (ip, ms, line)
+                if " 101" in line:
+                    return ("OK101", ip, ms, line)
+                if " 404" in line:
+                    # Для XHTTP Xray отдает 404 на bare GET; проверяем, что это не чужой 404, а наш origin (200 на /)
+                    with socket.create_connection((ip, 443), timeout=2.5) as s2:
+                        s2.settimeout(2.5)
+                        with ctx.wrap_socket(s2, server_hostname=domain) as ss2:
+                            ss2.sendall(f"GET / HTTP/1.1\r\nHost: {domain}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n".encode())
+                            r2 = ss2.recv(512).decode(errors="ignore")
+                            l2 = r2.split("\r\n", 1)[0].strip()
+                            if " 200" in l2:
+                                return ("OKXHTTP", ip, ms, f"Origin 200 + Xray 404 (XHTTP OK)")
+                return ("OTHER", ip, ms, line)
     except Exception:
-        return (ip, 9999, "ERR")
+        return ("ERR", ip, 9999, "ERR")
 
-ok_101 = []
+ok_list = []
 other_http = []
 with ThreadPoolExecutor(max_workers=32) as ex:
     futs = [ex.submit(probe, ip) for ip in candidates]
     for f in as_completed(futs):
-        ip, ms, line = f.result()
-        if " 101" in line or line.startswith("HTTP/1.1 101"):
-            ok_101.append((ms, ip, line))
-        elif line != "ERR":
+        kind, ip, ms, line = f.result()
+        if kind in ("OK101", "OKXHTTP"):
+            ok_list.append((ms, ip, line))
+        elif kind == "OTHER":
             other_http.append((ms, ip, line))
 
-ok_101.sort()
+ok_list.sort()
 other_http.sort()
-for ms, ip, line in ok_101[:12]:
-    print(f"OK101|{ms}|{ip}|{line}")
-if not ok_101:
+for ms, ip, line in ok_list[:12]:
+    print(f"OK|{ms}|{ip}|{line}")
+if not ok_list:
     for ms, ip, line in other_http[:5]:
         print(f"OTHER|{ms}|{ip}|{line}")
 PY_CF_101
 )
 
     local ok_lines
-    ok_lines=$(printf '%s\n' "$scan_out" | grep '^OK101|' || true)
+    ok_lines=$(printf '%s\n' "$scan_out" | grep '^OK|' || true)
     if [ -z "$ok_lines" ]; then
-        echo -e "${C_RED} ✘ Ни один из проверенных IP не вернул HTTP 101 Switching Protocols.${C_RESET}"
+        echo -e "${C_RED} ✘ Ни один из проверенных IP не дошёл до твоего Xray/Nginx за Cloudflare.${C_RESET}"
         local other_lines
         other_lines=$(printf '%s\n' "$scan_out" | grep '^OTHER|' || true)
         if [ -n "$other_lines" ]; then
-            echo -e "${C_YELLOW} Ответы других кодов (Cloudflare доступен, но проверьте WebSocket/mTLS на сервере):${C_RESET}"
+            echo -e "${C_YELLOW} Ответы Cloudflare Edge (403 = Edge IP Restricted 1034 или блокировка WAF):${C_RESET}"
             printf '%s\n' "$other_lines" | awk -F'|' '{printf "   • %-16s (%4s ms) -> %s\n", $3, $2, $4}'
         fi
         return 1
     fi
 
-    echo -e "${C_GREEN} ✔ Найдены рабочие Anycast IP Cloudflare с откликом HTTP 101:${C_RESET}"
+    echo -e "${C_GREEN} ✔ Найдены рабочие Anycast IP Cloudflare, дошедшие до твоего сервера:${C_RESET}"
     local idx=1 ips=()
     while IFS='|' read -r _ ms ip line; do
         [ -z "$ip" ] && continue
@@ -5890,14 +5902,12 @@ VLESS_OUT_MODE="${out_m}"
 EOF
     chmod 600 /etc/default/bobarev-cascade
 
-    if [ "$x_trans" = "ws" ]; then
-        if prompt_yn "Провести автотест и поиск рабочего Anycast IP Cloudflare (HTTP 101) прямо сейчас?" "true"; then
-            if scan_cloudflare_anycast_101_interactive "$cf_dom" "$x_path"; then
-                sed -i '/^CF_CLEAN_IP=/d' /etc/default/bobarev-cascade 2>/dev/null || true
-                printf 'CF_CLEAN_IP="%s"\n' "$SCANNED_CF_CLEAN_IP" >> /etc/default/bobarev-cascade
-                chmod 600 /etc/default/bobarev-cascade
-                echo -e "${C_GREEN} ✔ Найденный IP (${SCANNED_CF_CLEAN_IP}) сохранён в резервную ссылку.${C_RESET}"
-            fi
+    if prompt_yn "Провести автотест и поиск рабочего Anycast IP Cloudflare (${x_trans^^}) прямо сейчас?" "true"; then
+        if scan_cloudflare_anycast_101_interactive "$cf_dom" "$x_path"; then
+            sed -i '/^CF_CLEAN_IP=/d' /etc/default/bobarev-cascade 2>/dev/null || true
+            printf 'CF_CLEAN_IP="%s"\n' "$SCANNED_CF_CLEAN_IP" >> /etc/default/bobarev-cascade
+            chmod 600 /etc/default/bobarev-cascade
+            echo -e "${C_GREEN} ✔ Найденный IP (${SCANNED_CF_CLEAN_IP}) сохранён в резервную ссылку.${C_RESET}"
         fi
     fi
 

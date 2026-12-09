@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.5 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.6 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.5"
+SCRIPT_VERSION="3.22.6"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3347,9 +3347,14 @@ setup_usque_nativetun_gateway() {
         silent_run systemctl stop usque.service
         silent_run systemctl disable usque.service
     fi
-    local saved_uflags=""
+    local saved_uflags="" rescan_uflags="false"
     [ -f /etc/default/bobarev-cascade ] && saved_uflags=$(awk -F= '$1=="USQUE_EXTRA_FLAGS"{gsub(/["\047]/,"",$2);print $2;exit}' /etc/default/bobarev-cascade 2>/dev/null || true)
-    if [ -z "$saved_uflags" ]; then
+    if [ -n "$saved_uflags" ]; then
+        if prompt_yn "Найден сохранённый MASQUE-эндпоинт (${saved_uflags}). Выполнить повторный автоскан портов/режимов (QUIC / --http2)?" "false"; then
+            rescan_uflags="true"
+        fi
+    fi
+    if [ -z "$saved_uflags" ] || [ "$rescan_uflags" = "true" ]; then
         USQUE_SCAN_FLAGS=""
         if scan_and_select_usque_endpoint; then
             saved_uflags="${USQUE_SCAN_FLAGS}"
@@ -3531,6 +3536,72 @@ EOF
     fi
 }
 
+update_and_rescan_usque_masque() {
+    echo -e "${C_CYAN} === ОБНОВЛЕНИЕ USQUE И ПЕРЕСКАНИРОВАНИЕ MASQUE-ЭНДПОИНТОВ ===${C_RESET}\n"
+    if [ -x /usr/local/bin/usque ]; then
+        echo -e "${C_BLUE} Текущая версия: $(/usr/local/bin/usque version 2>/dev/null || echo 'установлен')${C_RESET}"
+    fi
+
+    local was_tun=false was_socks=false cur_mode="l4-socks"
+    is_usque_tun_active && was_tun=true
+    is_usque_active && was_socks=true
+    if [ -f /etc/default/bobarev-cascade ]; then
+        cur_mode=$(awk -F= '$1=="USQUE_MODE"{gsub(/["\047]/,"",$2);print $2;exit}' /etc/default/bobarev-cascade 2>/dev/null || echo "l4-socks")
+        [ -z "$cur_mode" ] && cur_mode="l4-socks"
+    fi
+
+    if prompt_yn "Обновить бинарник /usr/local/bin/usque до последнего релиза с GitHub (конфиг /etc/usque/config.json сохранится)?" "true"; then
+        local arch usque_search usque_url=""
+        arch=$(uname -m)
+        case "$arch" in
+            x86_64|amd64) usque_search="linux_amd64" ;;
+            aarch64|arm64) usque_search="linux_arm64" ;;
+            *) usque_search="" ;;
+        esac
+        if [ -n "$usque_search" ]; then
+            usque_url=$(curl -fsSL --max-time 15 https://api.github.com/repos/Diniboy1123/usque/releases/latest 2>/dev/null | jq -r --arg a "$usque_search" '.assets[] | select(.name | contains($a) and endswith(".zip")) | .browser_download_url' 2>/dev/null | head -n 1 || true)
+            if [ -n "$usque_url" ] && [ "$usque_url" != "null" ] && curl -fsSL --max-time 60 -o /tmp/usque.zip "$usque_url"; then
+                [ "$was_tun" = "true" ] && systemctl stop bobarev-usque-tun.service 2>/dev/null || true
+                [ "$was_socks" = "true" ] && systemctl stop usque.service 2>/dev/null || true
+                unzip -o -q /tmp/usque.zip usque -d /usr/local/bin/
+                chmod +x /usr/local/bin/usque
+                rm -f /tmp/usque.zip
+                echo -e "${C_GREEN} ✔ Usque обновлён: $(/usr/local/bin/usque version 2>/dev/null || echo '/usr/local/bin/usque')${C_RESET}"
+            else
+                rm -f /tmp/usque.zip
+                echo -e "${C_YELLOW} ⚠ Не удалось скачать обновление Usque с GitHub, используем текущий бинарник.${C_RESET}"
+            fi
+        fi
+    fi
+
+    if [ -s /etc/usque/config.json ] && [ -x /usr/local/bin/usque ]; then
+        USQUE_SCAN_FLAGS=""
+        if scan_and_select_usque_endpoint; then
+            mkdir -p /etc/default
+            touch /etc/default/bobarev-cascade
+            sed -i '/^USQUE_EXTRA_FLAGS=/d' /etc/default/bobarev-cascade 2>/dev/null || true
+            printf 'USQUE_EXTRA_FLAGS="%s"\n' "$USQUE_SCAN_FLAGS" >> /etc/default/bobarev-cascade
+            if [ "$was_tun" = "true" ] && [ -f /etc/systemd/system/bobarev-usque-tun.service ]; then
+                local tun_extra="$USQUE_SCAN_FLAGS"
+                if /usr/local/bin/usque nativetun --help 2>&1 | grep -q -- "--always-reconnect"; then
+                    tun_extra="${tun_extra} --always-reconnect"
+                fi
+                sed -i "s|^ExecStart=.*|ExecStart=/usr/local/bin/usque -c /etc/usque/config.json nativetun -n usque0 -m 1280 --no-iproute2 ${tun_extra} --on-connect /usr/local/bin/bobarev-usque-tun-up.sh --on-disconnect /usr/local/bin/bobarev-usque-tun-down.sh|" /etc/systemd/system/bobarev-usque-tun.service
+                systemctl daemon-reload
+                systemctl restart bobarev-usque-tun.service
+                sleep 3
+                verify_usque_masque_ip
+            elif [ "$was_socks" = "true" ]; then
+                install_and_setup_usque "$cur_mode" "false" || true
+            fi
+        else
+            echo -e "${C_YELLOW} ⚠ Рабочий MASQUE-эндпоинт не найден при сканировании.${C_RESET}"
+            [ "$was_tun" = "true" ] && systemctl start bobarev-usque-tun.service 2>/dev/null || true
+            [ "$was_socks" = "true" ] && systemctl start usque.service 2>/dev/null || true
+        fi
+    fi
+}
+
 manage_standalone_masque_submenu() {
     while true; do
         local cur_usque_mode="l4-socks"
@@ -3555,13 +3626,14 @@ manage_standalone_masque_submenu() {
 SOCKS5 Usque (:1080): ${usque_srv_state}
 L3-шлюз (usque0 TUN): ${usque_tun_state}
 
-Выберите действие (SSH и Tailscale P2P не затрагиваются):" 22 "$WT_WIDTH" 7 "mq_choice" \
+Выберите действие (SSH и Tailscale P2P не затрагиваются):" 23 "$WT_WIDTH" 8 "mq_choice" \
             "1" " Поднять системный L3-шлюз usque0 (для Tailscale Exit Node / таблицы 208)" \
             "2" " Поднять только SOCKS5-прокси Usque (127.0.0.1:1080) + автосканер эндпоинтов" \
             "3" " Переключить режим SOCKS5: l4-socks <-> socks (MTU 1280 / --http2)" \
             "4" " Перерегистрировать устройство Cloudflare WARP (/etc/usque/config.json)" \
             "5" " Диагностика Cloudflare MASQUE (внешний IP, warp=on, тест прокси)" \
             "6" " Отключить системный L3-шлюз (usque0 TUN) / остановить Usque" \
+            "7" " Обновить бинарник Usque и пересканировать MASQUE-эндпоинты" \
             "0" " Назад" || [ "$mq_choice" = "0" ]; then
             break
         fi
@@ -3608,6 +3680,10 @@ L3-шлюз (usque0 TUN): ${usque_tun_state}
                     echo -e "${C_GREEN} ✔ Служба usque.service остановлена.${C_RESET}"
                 fi
                 sync_xray_masque_after_usque_change
+                pause_enter
+                ;;
+            7)
+                update_and_rescan_usque_masque
                 pause_enter
                 ;;
         esac
@@ -5005,7 +5081,7 @@ static_ips = [
 ]
 
 fallback_cidrs = [
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.500.0/22", "103.31.4.0/22",
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.600.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"

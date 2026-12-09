@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.1 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.2 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.1"
+SCRIPT_VERSION="3.22.2"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3011,9 +3011,18 @@ install_and_setup_usque() {
 }
 
 verify_usque_masque_ip() {
-    echo -e "${C_BLUE} Комплексная проверка цепочки: Xray VLESS-REALITY -> Usque MASQUE (127.0.0.1:1080) -> CDN Cloudflare...${C_RESET}"
+    local use_tun=false tun_iface="usque0" tun_v4=""
+    local -a curl_via=(--socks5-hostname 127.0.0.1:1080)
+    if is_usque_tun_active; then
+        use_tun=true
+        tun_v4=$(ip -4 -o addr show dev usque0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
+        curl_via=(--interface "${tun_v4:-usque0}")
+        echo -e "${C_BLUE} Комплексная проверка цепочки: Xray / Exit Node -> L3-шлюз usque0 (mark 520 / table 208) -> CDN Cloudflare...${C_RESET}"
+    else
+        echo -e "${C_BLUE} Комплексная проверка цепочки: Xray VLESS-REALITY -> Usque MASQUE (127.0.0.1:1080) -> CDN Cloudflare...${C_RESET}"
+    fi
     local cf_trace="" cf_ip="" cf_ip6="" cf_warp="" cf_loc="" dom_ip="" xray_pipe_ip="" page_code=""
-    cf_trace=$(curl -4 -sS --max-time 10 --socks5-hostname 127.0.0.1:1080 https://1.1.1.1/cdn-cgi/trace 2>/dev/null || curl -4 -sS --max-time 10 --socks5-hostname 127.0.0.1:1080 https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
+    cf_trace=$(curl -4 -sS --max-time 10 "${curl_via[@]}" https://1.1.1.1/cdn-cgi/trace 2>/dev/null || curl -4 -sS --max-time 10 "${curl_via[@]}" https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
     if [ -n "$cf_trace" ]; then
         cf_ip=$(printf '%s
 ' "$cf_trace" | awk -F= '$1=="ip"{print $2;exit}')
@@ -3023,9 +3032,9 @@ verify_usque_masque_ip() {
 ' "$cf_trace" | awk -F= '$1=="loc"{print $2;exit}')
     fi
 
-    dom_ip=$(curl -4 -sS --max-time 10 --socks5-hostname 127.0.0.1:1080 https://ifconfig.me 2>/dev/null | tr -d '[:space:]' || true)
+    dom_ip=$(curl -4 -sS --max-time 10 "${curl_via[@]}" https://ifconfig.me 2>/dev/null | tr -d '[:space:]' || true)
     if [ -z "$dom_ip" ]; then
-        dom_ip=$(curl -4 -sS --max-time 10 --socks5-hostname 127.0.0.1:1080 https://icanhazip.com 2>/dev/null | tr -d '[:space:]' || true)
+        dom_ip=$(curl -4 -sS --max-time 10 "${curl_via[@]}" https://icanhazip.com 2>/dev/null | tr -d '[:space:]' || true)
     fi
     [ -z "$cf_ip" ] && cf_ip="$dom_ip"
 
@@ -3037,7 +3046,7 @@ verify_usque_masque_ip() {
         xray_pipe_ip=$(curl -4 -fsS --max-time 10 --socks5-hostname 127.0.0.1:10808 https://ifconfig.me 2>/dev/null | tr -d '[:space:]' || true)
         page_code=$(curl -4 -fsSL --max-time 10 --socks5-hostname 127.0.0.1:10808 -o /dev/null -w "%{http_code}" https://www.google.com 2>/dev/null || true)
     else
-        page_code=$(curl -4 -fsSL --max-time 10 --socks5-hostname 127.0.0.1:1080 -o /dev/null -w "%{http_code}" https://www.google.com 2>/dev/null || true)
+        page_code=$(curl -4 -fsSL --max-time 10 "${curl_via[@]}" -o /dev/null -w "%{http_code}" https://www.google.com 2>/dev/null || true)
     fi
 
     local wan_dev pub_ip pub_ip6
@@ -3046,7 +3055,9 @@ verify_usque_masque_ip() {
     pub_ip6=$(get_wan_global_ipv6)
 
     local exec_mode="l4-socks"
-    if [ -f /etc/systemd/system/usque.service ]; then
+    if [ "$use_tun" = "true" ]; then
+        exec_mode="nativetun L3 (usque0, MTU 1280, TCP+UDP)"
+    elif [ -f /etc/systemd/system/usque.service ]; then
         if grep -q "usque socks" /etc/systemd/system/usque.service 2>/dev/null; then
             exec_mode="socks (Dual-Stack MTU 1280)"
         else
@@ -3061,10 +3072,12 @@ verify_usque_masque_ip() {
         echo -e "   2) Выход через MASQUE (IPv4 + IPv6):  ${C_YELLOW}Не удалось получить ответ от 1.1.1.1${C_RESET}"
     fi
 
+    local via_label="Usque SOCKS5"
+    [ "$use_tun" = "true" ] && via_label="L3-шлюз usque0"
     if [ -n "$dom_ip" ]; then
-        echo -e "   3) Резолв доменов через Usque SOCKS5: ${C_GREEN}✔ Работает (ifconfig.me -> ${dom_ip})${C_RESET}"
+        echo -e "   3) Резолв доменов через ${via_label}: ${C_GREEN}✔ Работает (ifconfig.me -> ${dom_ip})${C_RESET}"
     else
-        echo -e "   3) Резолв доменов через Usque SOCKS5: ${C_YELLOW}⚠ Домены не резолвятся через 127.0.0.1:1080${C_RESET}"
+        echo -e "   3) Резолв доменов через ${via_label}: ${C_YELLOW}⚠ Домены не резолвятся${C_RESET}"
     fi
 
     if [ -n "$xray_pipe_ip" ]; then
@@ -3087,16 +3100,30 @@ verify_usque_masque_ip() {
 enable_masque_for_existing_vless() {
     local proxy_mode="${1:-l4-socks}"
     local force_re_reg="${2:-false}"
+    local tun_already_active=false
+    if is_usque_tun_active && [ "$force_re_reg" != "true" ]; then
+        tun_already_active=true
+    fi
 
-    if ! scan_and_warn_occupied_ports_interactive "Пункт 2 — Автономный VLESS-REALITY (+ Cloudflare MASQUE)" "usque|xray" "1080/tcp" "10808/tcp"; then
-        return 1
+    if [ "$tun_already_active" = "true" ]; then
+        if ! scan_and_warn_occupied_ports_interactive "Пункт 2 — Автономный VLESS-REALITY (+ L3-шлюз usque0)" "usque|xray" "10808/tcp"; then
+            return 1
+        fi
+    else
+        if ! scan_and_warn_occupied_ports_interactive "Пункт 2 — Автономный VLESS-REALITY (+ Cloudflare MASQUE)" "usque|xray" "1080/tcp" "10808/tcp"; then
+            return 1
+        fi
     fi
 
     ensure_ipv4_precedence_and_host_dns
     enable_routing_optimizations || true
 
-    if ! install_and_setup_usque "$proxy_mode" "$force_re_reg"; then
-        return 1
+    if [ "$tun_already_active" = "true" ]; then
+        echo -e "${C_GREEN} ✔ Обнаружен активный L3-шлюз usque0 — дублирующий SOCKS5 (:1080) не запускается, Xray пойдёт через mark 520.${C_RESET}"
+    else
+        if ! install_and_setup_usque "$proxy_mode" "$force_re_reg"; then
+            return 1
+        fi
     fi
     if [ -f /etc/default/bobarev-cascade ]; then
         # shellcheck disable=SC1091
@@ -3131,7 +3158,11 @@ enable_masque_for_existing_vless() {
         fi
     fi
 
-    echo -e "${C_GREEN} Выход VLESS-REALITY переключен на Cloudflare MASQUE (TCP -> Usque :1080 -> CDN Cloudflare, UDP DNS -> Direct).${C_RESET}"
+    if [ "$tun_already_active" = "true" ]; then
+        echo -e "${C_GREEN} Выход VLESS-REALITY переключен на L3-шлюз Cloudflare MASQUE (TCP+UDP -> usque0 / mark 520 -> CDN Cloudflare).${C_RESET}"
+    else
+        echo -e "${C_GREEN} Выход VLESS-REALITY переключен на Cloudflare MASQUE (TCP -> Usque :1080 -> CDN Cloudflare, UDP DNS -> Direct).${C_RESET}"
+    fi
     verify_usque_masque_ip
     return 0
 }
@@ -3241,6 +3272,41 @@ switch_standalone_vless_exit_mode_interactive() {
             fi
             ;;
     esac
+}
+
+sync_xray_masque_after_usque_change() {
+    [ -f /etc/default/bobarev-cascade ] || return 0
+    local vless_out="" cur_uuid="" cur_priv="" cur_port="" cur_sid="" cur_sni="" cur_xpath="" cur_dest=""
+    # shellcheck disable=SC1091
+    source /etc/default/bobarev-cascade
+    vless_out="${VLESS_OUT_MODE:-}"
+    [ "$vless_out" = "masque" ] || return 0
+    cur_uuid="${XRAY_UUID:-}"
+    cur_priv="${XRAY_PRIV:-}"
+    [ -n "$cur_uuid" ] && [ -n "$cur_priv" ] || return 0
+    cur_port="${XRAY_PORT:-443}"
+    cur_sid="${XRAY_SHORT_ID:-}"
+    cur_sni="${XRAY_SNI:-www.microsoft.com}"
+    cur_xpath="${XRAY_XHTTP_PATH:-/xhttp-stream}"
+    cur_dest="${XRAY_REALITY_DEST:-${cur_sni}:443}"
+
+    if is_usque_tun_active; then
+        render_xray_server_config "$cur_port" "$cur_uuid" "$cur_priv" "$cur_sid" "$cur_sni" "masque" "$cur_xpath" "$cur_dest"
+        systemctl restart bobarev-xray.service 2>/dev/null || true
+        echo -e "${C_GREEN} ✔ Конфигурация Xray (VLESS) автоматически переключена на L3-шлюз usque0 (mark 520).${C_RESET}"
+    elif is_usque_active; then
+        render_xray_server_config "$cur_port" "$cur_uuid" "$cur_priv" "$cur_sid" "$cur_sni" "masque" "$cur_xpath" "$cur_dest"
+        systemctl restart bobarev-xray.service 2>/dev/null || true
+        echo -e "${C_GREEN} ✔ Конфигурация Xray (VLESS) автоматически переключена на SOCKS5 Usque (127.0.0.1:1080).${C_RESET}"
+    else
+        sed -i '/^VLESS_OUT_MODE=/d;/^FOREIGN_EXIT_MODE=/d' /etc/default/bobarev-cascade 2>/dev/null || true
+        printf 'VLESS_OUT_MODE="direct"
+FOREIGN_EXIT_MODE="direct"
+' >> /etc/default/bobarev-cascade
+        render_xray_server_config "$cur_port" "$cur_uuid" "$cur_priv" "$cur_sid" "$cur_sni" "direct" "$cur_xpath" "$cur_dest"
+        systemctl restart bobarev-xray.service 2>/dev/null || true
+        echo -e "${C_YELLOW} ⚠ Оба режима Usque остановлены — Xray (VLESS) автоматически переведён на прямой выход (direct), чтобы трафик не завис.${C_RESET}"
+    fi
 }
 
 is_usque_tun_active() {
@@ -3443,6 +3509,7 @@ EOF
         local tun_v4=""
         tun_v4=$(ip -4 -o addr show dev usque0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)
         curl --interface "${tun_v4:-usque0}" -4 -s --max-time 8 https://1.1.1.1/cdn-cgi/trace | grep -E '^(ip|loc|colo|warp)=' || true
+        sync_xray_masque_after_usque_change
         if command -v tailscale &>/dev/null && tailscale status >/dev/null 2>&1; then
             echo -e "${C_YELLOW} Если этот VPS используется как Tailscale Exit Node (3 -> 2 -> 1), весь трафик клиентов Tailscale автоматически пойдёт через usque0 (IP Cloudflare).${C_RESET}"
         fi
@@ -3528,6 +3595,7 @@ L3-шлюз (usque0 TUN): ${usque_tun_state}
                     silent_run systemctl disable usque.service
                     echo -e "${C_GREEN} ✔ Служба usque.service остановлена.${C_RESET}"
                 fi
+                sync_xray_masque_after_usque_change
                 pause_enter
                 ;;
         esac

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.3 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.4 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.3"
+SCRIPT_VERSION="3.22.4"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -4993,7 +4993,7 @@ static_ips = [
 ]
 
 fallback_cidrs = [
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.300.0/22", "103.31.4.0/22",
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.400.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"
@@ -11706,18 +11706,45 @@ ACTION=="add|change", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/scheduler}="none"
 UDEV_EOF
     silent_run udevadm control --reload-rules
 
-    TMPFS_ENTRIES=(
-        "tmpfs /tmp tmpfs defaults,noatime,nosuid,nodev,size=25% 0 0"
-        "tmpfs /var/tmp tmpfs defaults,noatime,nosuid,nodev,size=15% 0 0"
-    )
+    local mem_mb=0 has_mmc=false
+    mem_mb=$(awk '/MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
+    if ls /sys/block/mmcblk* >/dev/null 2>&1; then
+        has_mmc=true
+    fi
 
-    for entry in "${TMPFS_ENTRIES[@]}"; do
-        mount_point=$(echo "$entry" | awk '{print $2}')
-        if ! grep -q -E "[[:space:]]${mount_point}[[:space:]]" /etc/fstab; then
-            mkdir -p "$mount_point"
-            echo "$entry" >> /etc/fstab
+    # /var/tmp по стандарту должен оставаться на диске (tmpfs 15% на 1 ГБ RAM срывает update-initramfs)
+    if grep -q -E '^[[:space:]]*tmpfs[[:space:]]+/var/tmp[[:space:]]' /etc/fstab 2>/dev/null; then
+        sed -i 's|^[[:space:]]*tmpfs[[:space:]]\+/var/tmp[[:space:]]|# tmpfs /var/tmp |' /etc/fstab
+        silent_run systemctl daemon-reload
+        if mountpoint -q /var/tmp 2>/dev/null; then
+            umount /var/tmp 2>/dev/null || umount -l /var/tmp 2>/dev/null || true
+            chmod 1777 /var/tmp 2>/dev/null || true
         fi
-    done
+        echo -e "${C_YELLOW} ↺ /var/tmp возвращён из tmpfs на диск (защита от сбоев обновления ядра/initramfs).${C_RESET}"
+    fi
+
+    # /tmp в tmpfs добавляем только на SD/eMMC-устройствах (NanoPi/SBC) или при RAM >= ~2 ГБ
+    if [ "$has_mmc" = "true" ] || [ "$mem_mb" -ge 1800 ]; then
+        if ! grep -q -E '^[[:space:]]*[^#].*[[:space:]]/tmp[[:space:]]' /etc/fstab 2>/dev/null; then
+            mkdir -p /tmp
+            echo "tmpfs /tmp tmpfs defaults,noatime,nosuid,nodev,size=25% 0 0" >> /etc/fstab
+            echo -e "${C_GREEN} ✔ /tmp вынесен в tmpfs (size=25%).${C_RESET}"
+        fi
+    else
+        echo -e "${C_BLUE} ℹ RAM ${mem_mb} МБ (<1800 МБ, не SD/eMMC) — /tmp оставлен на диске без урезания памяти.${C_RESET}"
+    fi
+
+    # На SD/eMMC переводим journald-логи в память (volatile), чтобы не изнашивать флешку
+    if [ "$has_mmc" = "true" ] && command -v systemctl >/dev/null 2>&1; then
+        mkdir -p /etc/systemd/journald.conf.d
+        cat << 'JRN_EOF' > /etc/systemd/journald.conf.d/99-bobarev-volatile.conf
+[Journal]
+Storage=volatile
+RuntimeMaxUse=32M
+JRN_EOF
+        silent_run systemctl restart systemd-journald
+        echo -e "${C_GREEN} ✔ Обнаружен SD/eMMC (mmcblk): journald-логи переведены в RAM (Storage=volatile, лимит 32M).${C_RESET}"
+    fi
 
     silent_run systemctl daemon-reload
     silent_run mount -a

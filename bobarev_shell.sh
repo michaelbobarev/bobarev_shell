@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.2 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.3 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.2"
+SCRIPT_VERSION="3.22.3"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -1529,7 +1529,7 @@ print_vless_shadowrocket_links() {
             echo -e "   • TLS / REALITY:      ${C_GREEN}TLS (Let's Encrypt, БЕЗ Reality)${C_RESET}"
             echo -e "   • SNI (Peer):         ${C_GREEN}${x_sni}${C_RESET}"
             echo -e "   • ALPN:               ${C_GREEN}h2,http/1.1${C_RESET}"
-            echo -e "   • Fingerprint (fp):   ${C_GREEN}chrome${C_RESET}"
+            echo -e "   • Fingerprint (fp):   ${C_GREEN}firefox${C_RESET}"
         else
             echo -e "\n ${C_BOLD}Параметры VLESS-XHTTP (SplitHTTP + REALITY + TLS Fragment) для ручного ввода:${C_RESET}"
             echo -e "   • Тип (Type):         ${C_GREEN}VLESS${C_RESET}"
@@ -1544,8 +1544,8 @@ print_vless_shadowrocket_links() {
             echo -e "   • SNI (Peer):         ${C_GREEN}${x_sni}${C_RESET}"
             echo -e "   • Public Key (pbk):   ${C_GREEN}${x_pub}${C_RESET}"
             echo -e "   • ShortId (sid):      ${C_GREEN}${x_sid}${C_RESET}"
-            echo -e "   • Fingerprint (fp):   ${C_GREEN}chrome${C_RESET} (или ${C_YELLOW}firefox${C_RESET})"
-            echo -e "   • Fragment (Клиент):  ${C_GREEN}Length: 40-60 | Interval: 30-50 | Packets: tlshello${C_RESET} (для российского входного VPS можно отключить — ссылка №2 FastDirect)"
+            echo -e "   • Fingerprint (fp):   ${C_GREEN}firefox${C_RESET} (по умолчанию; при необходимости можно chrome)"
+            echo -e "   • Fragment (Клиент):  ${C_GREEN}Length: ${flen} | Interval: ${fint} | Packets: tlshello${C_RESET} (для российского входного VPS можно отключить — ссылка №2 FastDirect)"
         fi
 
         if [ -n "$xhttp_auto_v4" ]; then
@@ -1606,7 +1606,7 @@ print_vless_shadowrocket_links() {
     echo -e "\n${C_CYAN} Памятка для подключения с iPhone / macOS (Shadowrocket / Streisand / V2Box / Happ):${C_RESET}"
     echo -e "   1) Для максимальной скорости всегда используйте режим XHTTP Mode = stream-one (НЕ выбирайте auto при включенном Fragment, иначе каждый POST-пакет замедляется паузами 30-50 мс)."
     echo -e "   2) Если этот VPS находится в РФ (Шлюз -> Tailscale / Mullvad), используйте ссылку №2 (${hname}-XHTTP-FastDirect без Fragment) для мгновенного отклика и максимального Upload."
-    echo -e "   3) Для зарубежного VPS напрямую используйте ссылку №1 (${hname}-XHTTP-StreamOne с Fragment 40-60 / 30-50 / tlshello) или №3 (mode=packet-up) в жестких мобильных сетях."
+    echo -e "   3) Для зарубежного VPS напрямую используйте ссылку №1 (${hname}-XHTTP-StreamOne с Fragment ${flen} / ${fint} / tlshello) или №3 (mode=packet-up) в жестких мобильных сетях."
     echo -e "   4) Ваше приоритетное соединение Tailscale на сервере полностью сохранено."
 }
 
@@ -4993,7 +4993,7 @@ static_ips = [
 ]
 
 fallback_cidrs = [
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.300.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"
@@ -8246,7 +8246,7 @@ render_xray_cascade_s1_config() {
         },
         \"realitySettings\": {
           \"show\": false,
-          \"fingerprint\": \"chrome\",
+          \"fingerprint\": \"firefox\",
           \"serverName\": \"${s2_sni}\",
           \"publicKey\": \"${s2_pub}\",
           \"shortId\": \"${s2_short_id}\",
@@ -8378,7 +8378,7 @@ $(render_xhttp_extra_json "          ")
         },
         "realitySettings": {
           "show": false,
-          "fingerprint": "chrome",
+          "fingerprint": "firefox",
           "serverName": "${s2_sni}",
           "publicKey": "${s2_pub}",
           "shortId": "${s2_short_id}",

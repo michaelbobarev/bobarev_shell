@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.6 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.7 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.6"
+SCRIPT_VERSION="3.22.7"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -1215,7 +1215,7 @@ manage_vless_users_menu() {
 Маршрутизация DNS Xray: ${dns_badge}
 
 Эта учетная запись и ее ссылки едины для всех режимов и каскадов (2-1 .. 2-6) на этом сервере. Любое изменение здесь применяется глобально:" 20 "$WT_WIDTH" 5 "u_choice" \
-            "1" " Показать глобальные ссылки и QR-коды VLESS-XHTTP для Shadowrocket" \
+            "1" " Показать глобальные ссылки VLESS-XHTTP для Shadowrocket" \
             "2" " Изменить порт, SNI или Path (с сохранением или сменой ключей)" \
             "3" " Перевыпустить ключи (UUID / x25519 / ShortId) глобально" \
             "4" " Настроить DNS Xray: Завернуть в роутер (Keenetic DoH) / Сбросить" \
@@ -1488,7 +1488,7 @@ print_vless_shadowrocket_links() {
         connect_addr="$x_sni"
     fi
 
-    echo -e "\n${C_CYAN} === ССЫЛКИ, РУЧНЫЕ ПАРАМЕТРЫ И QR-КОДЫ VLESS-XHTTP (SHADOWROCKET / STREISAND / V2BOX / HAPP) ===${C_RESET}"
+    echo -e "\n${C_CYAN} === ССЫЛКИ И РУЧНЫЕ ПАРАМЕТРЫ VLESS-XHTTP (SHADOWROCKET / STREISAND / V2BOX / HAPP) ===${C_RESET}"
     echo -e " Сервер (WAN):         IPv4: ${C_GREEN}${pub_ip4:-нет}${C_RESET} | IPv6: ${C_CYAN}${pub_ip6:-не назначен}${C_RESET}${x_sec:+ | Режим: ${C_BOLD}${x_sec^^}${C_RESET}}"
 
     if [ -n "$x_uuid" ] && { [ -n "$x_pub" ] || [ "$x_sec" = "tls" ]; }; then
@@ -1565,18 +1565,6 @@ print_vless_shadowrocket_links() {
             echo -e " ${C_CYAN}${xhttp_auto_v6}${C_RESET}"
         fi
 
-        if command -v qrencode >/dev/null 2>&1 && [ -n "$xhttp_auto_v4" ]; then
-            echo -e "\n ${C_GREEN}QR-код №1 — VLESS-XHTTP (mode=stream-one + TLS Fragment):${C_RESET}"
-            qrencode -t ansiutf8 "${xhttp_auto_v4}" 2>/dev/null || true
-            if [ -n "$xhttp_fast_v4" ]; then
-                echo -e "\n ${C_GREEN}QR-код №2 — VLESS-XHTTP FastDirect (mode=stream-one БЕЗ пауз Fragment — для входного VPS в РФ):${C_RESET}"
-                qrencode -t ansiutf8 "${xhttp_fast_v4}" 2>/dev/null || true
-            fi
-            if [ -n "$xhttp_packet_v4" ]; then
-                echo -e "\n ${C_YELLOW}QR-код №3 — VLESS-XHTTP (mode=packet-up + fp=firefox для мобильных операторов):${C_RESET}"
-                qrencode -t ansiutf8 "${xhttp_packet_v4}" 2>/dev/null || true
-            fi
-        fi
     fi
 
     if [ -n "${HYSTERIA_PASS:-}" ] && systemctl is-active --quiet hysteria-server.service 2>/dev/null; then
@@ -1596,10 +1584,6 @@ print_vless_shadowrocket_links() {
             [ -n "$h_obfs" ] && hy2_note="${hy2_note} + Salamander"
             echo -e "\n ${C_CYAN}5) Скоростная ссылка Hysteria 2 (QUIC UDP, ${hy2_note}):${C_RESET}"
             echo -e " ${C_BOLD}${C_CYAN}${hy2_uri}${C_RESET}"
-            if command -v qrencode >/dev/null 2>&1; then
-                echo -e "\n ${C_CYAN}QR-код №4 — Hysteria 2 (QUIC UDP):${C_RESET}"
-                qrencode -t ansiutf8 "${hy2_uri}" 2>/dev/null || true
-            fi
         fi
     fi
 
@@ -2882,11 +2866,11 @@ install_and_setup_usque() {
 
     ensure_ipv4_precedence_and_host_dns
 
-    echo -e "${C_BLUE} Проверка системных зависимостей (curl, jq, unzip, qrencode)...${C_RESET}"
+    echo -e "${C_BLUE} Проверка системных зависимостей (curl, jq, unzip)...${C_RESET}"
     export DEBIAN_FRONTEND=noninteractive
-    if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1 || ! command -v qrencode >/dev/null 2>&1; then
+    if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
         silent_run apt-get update
-        silent_run apt-get install -yq curl jq unzip qrencode
+        silent_run apt-get install -yq curl jq unzip
     fi
 
     local arch usque_search
@@ -3894,7 +3878,7 @@ setup_standalone_vless_unified() {
             "2" " Выбрать выход в интернет: Чистый IP VPS / Cloudflare MASQUE / WireGuard (wg0)" \
             "3" " Подключить или сменить внешний конфиг WireGuard (wg0) БЕЗ смены ключей VLESS" \
             "4" " Управление глобальными ключами VLESS-XHTTP, Path и SNI" \
-            "5" " Показать ссылки и QR-коды для Shadowrocket" \
+            "5" " Показать ссылки для Shadowrocket" \
             "6" " Остановить и отключить службы автономного сервера" \
             "0" " Вернуться в главное меню" || [ "$sc_choice" = "0" ]; then
             break
@@ -4945,7 +4929,7 @@ print_cloudflare_cdn_vless_links() {
     local encoded_ws_ed_path="${encoded_path}%3Fed%3D2048"
     local xhttp_extra_encoded="%7B%22xPaddingBytes%22%3A%22100-1000%22%2C%22noGRPCHeader%22%3Atrue%2C%22scMaxEachPostBytes%22%3A1000000%2C%22scMinPostsIntervalMs%22%3A%2210-50%22%2C%22xmux%22%3A%7B%22maxConcurrency%22%3A%2216-32%22%2C%22maxConnections%22%3A0%2C%22cMaxReuseTimes%22%3A0%2C%22hMaxRequestTimes%22%3A%22600-900%22%2C%22hMaxReusableSecs%22%3A%221800-3000%22%2C%22hKeepAlivePeriod%22%3A0%7D%7D"
 
-    echo -e "\n${C_CYAN} === ССЫЛКИ И QR-КОДЫ VLESS ЗА CLOUDFLARE CDN (ПРЯМОЙ XRAY: ${cf_transport^^}) ===${C_RESET}"
+    echo -e "\n${C_CYAN} === ССЫЛКИ VLESS ЗА CLOUDFLARE CDN (ПРЯМОЙ XRAY: ${cf_transport^^}) ===${C_RESET}"
     echo -e " Домен Cloudflare:     ${C_BOLD}${C_GREEN}${cf_domain}${C_RESET} (Порт Xray TLS на сервере: ${C_GREEN}${cf_listen_port}/tcp${C_RESET})"
     echo -e " Сервер (Origin WAN):  IPv4: ${C_GREEN}${pub_ip4:-нет}${C_RESET} | IPv6: ${C_CYAN}${pub_ip6:-не назначен}${C_RESET}"
     echo -e " Транспорт / Выход:    ${C_GREEN}${cf_transport^^} + TLS (${cf_front_mode})${C_RESET} | Выход: ${C_GREEN}${VLESS_OUT_MODE:-direct}${C_RESET}"
@@ -4976,12 +4960,6 @@ print_cloudflare_cdn_vless_links() {
             echo -e " ${C_CYAN}${direct_reality}${C_RESET}"
         fi
 
-        if command -v qrencode >/dev/null 2>&1; then
-            echo -e "\n ${C_GREEN}QR-код №1 — Cloudflare CDN (VLESS + WebSocket + TLS):${C_RESET}"
-            qrencode -t ansiutf8 "${cf_ws_link}" 2>/dev/null || true
-            echo -e "\n ${C_YELLOW}QR-код №2 — Cloudflare CDN через чистый Anycast IP (${cf_clean_ip}:443):${C_RESET}"
-            qrencode -t ansiutf8 "${cf_ws_clean}" 2>/dev/null || true
-        fi
     else
         local cf_link_packet="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=firefox&alpn=h2%2Chttp%2F1.1&type=xhttp&path=${encoded_path}&mode=packet-up&extra=${xhttp_extra_encoded}#${hname}-CF-PacketUp"
         local cf_link_auto="vless://${x_uuid}@${cf_domain}:443?encryption=${XRAY_VLESS_ENC:-none}&security=tls&sni=${cf_domain}&host=${cf_domain}&fp=firefox&alpn=h2&type=xhttp&path=${encoded_path}&mode=auto&extra=${xhttp_extra_encoded}#${hname}-CF-Auto-H2"
@@ -5003,12 +4981,6 @@ print_cloudflare_cdn_vless_links() {
             echo -e " ${C_GREEN}${direct_reality}${C_RESET}"
         fi
 
-        if command -v qrencode >/dev/null 2>&1; then
-            echo -e "\n ${C_GREEN}QR-код №1 — Cloudflare CDN (XHTTP packet-up):${C_RESET}"
-            qrencode -t ansiutf8 "${cf_link_packet}" 2>/dev/null || true
-            echo -e "\n ${C_YELLOW}QR-код №2 — Cloudflare CDN через чистый Anycast IP (${cf_clean_ip}:443):${C_RESET}"
-            qrencode -t ansiutf8 "${cf_link_clean_ip}" 2>/dev/null || true
-        fi
     fi
 
     local ssl_mode_hint="Full (Strict) — активен сертификат Cloudflare Origin CA / Let's Encrypt"
@@ -5081,7 +5053,7 @@ static_ips = [
 ]
 
 fallback_cidrs = [
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.600.0/22", "103.31.4.0/22",
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.700.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"
@@ -5935,14 +5907,8 @@ print_cloudflare_nginx_mtls_links() {
     echo -e " Домен: ${C_BOLD}${C_GREEN}${cf_dom}:443${C_RESET} | Внутренний Xray: 127.0.0.1:${CF_XRAY_LOCAL_PORT:-10000} | Path: ${x_path}"
     echo -e "\n ${C_GREEN}1) Основная ссылка через домен Cloudflare (${note_label}):${C_RESET}"
     echo -e " ${C_BOLD}${C_GREEN}${link_dom}${C_RESET}"
-    if command -v qrencode >/dev/null 2>&1; then
-        qrencode -t ANSIUTF8 -m 1 "$link_dom" 2>/dev/null || true
-    fi
     echo -e "\n ${C_YELLOW}2) Резервная ссылка через чистый Anycast IP Cloudflare (${cf_clean}:443):${C_RESET}"
     echo -e " ${C_BOLD}${C_YELLOW}${link_clean}${C_RESET}"
-    if command -v qrencode >/dev/null 2>&1; then
-        qrencode -t ANSIUTF8 -m 1 "$link_clean" 2>/dev/null || true
-    fi
     echo -e "\n${C_CYAN} Чек-лист панели Cloudflare Dashboard:${C_RESET}"
     echo -e "  • DNS: A-запись -> IP_VPS, Proxy status = Proxied (оранжевое облако)"
     echo -e "  • SSL/TLS -> Overview: Full (strict)"
@@ -5956,7 +5922,7 @@ setup_cloudflare_cdn_nginx_mtls_wizard() {
     echo -e "${C_CYAN} === CLOUDFLARE CDN: NGINX (mTLS + ЗАГЛУШКА) -> XRAY XHTTP ===${C_RESET}\n"
     ensure_xray_installed || return 1
     apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y -qq nginx curl qrencode python3 ufw >/dev/null 2>&1 || true
+    apt-get install -y -qq nginx curl python3 ufw >/dev/null 2>&1 || true
 
     local cf_dom="${1:-}" x_path="/api/v1/stream" x_in_port="10000"
     if [ -z "$cf_dom" ]; then
@@ -6239,7 +6205,7 @@ manage_cloudflare_cdn_vless_menu() {
             "3" " Выбрать чистый Anycast IP Cloudflare для обхода фильтрации домена" \
             "4" " Настроить / вставить TLS-сертификат (Cloudflare Origin CA / Let's Encrypt)" \
             "5" " Управление глобальными ключами VLESS и Path" \
-            "6" " Показать ссылки, QR-коды и шпаргалку настроек Cloudflare Dashboard" \
+            "6" " Показать ссылки и шпаргалку настроек Cloudflare Dashboard" \
             "7" " Остановить и отключить режим Cloudflare CDN" \
             "0" " Вернуться в главное меню" || [ "$cf_choice" = "0" ]; then
             break
@@ -6783,7 +6749,7 @@ manage_cascade_naive_ts_warp() {
             "3" " Выбрать выходной сервер (Exit Node: Mullvad или свой Сервер 2)" \
             "4" " Транспорт между серверами (41641/udp): IPv4+IPv6 / Только IPv4 / Только IPv6" \
             "5" " Управление глобальными ключами VLESS-XHTTP, Path и SNI" \
-            "6" " Показать ссылки и QR-коды VLESS-XHTTP для Shadowrocket" \
+            "6" " Показать ссылки VLESS-XHTTP для Shadowrocket" \
             "7" " Отключить Exit Node / Остановить компоненты каскада" \
             "0" " Вернуться в главное меню" || [ "$c_choice" = "0" ]; then
             break
@@ -7820,7 +7786,7 @@ manage_cascade_hysteria_menu() {
         "3" " Выбрать выходной сервер (Токен Hysteria 2)" \
         "4" " Транспорт между серверами: IPv4+IPv6 / Только IPv4 / Только IPv6" \
         "5" " Управление ключами VLESS-XHTTP, Path и смена SNI" \
-        "6" " Показать ссылки и QR-коды для Shadowrocket" \
+        "6" " Показать ссылки для Shadowrocket" \
         "7" " Переключить выход Сервера 2: Чистый IP <-> Cloudflare MASQUE" \
         "8" " Показать токен подключения для Сервера 1" \
         "9" " Остановить службы Hysteria 2" \
@@ -9089,7 +9055,7 @@ manage_cascade_xray_menu() {
         "3" " Выбрать выходной сервер (Токен Сервера 2)" \
         "4" " Транспорт между серверами: IPv4+IPv6 / Только IPv4 / Только IPv6" \
         "5" " Управление ключами VLESS-XHTTP, Path и смена SNI" \
-        "6" " Показать ссылки и QR-коды VLESS-XHTTP для Shadowrocket" \
+        "6" " Показать ссылки VLESS-XHTTP для Shadowrocket" \
         "7" " Переключить выход Сервера 2: Чистый IP <-> Cloudflare MASQUE" \
         "8" " Показать токен подключения для Сервера 1" \
         "9" " Остановить службы Xray" \
@@ -15584,7 +15550,7 @@ ensure_amneziawg_31_installed() {
     if ! command -v awg >/dev/null 2>&1 || ! command -v amneziawg-go >/dev/null 2>&1; then
         echo -e "${C_BLUE} Сборка актуальных amneziawg-go и amneziawg-tools из официального GitHub...${C_RESET}"
         apt-get update -qq >/dev/null 2>&1 || true
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git make gcc golang-go iproute2 iptables qrencode >/dev/null 2>&1 || {
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git make gcc golang-go iproute2 iptables >/dev/null 2>&1 || {
             echo -e "${C_RED} Ошибка установки зависимостей для сборки AmneziaWG 3.1.${C_RESET}"
             return 1
         }
@@ -15701,11 +15667,6 @@ ${C_GREEN} ✔ Клиент '${cname}' (10.66.66.${next_octet}) добавлен
     echo -e "${C_CYAN} Файл конфига: ${out_conf}${C_RESET}
 "
     cat "$out_conf"
-    if command -v qrencode >/dev/null 2>&1; then
-        echo -e "
-${C_GREEN} QR-код для AmneziaVPN (iOS / Android):${C_RESET}"
-        qrencode -t ansiutf8 < "$out_conf" 2>/dev/null || true
-    fi
 }
 
 setup_amneziawg_31_server() {
@@ -15806,7 +15767,7 @@ manage_amneziawg_31_menu() {
         fi
         local ch=""
         if ! smart_menu "🛡 AMNEZIAWG 3.1 (РЕЗЕРВНЫЙ L3-VPN ПО UDP)" "Состояние: ${awg_state}
-Параметры: HeaderProtectionKey + RandomTrailers + S1-S4>=12 + Range Timers" 18 "$WT_WIDTH" 4 "ch"             "1" " Развернуть / пересоздать сервер AmneziaWG 3.1 (awg0)"             "2" " Добавить нового клиента (.conf + QR-код без обрыва сессий)"             "3" " Статус пиров и хендшейков (awg show awg0)"             "4" " Остановить и отключить AmneziaWG 3.1 (awg0)"; then
+Параметры: HeaderProtectionKey + RandomTrailers + S1-S4>=12 + Range Timers" 18 "$WT_WIDTH" 4 "ch"             "1" " Развернуть / пересоздать сервер AmneziaWG 3.1 (awg0)"             "2" " Добавить нового клиента (.conf без обрыва сессий)"             "3" " Статус пиров и хендшейков (awg show awg0)"             "4" " Остановить и отключить AmneziaWG 3.1 (awg0)"; then
             return 0
         fi
         case "$ch" in
@@ -16930,9 +16891,6 @@ print_xdns_client_link() {
     echo -e " NS-домен: ${C_BOLD}${C_GREEN}${XDNS_DOMAIN}${C_RESET} | Резолвер: ${resolver_host}:${resolver_port} | Выход: ${XDNS_OUT_MODE:-direct}"
     echo -e "\n ${C_GREEN}Ссылка для v2rayNG / v2rayN (ядро Xray v26.x+):${C_RESET}"
     echo -e " ${C_BOLD}${C_GREEN}${xdns_link}${C_RESET}"
-    if command -v qrencode >/dev/null 2>&1; then
-        qrencode -t ANSIUTF8 -m 1 "$xdns_link" 2>/dev/null || true
-    fi
     echo -e "\n${C_CYAN} Требования к DNS и клиенту:${C_RESET}"
     echo -e "  • A-запись: vps.<ваш_домен> -> ${XDNS_LISTEN_IP:-IP_VPS}"
     echo -e "  • NS-запись: ${XDNS_DOMAIN} -> vps.<ваш_домен>"
@@ -17141,7 +17099,7 @@ manage_emergency_xdns_menu() {
         local x_choice=""
         if ! smart_menu "Аварийный канал XDNS (VLESS + mKCP поверх DNS 53/udp)" "
 Статус: ${xdns_state}
-Отдельный сервис bobarev-xdns.service для прохождения captive-порталов и белых списков:" 18 "$WT_WIDTH" 5 "x_choice"             "1" " Настроить / перезапустить аварийный XDNS (53/udp)"             "2" " Показать клиентскую ссылку vless:// и QR-код"             "3" " Проверить статус порта 53/udp и службы bobarev-xdns"             "4" " Остановить и удалить аварийный XDNS"             "0" " ⬅ Назад"; then
+Отдельный сервис bobarev-xdns.service для прохождения captive-порталов и белых списков:" 18 "$WT_WIDTH" 5 "x_choice"             "1" " Настроить / перезапустить аварийный XDNS (53/udp)"             "2" " Показать клиентскую ссылку vless://"             "3" " Проверить статус порта 53/udp и службы bobarev-xdns"             "4" " Остановить и удалить аварийный XDNS"             "0" " ⬅ Назад"; then
             return 0
         fi
         if [ -z "$x_choice" ] || [ "$x_choice" = "0" ]; then return 0; fi
@@ -17248,9 +17206,6 @@ print_transparent_relay_info() {
         if [ -n "${RELAY_CLIENT_LINK:-}" ]; then
             echo -e "\n ${C_GREEN}Готовая клиентская ссылка (трафик идёт через РФ-релей -> Зарубеж с PQC):${C_RESET}"
             echo -e " ${C_BOLD}${C_GREEN}${RELAY_CLIENT_LINK}${C_RESET}"
-            if command -v qrencode >/dev/null 2>&1; then
-                qrencode -t ANSIUTF8 -m 1 "$RELAY_CLIENT_LINK" 2>/dev/null || true
-            fi
         else
             echo -e " Используйте клиентскую ссылку с зарубежного сервера, заменив IP на ${C_BOLD}${pub_ip4:-IP_РФ_СЕРВЕРА}:${RELAY_LOCAL_PORT:-443}${C_RESET}."
         fi
@@ -17429,7 +17384,7 @@ manage_transparent_xray_relay_menu() {
         local r_choice=""
         if ! smart_menu "Прозрачный Xray-релей (РФ 443 -> IPv6/IPv4 -> Зарубеж PQC)" "
 Статус: ${r_state}
-Схема без двойного шифрования: РФ-сервер пробрасывает сырой поток на зарубежный Xray (ML-KEM-768):" 19 "$WT_WIDTH" 6 "r_choice"             "1" " Зарубежный сервер (Exit): Xray + REALITY + PQC ML-KEM-768"             "2" " Российский сервер (Релей): dokodemo-door 443 -> IPv6/IPv4"             "3" " Показать токен релея / клиентскую ссылку и QR-код"             "4" " Проверить TCP-связь с зарубежным узлом и статус Xray"             "5" " Остановить bobarev-xray.service"             "0" " ⬅ Назад"; then
+Схема без двойного шифрования: РФ-сервер пробрасывает сырой поток на зарубежный Xray (ML-KEM-768):" 19 "$WT_WIDTH" 6 "r_choice"             "1" " Зарубежный сервер (Exit): Xray + REALITY + PQC ML-KEM-768"             "2" " Российский сервер (Релей): dokodemo-door 443 -> IPv6/IPv4"             "3" " Показать токен релея и клиентскую ссылку"             "4" " Проверить TCP-связь с зарубежным узлом и статус Xray"             "5" " Остановить bobarev-xray.service"             "0" " ⬅ Назад"; then
             return 0
         fi
         if [ -z "$r_choice" ] || [ "$r_choice" = "0" ]; then return 0; fi

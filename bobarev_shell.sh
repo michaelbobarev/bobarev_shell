@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.4 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.5 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.4"
+SCRIPT_VERSION="3.22.5"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3323,6 +3323,7 @@ ip -4 rule del priority 108 2>/dev/null || true
 ip -4 rule del priority 111 2>/dev/null || true
 ip -4 rule del priority 113 2>/dev/null || true
     ip -6 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
+    ip -6 rule del priority 111 2>/dev/null || true
     ip -4 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
     ip -6 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
     ip -4 route flush table 208 2>/dev/null || true
@@ -3421,7 +3422,12 @@ if [ -n "\$USQUE_V4" ]; then
     ip -4 rule add from "\$USQUE_V4/32" lookup 208 priority 111
 fi
 ip -6 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
+ip -6 rule del priority 111 2>/dev/null || true
 ip -6 rule add iif tailscale0 lookup 208 priority 110 2>/dev/null || true
+if [ -n "\$USQUE_V6" ]; then
+    ip -6 rule del from "\$USQUE_V6/128" lookup 208 priority 111 2>/dev/null || true
+    ip -6 rule add from "\$USQUE_V6/128" lookup 208 priority 111 2>/dev/null || true
+fi
 ip -4 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
 ip -4 rule add fwmark 0x208/0x208 lookup 208 priority 112
 ip -4 rule del priority 108 2>/dev/null || true
@@ -3454,6 +3460,7 @@ EOF
 #!/bin/bash
 ip -4 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
 ip -6 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
+ip -6 rule del priority 111 2>/dev/null || true
 ip -4 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
 ip -6 rule del fwmark 0x208/0x208 lookup 208 priority 112 2>/dev/null || true
 ip -4 route flush table 208 2>/dev/null || true
@@ -3506,9 +3513,14 @@ EOF
     if is_usque_tun_active; then
         echo -e "${C_GREEN} ✔ Интерфейс usque0 поднят и готов как L3-шлюз (таблица 208 + NAT + TCPMSS 1220)!${C_RESET}"
         echo -e "${C_BLUE} Проверка выхода через Cloudflare (--interface usque0):${C_RESET}"
-        local tun_v4=""
+        local tun_v4="" tun_v6=""
         tun_v4=$(ip -4 -o addr show dev usque0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)
+        tun_v6=$(ip -6 -o addr show dev usque0 scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)
         curl --interface "${tun_v4:-usque0}" -4 -s --max-time 8 https://1.1.1.1/cdn-cgi/trace | grep -E '^(ip|loc|colo|warp)=' || true
+        if [ -n "$tun_v6" ]; then
+            echo -e "${C_BLUE} Проверка IPv6 через usque0 (${tun_v6}):${C_RESET}"
+            curl --interface "$tun_v6" -6 -s --max-time 8 https://[2606:4700:4700::1111]/cdn-cgi/trace | grep -E '^(ip|loc|colo|warp)=' || true
+        fi
         sync_xray_masque_after_usque_change
         if command -v tailscale &>/dev/null && tailscale status >/dev/null 2>&1; then
             echo -e "${C_YELLOW} Если этот VPS используется как Tailscale Exit Node (3 -> 2 -> 1), весь трафик клиентов Tailscale автоматически пойдёт через usque0 (IP Cloudflare).${C_RESET}"
@@ -4993,7 +5005,7 @@ static_ips = [
 ]
 
 fallback_cidrs = [
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.400.0/22", "103.31.4.0/22",
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.500.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"

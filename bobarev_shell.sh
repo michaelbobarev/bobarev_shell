@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.8 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.9 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.8"
+SCRIPT_VERSION="3.22.9"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -983,7 +983,30 @@ ensure_or_init_global_vless_inbound_interactive() {
     if load_global_vless_credentials; then
         echo -e "${C_GREEN} ✔ Используется глобальная учетная запись VLESS-XHTTP этого сервера:${C_RESET}"
         echo -e "   Порт: ${C_BOLD}${XRAY_PORT}/tcp${C_RESET} | SNI: ${C_BOLD}${XRAY_SNI}${C_RESET} | Path: ${C_BOLD}${XRAY_XHTTP_PATH}${C_RESET}"
-        echo -e "   Клиентские ссылки в Shadowrocket сохранены и менять их не нужно!"
+        if [ "${XRAY_VLESS_ENC:-none}" = "none" ] || [ -z "${XRAY_VLESS_ENC:-}" ]; then
+            echo -e "${C_YELLOW} ⚠ В этой учётке не включено постквантовое шифрование PQC (ML-KEM-768) — сейчас encryption=none.${C_RESET}"
+            if prompt_yn "Включить глобальный PQC ML-KEM-768 прямо сейчас (потребует обновить ссылки в клиентах)?" "true"; then
+                local pqc_res pqc_algo new_dec="" new_enc=""
+                pqc_res=$(generate_vless_pqc_keys)
+                IFS='|' read -r pqc_algo new_dec new_enc <<< "$pqc_res"
+                if [ -n "$new_dec" ] && [ -n "$new_enc" ]; then
+                    XRAY_VLESS_DEC="$new_dec"
+                    XRAY_VLESS_ENC="$new_enc"
+                    GEN_X_VLESS_DEC="$new_dec"
+                    GEN_X_VLESS_ENC="$new_enc"
+                    if [ "${#XRAY_UUID}" -gt 24 ]; then
+                        XRAY_UUID=$(generate_vless_base62_id)
+                        GEN_X_UUID="$XRAY_UUID"
+                    fi
+                    save_global_vless_credentials "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_REALITY_DEST" "$XRAY_XHTTP_PATH" "${XRAY_SEC_MODE:-reality}"
+                    echo -e "${C_GREEN} ✔ PQC VLESS Encryption (${pqc_algo}) активирован глобально!${C_RESET}"
+                else
+                    echo -e "${C_YELLOW} ⚠ Бинарник xray не вернул ML-KEM-768 — обновите ядро Xray в меню 2 -> 6.${C_RESET}"
+                fi
+            fi
+        else
+            echo -e "   PQC-шифрование: ${C_GREEN}ML-KEM-768 (активно)${C_RESET} | Клиентские ссылки менять не нужно!"
+        fi
         if [ "${#extra_ports[@]}" -gt 0 ]; then
             if ! scan_and_warn_occupied_ports_interactive "$menu_label" "xray|usque|hysteria" "${extra_ports[@]}"; then
                 return 1
@@ -3489,10 +3512,11 @@ switch_standalone_vless_exit_mode_interactive() {
     if ! smart_menu "Выбор выхода в интернет на автономном сервере" "
 Текущий выход: ${cur_desc}
 
-Выберите, как выпускать трафик клиентов VLESS-XHTTP с этого сервера (ключи и ссылки в Shadowrocket не меняются):" 18 "$WT_WIDTH" 3 "m_choice" \
+Выберите, как выпускать трафик клиентов VLESS-XHTTP с этого сервера (ключи и ссылки в Shadowrocket не меняются):" 19 "$WT_WIDTH" 4 "m_choice" \
         "1" " Чистый IP самого VPS (Напрямую — максимальная скорость, Dual-Stack IPv4+IPv6)" \
-        "2" " Через Cloudflare MASQUE (Usque 127.0.0.1:1080 — защита от капч и фильтрации IP)" \
-        "3" " Через внешний туннель WireGuard (wg0 — свой или сторонний VPN-конфиг)"; then
+        "2" " Через Cloudflare MASQUE L3 (usque0 TUN — TCP + UDP через Cloudflare, рекомендуется)" \
+        "3" " Через Cloudflare MASQUE L4 (Usque 127.0.0.1:1080 SOCKS5 — только TCP через Cloudflare)" \
+        "4" " Через внешний туннель WireGuard (wg0 — свой или сторонний VPN-конфиг)"; then
         return 0
     fi
 
@@ -3503,6 +3527,9 @@ switch_standalone_vless_exit_mode_interactive() {
         1)
             if systemctl is-active --quiet wg-quick@wg0 2>/dev/null; then
                 disable_hybrid_wg_routing
+            fi
+            if is_usque_tun_active; then
+                disable_usque_nativetun_gateway
             fi
             disable_usque_masque_routing
             render_xray_server_config "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$XRAY_SNI" "direct" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST"
@@ -3523,16 +3550,40 @@ switch_standalone_vless_exit_mode_interactive() {
             fi
             mkdir -p /etc/default
             touch /etc/default/bobarev-cascade
+            sed -i '/^CASCADE_ROLE=/d;/^VLESS_OUT_MODE=/d;/^FOREIGN_EXIT_MODE=/d;/^USQUE_MODE=/d' /etc/default/bobarev-cascade 2>/dev/null || true
+            printf 'CASCADE_ROLE="standalone_vless"\nVLESS_OUT_MODE="masque"\nFOREIGN_EXIT_MODE="warp"\nUSQUE_MODE="l3-tun"\n' >> /etc/default/bobarev-cascade
+            save_global_vless_credentials "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_REALITY_DEST" "$XRAY_XHTTP_PATH"
+            setup_usque_nativetun_gateway || return 1
+            render_xray_server_config "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$XRAY_SNI" "masque" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST"
+            if [ -s /etc/xray/vless_users.list ]; then
+                rebuild_xray_inbound_clients
+            fi
+            write_xray_service
+            safe_restart_systemd_service bobarev-xray.service
+            echo -e "${C_GREEN} ✔ Выход автономного сервера переключен на Cloudflare MASQUE L3 (usque0 / mark 520)!${C_RESET}"
+            ;;
+        3)
+            if systemctl is-active --quiet wg-quick@wg0 2>/dev/null; then
+                disable_hybrid_wg_routing
+            fi
+            if is_usque_tun_active; then
+                disable_usque_nativetun_gateway
+            fi
+            mkdir -p /etc/default
+            touch /etc/default/bobarev-cascade
             sed -i '/^CASCADE_ROLE=/d' /etc/default/bobarev-cascade 2>/dev/null || true
             printf 'CASCADE_ROLE="standalone_vless"\n' >> /etc/default/bobarev-cascade
             save_global_vless_credentials "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_REALITY_DEST" "$XRAY_XHTTP_PATH"
-            enable_masque_for_existing_vless "${cur_usque_mode:-l4-socks}" "false" || return 1
+            enable_masque_for_existing_vless "l4-socks" "false" || return 1
             if [ -s /etc/xray/vless_users.list ]; then
                 rebuild_xray_inbound_clients
                 safe_restart_systemd_service bobarev-xray.service
             fi
             ;;
-        3)
+        4)
+            if is_usque_tun_active; then
+                disable_usque_nativetun_gateway
+            fi
             silent_run systemctl stop usque.service 2>/dev/null || true
             silent_run systemctl disable usque.service 2>/dev/null || true
             if setup_hybrid_wg_routing; then
@@ -3977,10 +4028,11 @@ setup_standalone_vless_wizard() {
     local out_choice=""
     if ! smart_menu "Выбор режима выхода в интернет (Автономный сервер)" "
 Как выпускать трафик с этого сервера в интернет?
-(Вы сможете переключать этот режим в любой момент в Пункте 2 без смены ключей VLESS):" 18 "$WT_WIDTH" 3 "out_choice" \
+(Вы сможете переключать этот режим в любой момент в Пункте 2 без смены ключей VLESS):" 19 "$WT_WIDTH" 4 "out_choice" \
         "1" " Чистый IP самого VPS (Напрямую — максимальная скорость, Dual-Stack IPv4+IPv6)" \
-        "2" " Через Cloudflare MASQUE (Usque 127.0.0.1:1080 — защита от капч и фильтрации IP)" \
-        "3" " Через внешний туннель WireGuard (wg0 — свой или сторонний VPN-конфиг)"; then
+        "2" " Через Cloudflare MASQUE L3 (usque0 TUN — TCP + UDP через Cloudflare, рекомендуется)" \
+        "3" " Через Cloudflare MASQUE L4 (Usque 127.0.0.1:1080 SOCKS5 — только TCP через Cloudflare)" \
+        "4" " Через внешний туннель WireGuard (wg0 — свой или сторонний VPN-конфиг)"; then
         return 0
     fi
 
@@ -4009,6 +4061,20 @@ setup_standalone_vless_wizard() {
         if systemctl is-active --quiet wg-quick@wg0 2>/dev/null; then
             disable_hybrid_wg_routing
         fi
+        if ! setup_usque_nativetun_gateway; then
+            echo -e "${C_RED} Не удалось подготовить L3-шлюз usque0 (Cloudflare MASQUE).${C_RESET}"
+            return 1
+        fi
+        target_usque_mode="l3-tun"
+        target_out_mode="masque"
+        target_foreign_mode="warp"
+    elif [ "$out_choice" = "3" ]; then
+        if systemctl is-active --quiet wg-quick@wg0 2>/dev/null; then
+            disable_hybrid_wg_routing
+        fi
+        if is_usque_tun_active; then
+            disable_usque_nativetun_gateway
+        fi
         if ! install_and_setup_usque "$target_usque_mode" "false"; then
             echo -e "${C_RED} Не удалось подготовить службу Usque (Cloudflare MASQUE).${C_RESET}"
             return 1
@@ -4020,7 +4086,10 @@ setup_standalone_vless_wizard() {
         fi
         target_out_mode="masque"
         target_foreign_mode="warp"
-    elif [ "$out_choice" = "3" ]; then
+    elif [ "$out_choice" = "4" ]; then
+        if is_usque_tun_active; then
+            disable_usque_nativetun_gateway
+        fi
         silent_run systemctl stop usque.service 2>/dev/null || true
         silent_run systemctl disable usque.service 2>/dev/null || true
         if ! setup_hybrid_wg_routing; then
@@ -4032,6 +4101,9 @@ setup_standalone_vless_wizard() {
     else
         if systemctl is-active --quiet wg-quick@wg0 2>/dev/null; then
             disable_hybrid_wg_routing
+        fi
+        if is_usque_tun_active; then
+            disable_usque_nativetun_gateway
         fi
         silent_run systemctl stop usque.service 2>/dev/null || true
         silent_run systemctl disable usque.service 2>/dev/null || true
@@ -5338,7 +5410,7 @@ static_ips = [
 ]
 
 fallback_cidrs = [
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.800.0/22", "103.31.4.0/22",
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.900.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"

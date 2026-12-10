@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.7 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.8 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.7"
+SCRIPT_VERSION="3.22.8"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -2364,6 +2364,308 @@ select_reality_sni_and_dest_interactive() {
     return 0
 }
 
+generate_random_selfsteal_html() {
+    local domain="${1:-example.com}"
+    local web_root="${2:-/var/www/selfsteal}"
+    mkdir -p "$web_root"
+
+    local brand="${domain%%.*}"
+    brand="$(printf '%s' "$brand" | tr '[:lower:]' '[:upper:]' | cut -c1)$(printf '%s' "$brand" | cut -c2-)"
+    [ -z "$brand" ] && brand="Studio"
+    local year
+    year=$(date +%Y 2>/dev/null || echo "2026")
+
+    cat > "${web_root}/robots.txt" << 'ROBOTS'
+User-agent: *
+Allow: /
+ROBOTS
+
+    local theme=$((RANDOM % 5 + 1))
+    local accent="#2563eb"
+    case "$theme" in
+        1) accent="#2563eb" ;;
+        2) accent="#0f766e" ;;
+        3) accent="#7c3aed" ;;
+        4) accent="#b45309" ;;
+        5) accent="#334155" ;;
+    esac
+
+    cat > "${web_root}/favicon.svg" << SVG
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="${accent}"/>
+  <circle cx="32" cy="32" r="14" fill="#ffffff" fill-opacity="0.9"/>
+</svg>
+SVG
+
+    cat > "${web_root}/style.css" << 'CSS'
+:root{--bg:#f8fafc;--fg:#0f172a;--muted:#475569;--card:#ffffff;--border:#e2e8f0;--accent:#2563eb}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg);line-height:1.6}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header{display:flex;justify-content:space-between;align-items:center;padding:12px 0 36px;border-bottom:1px solid var(--border)}
+.logo{font-weight:700;font-size:1.05rem;letter-spacing:-0.01em}
+nav a{color:var(--muted);text-decoration:none;margin-left:20px;font-size:.94rem}
+nav a:hover{color:var(--fg)}
+.hero{padding:48px 0 32px}
+.hero h1{font-size:clamp(1.8rem,3.5vw,2.6rem);line-height:1.2;margin:0 0 14px;letter-spacing:-0.02em}
+.hero p{max-width:640px;color:var(--muted);font-size:1.06rem;margin:0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px;margin-top:28px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:20px}
+.card h3{margin:0 0 8px;font-size:1.05rem}
+.card p{margin:0;color:var(--muted);font-size:.94rem}
+.meta{font-size:.82rem;color:var(--muted);margin-bottom:8px}
+footer{margin-top:52px;padding-top:20px;border-top:1px solid var(--border);font-size:.86rem;color:var(--muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}
+CSS
+
+    case "$theme" in
+        1)
+            cat > "${web_root}/index.html" << HTML
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>${brand} — Digital Design &amp; Visual Systems</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header><div class="logo">${domain}</div><nav><a href="#work">Work</a><a href="#services">Services</a><a href="#contact">Contact</a></nav></header>
+    <section class="hero">
+      <h1>Independent studio crafting editorial interfaces and brand systems.</h1>
+      <p>We partner with product teams and independent founders to design clear typography, responsive web layouts, and cohesive visual identities.</p>
+    </section>
+    <section id="work" class="grid">
+      <article class="card"><div class="meta">Case Study · ${year}</div><h3>Nordic Editorial Grid</h3><p>Modular reading experience with custom variable typography and adaptive dark/light contrast tokens.</p></article>
+      <article class="card"><div class="meta">Identity · ${year}</div><h3>Kinetix Audio Archive</h3><p>Minimalist catalog interface and acoustic hardware documentation portal.</p></article>
+      <article class="card"><div class="meta">Product · ${year}</div><h3>Fieldnotes App</h3><p>Offline-first journaling workspace built around distraction-free writing and clean export.</p></article>
+    </section>
+    <footer id="contact"><span>© ${year} ${domain}</span><span>hello@${domain}</span></footer>
+  </div>
+</body>
+</html>
+HTML
+            ;;
+        2)
+            cat > "${web_root}/index.html" << HTML
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>${brand} — Engineering &amp; Architecture Notes</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header><div class="logo">${brand} Notes</div><nav><a href="#articles">Articles</a><a href="#archive">Archive</a><a href="#about">About</a></nav></header>
+    <section class="hero">
+      <h1>Practical notes on distributed systems, storage engines, and clean tooling.</h1>
+      <p>Occasional write-ups, benchmarks, and post-mortems collected at ${domain}.</p>
+    </section>
+    <section id="articles" class="grid">
+      <article class="card"><div class="meta">14 min read</div><h3>Tuning PostgreSQL Checkpoints</h3><p>Balancing WAL write amplification against predictable tail latency under bursty workloads.</p></article>
+      <article class="card"><div class="meta">9 min read</div><h3>Zero-Allocation Parsers in Rust</h3><p>Borrowing slices safely when decoding structured binary frames from disk.</p></article>
+      <article class="card"><div class="meta">6 min read</div><h3>Reliable Cron &amp; Job Queues</h3><p>Idempotency keys, advisory locks, and graceful shutdown patterns for small services.</p></article>
+    </section>
+    <footer id="about"><span>Published on ${domain}</span><span>Updated ${year}</span></footer>
+  </div>
+</body>
+</html>
+HTML
+            ;;
+        3)
+            cat > "${web_root}/index.html" << HTML
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>${brand} — Lightweight Team Planning</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header><div class="logo">${brand}</div><nav><a href="#features">Features</a><a href="#workflow">Workflow</a><a href="#faq">FAQ</a></nav></header>
+    <section class="hero">
+      <h1>Calm project tracking without bloated boards or endless notifications.</h1>
+      <p>Keep weekly milestones, release checklists, and async updates in one readable workspace.</p>
+    </section>
+    <section id="features" class="grid">
+      <article class="card"><h3>Focused Cycles</h3><p>Plan two-week iterations with clear owners and zero nested ticket clutter.</p></article>
+      <article class="card"><h3>Plain-Text Exports</h3><p>Every roadmap and changelog entry stays portable in standard Markdown.</p></article>
+      <article class="card"><h3>Private by Default</h3><p>Invite-only workspaces with granular read-only links for external stakeholders.</p></article>
+    </section>
+    <footer id="faq"><span>${domain}</span><span>contact@${domain}</span></footer>
+  </div>
+</body>
+</html>
+HTML
+            ;;
+        4)
+            cat > "${web_root}/index.html" << HTML
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>${brand} — Visual Journal &amp; Essays</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header><div class="logo">${domain}</div><nav><a href="#stories">Stories</a><a href="#gear">Gear</a><a href="#info">Info</a></nav></header>
+    <section class="hero">
+      <h1>Field dispatches, monochrome photography, and slow travel essays.</h1>
+      <p>A personal visual archive documenting coastal architecture, mountain trails, and daylight studies.</p>
+    </section>
+    <section id="stories" class="grid">
+      <article class="card"><div class="meta">Series 01</div><h3>Morning Fog Over the Fjord</h3><p>Shot on 35mm medium-contrast film during late autumn coastal crossings.</p></article>
+      <article class="card"><div class="meta">Series 02</div><h3>Concrete &amp; Winter Light</h3><p>Brutalist civic buildings photographed after fresh snowfall.</p></article>
+      <article class="card"><div class="meta">Series 03</div><h3>Highland Rail Stations</h3><p>Quiet timber platforms along northern regional lines.</p></article>
+    </section>
+    <footer id="info"><span>© ${year} ${domain}</span><span>All rights reserved</span></footer>
+  </div>
+</body>
+</html>
+HTML
+            ;;
+        *)
+            cat > "${web_root}/index.html" << HTML
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>${domain} — Scheduled Update</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header><div class="logo">${domain}</div><nav><a href="#status">Status</a></nav></header>
+    <section class="hero">
+      <h1>Site refresh in progress.</h1>
+      <p>We are updating our public pages and media archive. Full access will return shortly.</p>
+    </section>
+    <section id="status" class="grid">
+      <article class="card"><h3>Public Pages</h3><p>New layout and updated portfolio entries are currently being staged.</p></article>
+      <article class="card"><h3>Direct Contact</h3><p>For inquiries in the meantime, reach out at hello@${domain}.</p></article>
+    </section>
+    <footer><span>${domain}</span><span>© ${year}</span></footer>
+  </div>
+</body>
+</html>
+HTML
+            ;;
+    esac
+
+    chmod 644 "${web_root}/index.html" "${web_root}/style.css" "${web_root}/favicon.svg" "${web_root}/robots.txt" 2>/dev/null || true
+    echo -e "${C_GREEN} ✔ Сгенерирован случайный HTML5-лендинг (тема #${theme}) в ${web_root}${C_RESET}"
+}
+
+setup_selfsteal_decoy_content() {
+    local domain="${1:-example.com}"
+    local web_root="${2:-/var/www/selfsteal}"
+    mkdir -p "$web_root"
+
+    local has_existing="false"
+    [ -s "${web_root}/index.html" ] && has_existing="true"
+
+    local choice=""
+    if [ "$has_existing" = "true" ]; then
+        if ! smart_menu "Заглушка сайта (${domain} -> ${web_root})" "Обнаружен текущий index.html. Выберите вариант сайта-заглушки:" 16 "$WT_WIDTH" 4 "choice" \
+            "1" " Сгенерировать случайный HTML5-лендинг (1 из 5 тем — без палевных слов)" \
+            "2" " Вставить / отредактировать свой HTML в nano (удобно из ChatGPT/Claude/Gemini)" \
+            "3" " Загрузить свой HTML или ZIP-архив (локальный путь или URL)" \
+            "4" " Оставить текущий index.html без изменений"; then
+            return 0
+        fi
+    else
+        if ! smart_menu "Заглушка сайта (${domain} -> ${web_root})" "Выберите сайт-заглушку для Self-steal (можно сгенерировать в нейронке):" 15 "$WT_WIDTH" 3 "choice" \
+            "1" " Сгенерировать случайный HTML5-лендинг (1 из 5 тем — рекомендуется)" \
+            "2" " Вставить / написать свой HTML вручную через nano" \
+            "3" " Загрузить готовый HTML или ZIP-архив (локальный путь или URL)"; then
+            generate_random_selfsteal_html "$domain" "$web_root"
+            return 0
+        fi
+    fi
+
+    case "$choice" in
+        1)
+            generate_random_selfsteal_html "$domain" "$web_root"
+            ;;
+        2)
+            if ! command -v nano >/dev/null 2>&1; then
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nano >/dev/null 2>&1 || true
+            fi
+            if [ -s "${web_root}/index.html" ]; then
+                if prompt_yn "Очистить текущий index.html перед вставкой нового кода?" "true"; then
+                    : > "${web_root}/index.html"
+                fi
+            fi
+            echo -e "${C_CYAN} Откроется nano (${web_root}/index.html). Вставьте HTML -> Ctrl+O -> Enter -> Ctrl+X.${C_RESET}"
+            sleep 1
+            nano "${web_root}/index.html"
+            if [ ! -s "${web_root}/index.html" ]; then
+                echo -e "${C_YELLOW} Файл пуст — генерирую случайный HTML5-лендинг по умолчанию.${C_RESET}"
+                generate_random_selfsteal_html "$domain" "$web_root"
+            else
+                [ -f "${web_root}/robots.txt" ] || printf 'User-agent: *\nAllow: /\n' > "${web_root}/robots.txt"
+                chmod 644 "${web_root}/index.html" "${web_root}/robots.txt" 2>/dev/null || true
+                echo -e "${C_GREEN} ✔ Пользовательский HTML сохранён в ${web_root}/index.html.${C_RESET}"
+            fi
+            ;;
+        3)
+            local src_path=""
+            prompt_default "Укажите путь к .html/.zip на сервере или прямой https:// URL:" "" src_path
+            src_path=$(printf '%s' "$src_path" | tr -d '[:space:]')
+            if [ -z "$src_path" ]; then
+                generate_random_selfsteal_html "$domain" "$web_root"
+                return 0
+            fi
+            local tmp_dl=""
+            if [[ "$src_path" =~ ^https?:// ]]; then
+                tmp_dl="/tmp/selfsteal_import_$(date +%s)"
+                if ! curl -fsSL --max-time 20 "$src_path" -o "$tmp_dl"; then
+                    echo -e "${C_RED} ✘ Не удалось скачать ${src_path}. Ставлю случайный лендинг.${C_RESET}"
+                    rm -f "$tmp_dl"
+                    generate_random_selfsteal_html "$domain" "$web_root"
+                    return 0
+                fi
+                src_path="$tmp_dl"
+            fi
+            if [ -d "$src_path" ]; then
+                cp -r "${src_path%/}/." "$web_root/" 2>/dev/null || true
+            elif [[ "$src_path" == *.zip ]] || file -b "$src_path" 2>/dev/null | grep -qi "zip"; then
+                if command -v unzip >/dev/null 2>&1; then
+                    unzip -oq "$src_path" -d "$web_root" 2>/dev/null || true
+                else
+                    python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$src_path" "$web_root" 2>/dev/null || true
+                fi
+            elif [ -f "$src_path" ]; then
+                cp "$src_path" "${web_root}/index.html"
+            fi
+            [ -n "$tmp_dl" ] && rm -f "$tmp_dl"
+            if [ ! -s "${web_root}/index.html" ]; then
+                echo -e "${C_YELLOW} ⚠ index.html не найден — ставлю случайный HTML5-лендинг.${C_RESET}"
+                generate_random_selfsteal_html "$domain" "$web_root"
+            else
+                [ -f "${web_root}/robots.txt" ] || printf 'User-agent: *\nAllow: /\n' > "${web_root}/robots.txt"
+                chmod -R u+rwX,go+rX,go-w "$web_root" 2>/dev/null || true
+                echo -e "${C_GREEN} ✔ Сайт загружен в ${web_root}.${C_RESET}"
+            fi
+            ;;
+        4)
+            echo -e "${C_GREEN} ✔ Текущий ${web_root}/index.html сохранён без изменений.${C_RESET}"
+            ;;
+    esac
+}
+
 setup_self_steal_local_backend() {
     local domain="$1"
     local backend_port="${2:-8443}"
@@ -2392,16 +2694,7 @@ setup_self_steal_local_backend() {
         fi
     fi
 
-    mkdir -p /var/www/selfsteal
-    cat > /var/www/selfsteal/index.html <<HTML
-<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${domain}</title>
-<style>body{font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#0f172a;color:#e2e8f0}.card{padding:2rem 2.5rem;border-radius:12px;background:#1e293b;box-shadow:0 10px 25px rgba(0,0,0,.4);text-align:center}h1{margin:0 0 .5rem;font-size:1.4rem}p{margin:0;color:#94a3b8;font-size:.95rem}</style>
-</head>
-<body><div class="card"><h1>${domain}</h1><p>Edge Node Static Delivery Service — Active (TLS 1.3 / H2)</p></div></body>
-</html>
-HTML
+    setup_selfsteal_decoy_content "$domain" "/var/www/selfsteal"
 
     local ngx_ver h2_param=" http2" h2_dir=""
     ngx_ver=$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9][0-9.]*\).*|\1|p')
@@ -4444,15 +4737,7 @@ setup_nginx_cloudflare_xhttp_frontend() {
     fi
 
     mkdir -p /var/www/selfsteal/.well-known/acme-challenge
-    cat > /var/www/selfsteal/index.html <<HTML
-<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${domain}</title>
-<style>body{font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#0f172a;color:#e2e8f0}.card{padding:2rem 2.5rem;border-radius:12px;background:#1e293b;box-shadow:0 10px 25px rgba(0,0,0,.4);text-align:center}h1{margin:0 0 .5rem;font-size:1.4rem}p{margin:0;color:#94a3b8;font-size:.95rem}</style>
-</head>
-<body><div class="card"><h1>${domain}</h1><p>Cloudflare Edge Static Content Node — Active (TLS 1.3 / HTTP/2)</p></div></body>
-</html>
-HTML
+    setup_selfsteal_decoy_content "$domain" "/var/www/selfsteal"
 
     sed -i -E 's/^[[:space:]]*listen[[:space:]]+(\[::\]:)?443/# listen 443/g' /etc/nginx/sites-enabled/* 2>/dev/null || true
     sed -i -E 's/^[[:space:]]*listen[[:space:]]+(\[::\]:)?80/# listen 80/g' /etc/nginx/sites-enabled/* 2>/dev/null || true
@@ -5053,7 +5338,7 @@ static_ips = [
 ]
 
 fallback_cidrs = [
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.700.0/22", "103.31.4.0/22",
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.800.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"

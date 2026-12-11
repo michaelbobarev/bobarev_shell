@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.9 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.11 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.9"
+SCRIPT_VERSION="3.22.11"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -865,7 +865,7 @@ load_global_vless_credentials() {
         XRAY_SNI="${XRAY_SNI:-www.microsoft.com}"
         XRAY_REALITY_DEST="${XRAY_REALITY_DEST:-${XRAY_SNI}:443}"
         XRAY_XHTTP_PATH="${XRAY_XHTTP_PATH:-/xhttp-stream}"
-        XRAY_UPSTREAM_DNS="${XRAY_UPSTREAM_DNS:-}"
+        XRAY_UPSTREAM_DNS=""
         XRAY_VLESS_DEC="${XRAY_VLESS_DEC:-none}"
         XRAY_VLESS_ENC="${XRAY_VLESS_ENC:-none}"
         XRAY_XHTTP_PAD="${XRAY_XHTTP_PAD:-100-1000}"
@@ -923,7 +923,7 @@ XRAY_SNI="${p_sni}"
 XRAY_REALITY_DEST="${p_dest}"
 XRAY_XHTTP_PATH="${p_path}"
 XRAY_SEC_MODE="${p_sec}"
-XRAY_UPSTREAM_DNS="${XRAY_UPSTREAM_DNS:-}"
+XRAY_UPSTREAM_DNS=""
 XRAY_VLESS_DEC="${XRAY_VLESS_DEC:-${GEN_X_VLESS_DEC:-none}}"
 XRAY_VLESS_ENC="${XRAY_VLESS_ENC:-${GEN_X_VLESS_ENC:-none}}"
 XRAY_XHTTP_PAD="${XRAY_XHTTP_PAD:-100-1000}"
@@ -1171,58 +1171,6 @@ rotate_vless_credentials_interactive() {
     print_vless_shadowrocket_links
 }
 
-configure_xray_upstream_dns_interactive() {
-    load_global_vless_credentials || true
-    local gw_ip=""
-    gw_ip=$(ip -4 route show table main default 2>/dev/null | grep -vE "tailscale0|wg[0-9]*|tun[0-9]*" | awk '{for(i=1;i<=NF;i++) if($i=="via") print $(i+1)}' | head -n 1 || true)
-    [ -z "$gw_ip" ] && gw_ip="192.168.2.1"
-
-    local cur_dns="${XRAY_UPSTREAM_DNS:-не задан (системный)}"
-    local d_choice=""
-    if ! smart_menu "Маршрутизация DNS-запросов клиентов VLESS (Keenetic DoH)" "
-Текущий DNS-сервер Xray: ${cur_dns}
-Обнаруженный шлюз роутера: ${gw_ip}
-
-Если сервер стоит дома за роутером Keenetic с настроенным DoH, перехват порта 53 и отправка на ${gw_ip} заставит все DNS-запросы клиентов (iPhone) резолвиться через защищённые DoH-серверы роутера, даже если сам трафик уходит в Tailscale Exit Node:" 20 "$WT_WIDTH" 3 "d_choice" \
-        "1" " Завернуть весь DNS (53/tcp+udp) в роутер ${gw_ip} (Keenetic DoH)" \
-        "2" " Указать другой локальный IP DNS-сервера / роутера вручную" \
-        "3" " Отключить перехват DNS (резолвить через выходной сервер / Tailscale)"; then
-        return 0
-    fi
-
-    local target_dns=""
-    case "$d_choice" in
-        1) target_dns="$gw_ip" ;;
-        2)
-            prompt_default "Введите локальный IP-адрес роутера или DNS-сервера:" "$gw_ip" target_dns
-            [ "$MODULE_CANCELED" = true ] && return 0
-            target_dns=$(printf '%s' "$target_dns" | tr -d '[:space:]')
-            [ -z "$target_dns" ] && return 0
-            ;;
-        3) target_dns="" ;;
-    esac
-
-    XRAY_UPSTREAM_DNS="$target_dns"
-    if load_global_vless_credentials; then
-        XRAY_UPSTREAM_DNS="$target_dns"
-        save_global_vless_credentials "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_REALITY_DEST" "$XRAY_XHTTP_PATH" "${XRAY_SEC_MODE:-reality}"
-        apply_global_vless_to_active_xray || true
-    else
-        mkdir -p /etc/xray
-        touch "$GLOBAL_VLESS_ENV"
-        sed -i '/^XRAY_UPSTREAM_DNS=/d' "$GLOBAL_VLESS_ENV" 2>/dev/null || true
-        printf 'XRAY_UPSTREAM_DNS="%s"
-' "$target_dns" >> "$GLOBAL_VLESS_ENV"
-        chmod 600 "$GLOBAL_VLESS_ENV"
-    fi
-
-    if [ -n "$target_dns" ]; then
-        echo -e "${C_GREEN} ✔ Все DNS-запросы (порт 53 TCP/UDP) клиентов VLESS теперь направляются в роутер ${C_BOLD}${target_dns}${C_RESET}${C_GREEN} (Keenetic DoH)!${C_RESET}"
-    else
-        echo -e "${C_GREEN} ✔ Перехват DNS на локальный роутер отключен (используется стандартный маршрут выхода).${C_RESET}"
-    fi
-}
-
 manage_vless_users_menu() {
     while true; do
         MODULE_CANCELED=false
@@ -1230,18 +1178,14 @@ manage_vless_users_menu() {
         if load_global_vless_credentials; then
             g_status="Активна (Порт: ${XRAY_PORT}/tcp | SNI: ${XRAY_SNI} | Path: ${XRAY_XHTTP_PATH})"
         fi
-        local dns_badge="Системный / Выходной сервер (по умолчанию)"
-        [ -n "${XRAY_UPSTREAM_DNS:-}" ] && dns_badge="Локальный шлюз / DoH роутера (${XRAY_UPSTREAM_DNS})"
         local u_choice=""
         if ! smart_menu "Глобальная учетная запись VLESS-XHTTP (Единая для всего сервера)" "
 Статус глобального профиля: ${g_status}
-Маршрутизация DNS Xray: ${dns_badge}
 
-Эта учетная запись и ее ссылки едины для всех режимов и каскадов (2-1 .. 2-6) на этом сервере. Любое изменение здесь применяется глобально:" 20 "$WT_WIDTH" 5 "u_choice" \
+Эта учетная запись и ее ссылки едины для всех режимов и каскадов (2-1 .. 2-6) на этом сервере. Любое изменение здесь применяется глобально:" 18 "$WT_WIDTH" 4 "u_choice" \
             "1" " Показать глобальные ссылки VLESS-XHTTP для Shadowrocket" \
             "2" " Изменить порт, SNI или Path (с сохранением или сменой ключей)" \
             "3" " Перевыпустить ключи (UUID / x25519 / ShortId) глобально" \
-            "4" " Настроить DNS Xray: Завернуть в роутер (Keenetic DoH) / Сбросить" \
             "0" " Назад" || [ "$u_choice" = "0" ]; then
             break
         fi
@@ -1257,10 +1201,6 @@ manage_vless_users_menu() {
                 ;;
             3)
                 rotate_vless_credentials_interactive "keys_only"
-                pause_enter
-                ;;
-            4)
-                configure_xray_upstream_dns_interactive
                 pause_enter
                 ;;
         esac
@@ -5410,7 +5350,7 @@ static_ips = [
 ]
 
 fallback_cidrs = [
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.900.0/22", "103.31.4.0/22",
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.1100.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"
@@ -12316,33 +12256,108 @@ EOF
     fi
 }
 
-# 15. Программный сброс HDMI
-mod_hdmi_reset() {
-    echo -e "${C_CYAN} === СБРОС ВИДЕОВЫХОДА HDMI ===${C_RESET}"
+# 15. Универсальный программный сброс HDMI (DRM/KMS EDID + X11 xrandr)
+write_universal_hdmi_reset_script() {
     cat << 'HDMI_EOF' > /usr/local/bin/reset-hdmi.sh
 #!/bin/bash
-HDMI_OUTPUT=$(xrandr 2>/dev/null | grep -E "^HDMI-[0-9A-Z-]+ connected" | awk '{print $1}' | head -n 1 || true)
-if [ -n "$HDMI_OUTPUT" ]; then
-    sleep 3
-    xrandr --output "$HDMI_OUTPUT" --off
-    sleep 1
-    xrandr --output "$HDMI_OUTPUT" --auto
+# Универсальный сброс HDMI: уровень ядра DRM/KMS (EDID) + X11 (xrandr)
+set +e
+
+# 1. Уровень ядра (DRM/KMS): работает в консоли, Wayland, X11, на мини-ПК и Raspberry Pi
+shopt -s nullglob
+drm_statuses=(/sys/class/drm/card*-HDMI-A-*/status)
+shopt -u nullglob
+
+if [ "${#drm_statuses[@]}" -gt 0 ]; then
+    for st in "${drm_statuses[@]}"; do
+        [ -w "$st" ] && echo off > "$st" 2>/dev/null || true
+    done
+    sleep 2
+    for st in "${drm_statuses[@]}"; do
+        [ -w "$st" ] && echo detect > "$st" 2>/dev/null || true
+    done
 fi
+
+# 2. Уровень X11 (xrandr): если активна графическая сессия X11 / LightDM
+if command -v xrandr >/dev/null 2>&1 && [ -n "${DISPLAY:-}" ]; then
+    HDMI_OUTPUT=$(xrandr 2>/dev/null | grep -E "^HDMI-[0-9A-Z-]+ connected" | awk '{print $1}' | head -n 1 || true)
+    if [ -n "$HDMI_OUTPUT" ]; then
+        sleep 1
+        xrandr --output "$HDMI_OUTPUT" --off 2>/dev/null || true
+        sleep 1
+        xrandr --output "$HDMI_OUTPUT" --auto 2>/dev/null || true
+    fi
+fi
+exit 0
 HDMI_EOF
     chmod +x /usr/local/bin/reset-hdmi.sh
+}
 
-    if [ -f /etc/lightdm/lightdm.conf ]; then
-        backup_file "/etc/lightdm/lightdm.conf"
-        if ! grep -q "display-setup-script=/usr/local/bin/reset-hdmi.sh" /etc/lightdm/lightdm.conf; then
-            if grep -q "\[Seat:\*\]" /etc/lightdm/lightdm.conf; then
-                silent_run sed -i '/\[Seat:\*\]/a display-setup-script=/usr/local/bin/reset-hdmi.sh' /etc/lightdm/lightdm.conf
-            else
-                echo -e "\n[Seat:*]\ndisplay-setup-script=/usr/local/bin/reset-hdmi.sh" >> /etc/lightdm/lightdm.conf
-            fi
+mod_hdmi_reset() {
+    echo -e "${C_CYAN} === УНИВЕРСАЛЬНЫЙ СБРОС ВИДЕОВЫХОДА HDMI (DRM/EDID + X11) ===${C_RESET}"
+    local h_choice=""
+    if ! smart_menu "Сброс видеовыхода HDMI (для всех систем)" "
+Выберите действие для /sys/class/drm (EDID) и X11 (xrandr):" 16 "$WT_WIDTH" 4 "h_choice"         "1" " Сбросить HDMI прямо сейчас (off -> 2с -> detect + xrandr)"         "2" " Настроить автосброс при старте (systemd + LightDM при наличии)"         "3" " Выполнить сейчас И включить автосброс при старте"         "4" " Отключить автосброс HDMI (удалить systemd-сервис и хук LightDM)"; then
+        return 0
+    fi
+
+    if [ "$h_choice" = "4" ]; then
+        systemctl disable --now bobarev-hdmi-reset.service >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/bobarev-hdmi-reset.service /usr/local/bin/reset-hdmi.sh
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        if [ -f /etc/lightdm/lightdm.conf ]; then
+            sed -i '\|display-setup-script=/usr/local/bin/reset-hdmi.sh|d' /etc/lightdm/lightdm.conf 2>/dev/null || true
         fi
-        echo -e "${C_GREEN} Скрипт автоматического сброса HDMI подключен к дисплейному менеджеру LightDM.${C_RESET}"
-    else
-        echo -e "${C_GREEN} Скрипт /usr/local/bin/reset-hdmi.sh создан. Конфигурация LightDM не найдена.${C_RESET}"
+        echo -e "${C_GREEN} ✔ Автосброс HDMI отключён и удалён.${C_RESET}"
+        return 0
+    fi
+
+    write_universal_hdmi_reset_script
+
+    if [ "$h_choice" = "1" ] || [ "$h_choice" = "3" ]; then
+        echo -e "${C_BLUE} Выполняю программный сброс HDMI (off -> 2s -> detect)...${C_RESET}"
+        /usr/local/bin/reset-hdmi.sh || true
+        shopt -s nullglob
+        local drm_list=(/sys/class/drm/card*-HDMI-A-*/status)
+        shopt -u nullglob
+        if [ "${#drm_list[@]}" -gt 0 ]; then
+            local st
+            for st in "${drm_list[@]}"; do
+                echo -e "   ${C_CYAN}${st}:${C_RESET} $(cat "$st" 2>/dev/null || echo 'unknown')"
+            done
+        else
+            echo -e "${C_YELLOW} ⚠ Интерфейсы /sys/class/drm/card*-HDMI-A-*/status не найдены (возможно, виртуальный VPS без видеовыхода).${C_RESET}"
+        fi
+    fi
+
+    if [ "$h_choice" = "2" ] || [ "$h_choice" = "3" ]; then
+        cat << 'SVC_EOF' > /etc/systemd/system/bobarev-hdmi-reset.service
+[Unit]
+Description=Universal HDMI DRM/EDID Reset
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/reset-hdmi.sh
+
+[Install]
+WantedBy=multi-user.target
+SVC_EOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable bobarev-hdmi-reset.service >/dev/null 2>&1 || true
+        echo -e "${C_GREEN} ✔ Системный автосброс DRM/EDID включён (bobarev-hdmi-reset.service).${C_RESET}"
+
+        if [ -f /etc/lightdm/lightdm.conf ]; then
+            backup_file "/etc/lightdm/lightdm.conf"
+            if ! grep -q "display-setup-script=/usr/local/bin/reset-hdmi.sh" /etc/lightdm/lightdm.conf; then
+                if grep -q "\[Seat:\*\]" /etc/lightdm/lightdm.conf; then
+                    silent_run sed -i '/\[Seat:\*\]/a display-setup-script=/usr/local/bin/reset-hdmi.sh' /etc/lightdm/lightdm.conf
+                else
+                    echo -e "\n[Seat:*]\ndisplay-setup-script=/usr/local/bin/reset-hdmi.sh" >> /etc/lightdm/lightdm.conf
+                fi
+            fi
+            echo -e "${C_GREEN} ✔ Дополнительно подключено к LightDM (X11 xrandr).${C_RESET}"
+        fi
     fi
 }
 

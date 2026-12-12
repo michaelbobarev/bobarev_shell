@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.15 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.16 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.15"
+SCRIPT_VERSION="3.22.16"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -5677,8 +5677,10 @@ switch_cloudflare_cdn_exit_mode_interactive() {
             ;;
     esac
 
-    if [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ]; then
-        render_xray_cloudflare_nginx_mtls_config "${CF_XRAY_LOCAL_PORT:-10000}" "$XRAY_UUID" "${CF_XHTTP_PATH:-/api/v1/stream}" "$target_out" "${CF_TRANSPORT:-xhttp}"
+    if [ "${CASCADE_ROLE:-}" = "universal_cdn_xhttp" ]; then
+        render_xray_universal_cdn_config "${CF_XRAY_LOCAL_PORT:-10000}" "$XRAY_UUID" "${CF_XHTTP_PATH:-/api/v2/feed.json}" "$target_out" "${CF_VLESS_DEC:-none}" "${CF_CDN_DOMAIN:-}" "${CDN_SESS_KEY:-s_id}" "${CDN_SEQ_KEY:-q_id}" "${CDN_PAD_KEY:-p_id}" "${CDN_PAD_HDR:-X-Req-Pad}" "${CDN_COOKIE:-}"
+    elif [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ] || [ "${CASCADE_ROLE:-}" = "cloudflare_tunnel_cloudflared" ]; then
+        render_xray_cloudflare_nginx_mtls_config "${CF_XRAY_LOCAL_PORT:-10000}" "$XRAY_UUID" "${CF_XHTTP_PATH:-/api/v1/stream}" "$target_out" "${CF_TRANSPORT:-xhttp}" "${CF_VLESS_DEC:-none}"
     else
         render_xray_cloudflare_cdn_config "$direct_port" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$cf_dom" "$target_out" "$XRAY_XHTTP_PATH" "$cf_fmode" "$cf_lport" "$CF_ACTIVE_SSL_CERT" "$CF_ACTIVE_SSL_KEY" "$cf_trans"
     fi
@@ -6719,6 +6721,505 @@ EOF
     print_cloudflare_nginx_mtls_links
 }
 
+render_xray_universal_cdn_config() {
+    local x_in_port="${1:-10000}"
+    local x_uuid="$2"
+    local x_path="${3:-/api/v2/feed.json}"
+    local out_m="${4:-direct}"
+    local dec_key="${5:-${CF_VLESS_DEC:-none}}"
+    local cdn_dom="${6:-${CF_CDN_DOMAIN:-}}"
+    local sess_key="${7:-${CDN_SESS_KEY:-s_id}}"
+    local seq_key="${8:-${CDN_SEQ_KEY:-q_id}}"
+    local pad_key="${9:-${CDN_PAD_KEY:-p_id}}"
+    local pad_hdr="${10:-${CDN_PAD_HDR:-X-Req-Pad}}"
+    local cookie_val="${11:-${CDN_COOKIE:-}}"
+    [[ "$x_path" != /* ]] && x_path="/${x_path}"
+    [ -z "$cookie_val" ] && cookie_val=$(openssl rand -hex 12 2>/dev/null || echo "a1b2c3d4e5f6")
+
+    local out_json="" rule_out_tag="direct"
+    if [ "$out_m" = "masque" ]; then
+        if is_usque_tun_active; then
+            out_json='{
+      "tag": "masque-out",
+      "protocol": "freedom",
+      "streamSettings": { "sockopt": { "mark": 520, "domainStrategy": "UseIPv4", "tcpNoDelay": true } }
+    },
+    { "tag": "direct", "protocol": "freedom" },
+    { "tag": "block", "protocol": "blackhole" }'
+        else
+            out_json='{
+      "tag": "masque-out",
+      "protocol": "freedom",
+      "streamSettings": { "sockopt": { "dialerProxy": "usque-raw", "domainStrategy": "UseIPv4", "tcpNoDelay": true } }
+    },
+    {
+      "tag": "usque-raw",
+      "protocol": "socks",
+      "settings": { "servers": [{ "address": "127.0.0.1", "port": 1080 }] }
+    },
+    { "tag": "direct", "protocol": "freedom" },
+    { "tag": "block", "protocol": "blackhole" }'
+        fi
+        rule_out_tag="masque-out"
+    elif [ "$out_m" = "wg0" ]; then
+        out_json='{
+      "tag": "wg0-out",
+      "protocol": "freedom",
+      "streamSettings": { "sockopt": { "interface": "wg0", "domainStrategy": "UseIPv4", "tcpNoDelay": true } }
+    },
+    { "tag": "block", "protocol": "blackhole" }'
+        rule_out_tag="wg0-out"
+    else
+        out_json='{
+      "tag": "direct",
+      "protocol": "freedom",
+      "streamSettings": { "sockopt": { "domainStrategy": "AsIs", "tcpNoDelay": true } }
+    },
+    { "tag": "block", "protocol": "blackhole" }'
+    fi
+
+    mkdir -p /etc/xray
+    python3 - "$x_in_port" "$x_uuid" "$x_path" "$dec_key" "$cdn_dom" "$sess_key" "$seq_key" "$pad_key" "$pad_hdr" "$cookie_val" "$rule_out_tag" "$out_json" << 'PY_XRAY_UCDN'
+import json, sys
+
+x_in_port = int(sys.argv[1])
+x_uuid = sys.argv[2]
+x_path = sys.argv[3]
+dec_key = sys.argv[4]
+cdn_dom = sys.argv[5]
+sess_key = sys.argv[6]
+seq_key = sys.argv[7]
+pad_key = sys.argv[8]
+pad_hdr = sys.argv[9]
+cookie_val = sys.argv[10]
+rule_out_tag = sys.argv[11]
+outbounds = json.loads("[" + sys.argv[12] + "]")
+
+extra_obj = {
+    "mode": "packet-up",
+    "path": x_path,
+    "xmux": {
+        "maxConcurrency": "8-16",
+        "maxConnections": 0
+    },
+    "seqKey": seq_key,
+    "seqPlacement": "query",
+    "sessionKey": sess_key,
+    "sessionPlacement": "query",
+    "sessionIDKey": sess_key,
+    "sessionIDPlacement": "query",
+    "sessionIDLength": "16-32",
+    "sessionIDTable": "Base62",
+    "xPaddingKey": pad_key,
+    "xPaddingHeader": pad_hdr,
+    "xPaddingMethod": "tokenish",
+    "xPaddingPlacement": "header",
+    "xPaddingBytes": "50-150",
+    "xPaddingObfsMode": True,
+    "uplinkHTTPMethod": "POST",
+    "uplinkDataPlacement": "body",
+    "downloadHTTPMethod": "GET",
+    "noSSEHeader": True,
+    "noGRPCHeader": True,
+    "scMaxBufferedPosts": 100,
+    "scMaxEachPostBytes": 3000000,
+    "scMinPostsIntervalMs": "5-10",
+    "serverMaxHeaderBytes": 32768,
+    "headers": {
+        "Origin": f"https://{cdn_dom}" if cdn_dom else "https://example.com",
+        "Referer": f"https://{cdn_dom}/" if cdn_dom else "https://example.com/",
+        "User-Agent": "Mozilla/5.0",
+        "Cookie": f"session_id={cookie_val}"
+    }
+}
+
+cfg = {
+    "log": {"loglevel": "warning"},
+    "inbounds": [
+        {
+            "tag": "xhttp-cdn-in",
+            "listen": "127.0.0.1",
+            "port": x_in_port,
+            "protocol": "vless",
+            "settings": {
+                "clients": [{"id": x_uuid}],
+                "decryption": dec_key
+            },
+            "streamSettings": {
+                "network": "xhttp",
+                "security": "none",
+                "xhttpSettings": {
+                    "mode": "packet-up",
+                    "path": x_path,
+                    "noSSEHeader": True,
+                    "noGRPCHeader": True,
+                    "scMaxBufferedPosts": 100,
+                    "scMaxEachPostBytes": 3000000,
+                    "scMaxConcurrentPosts": 10,
+                    "scMinPostsIntervalMs": 5,
+                    "serverMaxHeaderBytes": 32768,
+                    "extra": extra_obj
+                }
+            },
+            "sniffing": {
+                "enabled": True,
+                "destOverride": ["http", "tls", "quic"],
+                "routeOnly": True
+            }
+        }
+    ],
+    "outbounds": outbounds,
+    "routing": {
+        "domainStrategy": "AsIs",
+        "rules": [
+            {"type": "field", "protocol": ["bittorrent"], "outboundTag": "block"},
+            {"type": "field", "inboundTag": ["xhttp-cdn-in"], "outboundTag": rule_out_tag}
+        ]
+    }
+}
+
+with open("/etc/xray/config.json", "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+PY_XRAY_UCDN
+    chmod 600 /etc/xray/config.json
+}
+
+print_universal_cdn_links() {
+    load_global_vless_credentials || true
+    if [ -f /etc/default/bobarev-cascade ]; then
+        # shellcheck disable=SC1091
+        source /etc/default/bobarev-cascade
+    fi
+    local cf_dom="${CF_CDN_DOMAIN:-}"
+    local x_uuid="${XRAY_UUID:-}"
+    local x_path="${CF_XHTTP_PATH:-/api/v2/feed.json}"
+    local x_enc="${CF_VLESS_ENC:-none}"
+    local sess_key="${CDN_SESS_KEY:-s_id}"
+    local seq_key="${CDN_SEQ_KEY:-q_id}"
+    local pad_key="${CDN_PAD_KEY:-p_id}"
+    local pad_hdr="${CDN_PAD_HDR:-X-Req-Pad}"
+    local cookie_val="${CDN_COOKIE:-}"
+    local hname
+    hname=$(hostname -s 2>/dev/null || echo "VPS")
+
+    if [ -z "$cf_dom" ] || [ -z "$x_uuid" ]; then
+        echo -e "${C_YELLOW} Универсальный CDN ещё не настроен (запустите пункт 8).${C_RESET}"
+        return 0
+    fi
+
+    local edge_ips=()
+    if command -v dig >/dev/null 2>&1; then
+        while IFS= read -r ip_line; do
+            [[ "$ip_line" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && edge_ips+=("$ip_line")
+        done < <(dig +short A "$cf_dom" 2>/dev/null || true)
+    fi
+    if [ "${#edge_ips[@]}" -eq 0 ]; then
+        while IFS= read -r ip_line; do
+            [[ "$ip_line" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && edge_ips+=("$ip_line")
+        done < <(getent ahostsv4 "$cf_dom" 2>/dev/null | awk '{print $1}' | sort -u || true)
+    fi
+
+    local extra_encoded enc_path enc_q
+    enc_path=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$x_path")
+    enc_q=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe='._-~'))" "$x_enc")
+    extra_encoded=$(python3 - "$x_path" "$cf_dom" "$sess_key" "$seq_key" "$pad_key" "$pad_hdr" "$cookie_val" << 'PY_EXTRA'
+import json, sys, urllib.parse
+x_path, cf_dom, sess_key, seq_key, pad_key, pad_hdr, cookie_val = sys.argv[1:8]
+extra = {
+    "mode": "packet-up",
+    "path": x_path,
+    "xmux": {"maxConcurrency": "8-16", "maxConnections": 0},
+    "seqKey": seq_key,
+    "seqPlacement": "query",
+    "sessionKey": sess_key,
+    "sessionPlacement": "query",
+    "sessionIDKey": sess_key,
+    "sessionIDPlacement": "query",
+    "sessionIDLength": "16-32",
+    "sessionIDTable": "Base62",
+    "xPaddingKey": pad_key,
+    "xPaddingHeader": pad_hdr,
+    "xPaddingMethod": "tokenish",
+    "xPaddingPlacement": "header",
+    "xPaddingBytes": "50-150",
+    "xPaddingObfsMode": True,
+    "uplinkHTTPMethod": "POST",
+    "uplinkDataPlacement": "body",
+    "downloadHTTPMethod": "GET",
+    "noSSEHeader": True,
+    "noGRPCHeader": True,
+    "scMaxBufferedPosts": 100,
+    "scMaxEachPostBytes": 3000000,
+    "scMinPostsIntervalMs": "5-10",
+    "serverMaxHeaderBytes": 32768,
+    "headers": {
+        "Origin": f"https://{cf_dom}",
+        "Referer": f"https://{cf_dom}/",
+        "User-Agent": "Mozilla/5.0",
+        "Cookie": f"session_id={cookie_val}"
+    }
+}
+print(urllib.parse.quote(json.dumps(extra, separators=(",", ":")), safe=""))
+PY_EXTRA
+)
+
+    local link_dom="vless://${x_uuid}@${cf_dom}:443?type=xhttp&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=firefox&alpn=h2&sni=${cf_dom}&extra=${extra_encoded}#${hname}-CDN-XHTTP"
+
+    echo -e "\n${C_CYAN} === УНИВЕРСАЛЬНЫЙ CDN (TurboFlare / Selectel / Timeweb / VK Cloud + XHTTP Obfs) ===${C_RESET}"
+    echo -e " Домен: ${C_BOLD}${C_GREEN}${cf_dom}:443${C_RESET} | Внутренний Xray: 127.0.0.1:${CF_XRAY_LOCAL_PORT:-10000} | Path: ${x_path}"
+    echo -e " Параметры обфускации: sessionKey=${sess_key} | seqKey=${seq_key} | Header=${pad_hdr}"
+    echo -e "\n ${C_GREEN}1) Основная ссылка через домен CDN (Xray 26.x / Happ / v2rayNG / Incy):${C_RESET}"
+    echo -e " ${C_BOLD}${C_GREEN}${link_dom}${C_RESET}"
+
+    if [ "${#edge_ips[@]}" -gt 0 ]; then
+        echo -e "\n ${C_YELLOW}2) Ссылки с жёстким Edge-IP (для проверки под белыми списками — выберите лучший IP):${C_RESET}"
+        local eip
+        for eip in "${edge_ips[@]:0:3}"; do
+            local link_eip="vless://${x_uuid}@${eip}:443?type=xhttp&encryption=${enc_q}&path=${enc_path}&host=${cf_dom}&mode=packet-up&security=tls&fp=firefox&alpn=h2&sni=${cf_dom}&extra=${extra_encoded}#${hname}-CDN-${eip}"
+            echo -e "   • Edge ${eip}: ${C_BOLD}${C_YELLOW}${link_eip}${C_RESET}"
+        done
+    else
+        echo -e "\n ${C_YELLOW}2) Edge-IP пока не определились через DNS (проверьте позже: dig +short ${cf_dom}).${C_RESET}"
+    fi
+
+    echo -e "\n${C_CYAN} Чек-лист панели TurboFlare / российского CDN:${C_RESET}"
+    echo -e "  • Адрес источника (Origin): <IP_VPS>:443 (именно IP и :443, не домен!)"
+    echo -e "  • Использовать HTTPS при запросе к источникам: ВКЛ"
+    echo -e "  • Обслуживать устаревший кэш при недоступности: ВЫКЛ"
+    echo -e "  • Кешировать с учётом query string: ВКЛ (обязательно!)"
+    echo -e "  • Кешировать с учётом cookies: ВЫКЛ"
+    echo -e "\n${C_CYAN} Проверка цепочки после перевода DNS:${C_RESET}"
+    echo -e "  • Корень (200 заглушка): curl -skI \"https://${cf_dom}/\" | head -10"
+    echo -e "  • Xray (400/404 + ${pad_hdr}): curl -skI \"https://${cf_dom}${x_path}?${sess_key}=test\" | head -10\n"
+}
+
+setup_universal_cdn_xhttp_wizard() {
+    echo -e "${C_CYAN} === УНИВЕРСАЛЬНЫЙ CDN (TURBOFLARE / SELECTEL / TIMEWEB) + XHTTP OBFS ===${C_RESET}\n"
+    ensure_xray_installed || return 1
+    apt-get update -qq >/dev/null 2>&1 || true
+    apt-get install -y -qq nginx curl python3 ufw dnsutils >/dev/null 2>&1 || true
+
+    local cf_dom="" x_in_port="10000"
+    local cur_dom=""
+    [ -f /etc/default/bobarev-cascade ] && cur_dom=$(awk -F= '$1=="CF_CDN_DOMAIN"{gsub(/["\047[:space:]]/,"",$2);print $2;exit}' /etc/default/bobarev-cascade 2>/dev/null || true)
+    prompt_default "1/4. Ваш домен (для TurboFlare нужен корневой домен, не .ru, например site.space):" "${cur_dom}" cf_dom
+    if [ "$MODULE_CANCELED" = true ] || [ -z "$cf_dom" ]; then return 0; fi
+    cf_dom=$(printf '%s' "$cf_dom" | tr -d '[:space:]')
+
+    local rnd_p rnd_s rnd_q rnd_pad rnd_hdr rnd_ck
+    rnd_p=$(openssl rand -hex 3 2>/dev/null || echo "a7f2c1")
+    rnd_s=$(openssl rand -hex 2 2>/dev/null || echo "91")
+    rnd_q=$(openssl rand -hex 2 2>/dev/null || echo "4b")
+    rnd_pad=$(openssl rand -hex 2 2>/dev/null || echo "8e")
+    rnd_hdr="X-Req-$(openssl rand -hex 2 2>/dev/null || echo "7a")"
+    rnd_ck=$(openssl rand -hex 12 2>/dev/null || echo "a1b2c3d4e5f6")
+
+    local x_path="/api/v2/feed-${rnd_p}.json"
+    prompt_default "2/4. Уникальный Path (имитация JSON/API, не дефолтный):" "$x_path" x_path
+    [ "$MODULE_CANCELED" = true ] && return 0
+    [ -z "$x_path" ] && x_path="/api/v2/feed-${rnd_p}.json"
+    [[ "$x_path" != /* ]] && x_path="/${x_path}"
+
+    prompt_default "3/4. Локальный порт Xray (127.0.0.1):" "10000" x_in_port
+    [ "$MODULE_CANCELED" = true ] && return 0
+    [ -z "$x_in_port" ] && x_in_port="10000"
+
+    local sess_key="s_${rnd_s}" seq_key="q_${rnd_q}" pad_key="p_${rnd_pad}"
+
+    audit_and_clean_stale_tunnel_processes "Universal CDN (Nginx -> Xray 127.0.0.1:${x_in_port})" "/etc/xray/config\\.json|/usr/local/bin/usque" || return 0
+    ensure_or_init_global_vless_inbound_interactive "Универсальный CDN (XHTTP Obfs)" || return 1
+    load_global_vless_credentials || true
+
+    local out_m="direct" out_choice=""
+    if smart_menu "4/4. Выбор выхода в интернет с этого VPS" "Как выпускать трафик после Xray?" 17 "$WT_WIDTH" 4 "out_choice" \
+        "1" " Чистый IP самого VPS (Direct)" \
+        "2" " Через Cloudflare MASQUE L3 (usque0 TUN)" \
+        "3" " Через Cloudflare MASQUE L4 (Usque 127.0.0.1:1080 SOCKS5)" \
+        "4" " Через WireGuard (wg0)"; then
+        case "$out_choice" in
+            1)
+                if is_usque_tun_active; then
+                    disable_usque_nativetun_gateway
+                fi
+                silent_run systemctl stop usque.service 2>/dev/null || true
+                silent_run systemctl disable usque.service 2>/dev/null || true
+                out_m="direct"
+                ;;
+            2)
+                silent_run systemctl stop usque.service 2>/dev/null || true
+                silent_run systemctl disable usque.service 2>/dev/null || true
+                setup_usque_nativetun_gateway || return 1
+                out_m="masque"
+                ;;
+            3)
+                if is_usque_tun_active; then
+                    disable_usque_nativetun_gateway
+                fi
+                if install_and_setup_usque "l4-socks" "false"; then
+                    out_m="masque"
+                fi
+                ;;
+            4)
+                if is_usque_tun_active; then
+                    disable_usque_nativetun_gateway
+                fi
+                if setup_hybrid_wg_routing; then
+                    out_m="wg0"
+                fi
+                ;;
+        esac
+    fi
+
+    # TLS-сертификат для связки CDN <-> Origin (без mTLS, подходит для TurboFlare/Timeweb/Selectel)
+    mkdir -p /etc/ssl/cdn
+    local tls_choice=""
+    if smart_menu "TLS-сертификат на Origin (:443)" "Какой сертификат установить в Nginx для связи с CDN?" 14 "$WT_WIDTH" 2 "tls_choice" \
+        "1" " Самоподписанный на 10 лет (рекомендуется для TurboFlare — не протухает)" \
+        "2" " Свой сертификат / Let's Encrypt"; then
+        if [ "$tls_choice" = "2" ]; then
+            ensure_cloudflare_tls_cert "$cf_dom" "true" || true
+            if [ -s "${CF_ACTIVE_SSL_CERT:-}" ] && [ -s "${CF_ACTIVE_SSL_KEY:-}" ]; then
+                cp -f "$CF_ACTIVE_SSL_CERT" /etc/ssl/cdn/origin.crt
+                cp -f "$CF_ACTIVE_SSL_KEY" /etc/ssl/cdn/origin.key
+                chmod 600 /etc/ssl/cdn/origin.key
+            fi
+        fi
+    fi
+    if [ ! -s /etc/ssl/cdn/origin.crt ] || [ ! -s /etc/ssl/cdn/origin.key ]; then
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+            -keyout /etc/ssl/cdn/origin.key \
+            -out /etc/ssl/cdn/origin.crt \
+            -subj "/CN=${cf_dom}" >/dev/null 2>&1 || return 1
+        chmod 600 /etc/ssl/cdn/origin.key
+        echo -e "${C_GREEN} ✔ Сгенерирован самоподписанный TLS-сертификат на 10 лет для ${cf_dom}.${C_RESET}"
+    fi
+
+    # Заглушка (рандомная HTML5-тема)
+    mkdir -p /var/www/decoy
+    if [ ! -s /var/www/decoy/index.html ] || prompt_yn "Сгенерировать свежий сайт-заглушку в /var/www/decoy?" "true"; then
+        generate_random_selfsteal_html "/var/www/decoy"
+    fi
+    chown -R www-data:www-data /var/www/decoy 2>/dev/null || true
+    chmod -R 755 /var/www/decoy
+
+    # Останавливаем cloudflared, если ранее был включён Tunnel
+    silent_run systemctl stop bobarev-cloudflared.service 2>/dev/null || true
+    silent_run systemctl disable bobarev-cloudflared.service 2>/dev/null || true
+
+    rm -f /etc/nginx/bobarev-cf-stream.conf /etc/nginx/conf.d/bobarev-cf-ws.conf /etc/nginx/conf.d/xray-selfsteal.conf /etc/nginx/sites-enabled/default
+    sed -i '/bobarev-cf-stream\.conf/d' /etc/nginx/nginx.conf 2>/dev/null || true
+    local ngx_ver h2_param=" http2" h2_dir=""
+    ngx_ver=$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9][0-9.]*\).*|\1|p')
+    if [ -n "$ngx_ver" ] && [ "$(printf '%s\n1.25.1\n' "$ngx_ver" | sort -V | head -n 1)" = "1.25.1" ]; then
+        h2_param=""
+        h2_dir=$'\n    http2 on;'
+    fi
+
+    cat << NGINX_UCDN > /etc/nginx/sites-available/cf-decoy
+server {
+    listen 80;
+    listen [::]:80;
+    listen 443 ssl${h2_param};
+    listen [::]:443 ssl${h2_param};${h2_dir}
+    server_name ${cf_dom} _;
+    server_tokens off;
+
+    ssl_certificate /etc/ssl/cdn/origin.crt;
+    ssl_certificate_key /etc/ssl/cdn/origin.key;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_tickets off;
+
+    add_header Cache-Control "no-store,no-cache,must-revalidate" always;
+    add_header Surrogate-Control "no-store" always;
+    add_header Pragma "no-cache" always;
+
+    root /var/www/decoy;
+    index index.html;
+
+    location / {
+        try_files \$uri \$uri/ /index.html;
+    }
+
+    location ^~ ${x_path} {
+        if (\$arg_${sess_key} = "") {
+            return 404;
+        }
+        proxy_pass http://127.0.0.1:${x_in_port};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+
+        proxy_buffering off;
+        proxy_request_buffering off;
+        gzip off;
+        client_max_body_size 0;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+NGINX_UCDN
+    ln -sf /etc/nginx/sites-available/cf-decoy /etc/nginx/sites-enabled/cf-decoy
+
+    local cf_dec="none" cf_enc="none" cf_enc_algo="none"
+    if prompt_yn "Включить постквантовое шифрование PQC VLESS (ML-KEM-768) поверх CDN? (рекомендуется для Xray 26.x / Happ)" "true"; then
+        local cf_pqc_res
+        cf_pqc_res=$(generate_vless_pqc_keys)
+        IFS='|' read -r cf_enc_algo cf_dec cf_enc <<< "$cf_pqc_res"
+        if [ -z "$cf_dec" ] || [ -z "$cf_enc" ]; then
+            cf_dec="none"
+            cf_enc="none"
+            cf_enc_algo="none"
+        else
+            echo -e "${C_GREEN} ✔ Включён PQC VLESS Encryption (${cf_enc_algo}).${C_RESET}"
+        fi
+    fi
+
+    render_xray_universal_cdn_config "$x_in_port" "$XRAY_UUID" "$x_path" "$out_m" "$cf_dec" "$cf_dom" "$sess_key" "$seq_key" "$pad_key" "$pad_hdr" "$rnd_ck"
+    if ! $XRAY_BIN run -test -c /etc/xray/config.json; then
+        echo -e "${C_RED} ✘ Ошибка проверки /etc/xray/config.json.${C_RESET}"
+        return 1
+    fi
+    write_xray_service
+    safe_restart_systemd_service bobarev-xray.service
+
+    if ! nginx -t || ! systemctl enable --now nginx || ! systemctl restart nginx; then
+        echo -e "${C_RED} ✘ Ошибка запуска nginx. Проверьте /etc/nginx/sites-available/cf-decoy.${C_RESET}"
+        return 1
+    fi
+
+    if command -v ufw >/dev/null 2>&1; then
+        ufw allow 80/tcp >/dev/null 2>&1 || true
+        ufw allow 443/tcp >/dev/null 2>&1 || true
+        echo -e "${C_GREEN} ✔ Порты 80/tcp и 443/tcp открыты в UFW для приёма трафика от CDN.${C_RESET}"
+    fi
+
+    cat << EOF > /etc/default/bobarev-cascade
+CASCADE_ROLE="universal_cdn_xhttp"
+CF_CDN_DOMAIN="${cf_dom}"
+CF_LISTEN_PORT="443"
+CF_XRAY_LOCAL_PORT="${x_in_port}"
+CF_TRANSPORT="xhttp"
+CF_XHTTP_PATH="${x_path}"
+CF_VLESS_DEC="${cf_dec}"
+CF_VLESS_ENC="${cf_enc}"
+CF_VLESS_ALGO="${cf_enc_algo}"
+VLESS_OUT_MODE="${out_m}"
+CDN_SESS_KEY="${sess_key}"
+CDN_SEQ_KEY="${seq_key}"
+CDN_PAD_KEY="${pad_key}"
+CDN_PAD_HDR="${pad_hdr}"
+CDN_COOKIE="${rnd_ck}"
+EOF
+    chmod 600 /etc/default/bobarev-cascade
+
+    print_universal_cdn_links
+}
+
 manage_cloudflare_cdn_vless_menu() {
     while true; do
         MODULE_CANCELED=false
@@ -6734,7 +7235,9 @@ manage_cloudflare_cdn_vless_menu() {
             cur_cport="${CF_LISTEN_PORT:-443}"
             cur_ctrans="${CF_TRANSPORT:-ws}"
         fi
-        if systemctl is-active --quiet bobarev-xray.service 2>/dev/null && [ "${CASCADE_ROLE:-}" = "cloudflare_tunnel_cloudflared" ] && [ -n "$cur_dom" ]; then
+        if systemctl is-active --quiet bobarev-xray.service 2>/dev/null && [ "${CASCADE_ROLE:-}" = "universal_cdn_xhttp" ] && [ -n "$cur_dom" ]; then
+            cf_state="Активен (Универсальный CDN): ${cur_dom}:443 -> 127.0.0.1:${CF_XRAY_LOCAL_PORT:-10000} [XHTTP Obfs | Выход: ${cur_out}]"
+        elif systemctl is-active --quiet bobarev-xray.service 2>/dev/null && [ "${CASCADE_ROLE:-}" = "cloudflare_tunnel_cloudflared" ] && [ -n "$cur_dom" ]; then
             cf_state="Активен (Cloudflare Tunnel): ${cur_dom} -> 127.0.0.1:${CF_XRAY_LOCAL_PORT:-10000} [${cur_ctrans^^} | Выход: ${cur_out}]"
         elif systemctl is-active --quiet bobarev-xray.service 2>/dev/null && [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ] && [ -n "$cur_dom" ]; then
             cf_state="Активен (Nginx+mTLS): ${cur_dom}:443 -> 127.0.0.1:${CF_XRAY_LOCAL_PORT:-10000} [Выход: ${cur_out}]"
@@ -6745,15 +7248,16 @@ manage_cloudflare_cdn_vless_menu() {
         local cf_choice=""
         if ! smart_menu "Зарубежный VPS за Cloudflare CDN: Nginx (mTLS) -> Xray XHTTP/WS (Меню 2 -> 5)" "
 Статус: ${cf_state}
-Защита VPS за Cloudflare (Origin CA + mTLS / Cloudflare Tunnel + UFW):" 23 "$WT_WIDTH" 9 "cf_choice" \
+Защита VPS за Cloudflare / российским CDN (Origin CA / Tunnel / TurboFlare):" 24 "$WT_WIDTH" 10 "cf_choice" \
             "1" " Настроить VLESS (XHTTP / WS) за Cloudflare (Nginx mTLS + Заглушка + UFW)" \
             "2" " Выбрать выход в интернет: Чистый IP VPS / Cloudflare MASQUE / WireGuard" \
             "3" " Выбрать чистый Anycast IP Cloudflare для обхода фильтрации домена" \
             "4" " Настроить / вставить TLS-сертификат (Cloudflare Origin CA / Let's Encrypt)" \
             "5" " Управление глобальными ключами VLESS и Path" \
-            "6" " Показать ссылки и шпаргалку настроек Cloudflare Dashboard" \
+            "6" " Показать ссылки и шпаргалку настроек CDN Dashboard" \
             "7" " Cloudflare Tunnel (cloudflared) — 0 открытых портов + ML-KEM-768" \
-            "8" " Остановить и отключить режим Cloudflare CDN" \
+            "8" " Универсальный CDN (TurboFlare / Selectel / Timeweb — XHTTP Obfs)" \
+            "9" " Остановить и отключить режим CDN" \
             "0" " Вернуться в главное меню" || [ "$cf_choice" = "0" ]; then
             break
         fi
@@ -6798,7 +7302,9 @@ manage_cloudflare_cdn_vless_menu() {
                 manage_vless_users_menu
                 ;;
             6)
-                if [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ] || [ "${CASCADE_ROLE:-}" = "cloudflare_tunnel_cloudflared" ]; then
+                if [ "${CASCADE_ROLE:-}" = "universal_cdn_xhttp" ]; then
+                    print_universal_cdn_links
+                elif [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ] || [ "${CASCADE_ROLE:-}" = "cloudflare_tunnel_cloudflared" ]; then
                     print_cloudflare_nginx_mtls_links
                 else
                     print_cloudflare_cdn_vless_links
@@ -6810,6 +7316,10 @@ manage_cloudflare_cdn_vless_menu() {
                 pause_enter
                 ;;
             8)
+                setup_universal_cdn_xhttp_wizard || true
+                pause_enter
+                ;;
+            9)
                 if prompt_yn "Остановить и отключить режим VLESS за Cloudflare CDN (bobarev-xray, cloudflared, usque, nginx)?" "false"; then
                     rm -f /etc/nginx/sites-enabled/cf-decoy /etc/nginx/sites-available/cf-decoy
                     systemctl reload nginx 2>/dev/null || true

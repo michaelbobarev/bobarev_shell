@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.11 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.13 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.11"
+SCRIPT_VERSION="3.22.13"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -1079,7 +1079,18 @@ apply_global_vless_to_active_xray() {
         render_xray_server_config "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$XRAY_SNI" "hysteria_local" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST"
     elif [ "${CASCADE_ROLE:-}" = "ru_ygg_entry" ] && [ -n "${S2_YGG_IPV6:-}" ] && [ -n "${S2_YGG_ENC_KEY:-}" ]; then
         render_xray_ygg_entry_config "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST" "$S2_YGG_IPV6" "${S2_YGG_XRAY_PORT:-10444}" "$S2_YGG_ENC_KEY" "${YGG_DIRECT_200:-true}" "/bbrv-stream" "${S2_YGG_UUID:-$XRAY_UUID}"
-    elif [ "${CASCADE_ROLE:-}" = "ru_entry" ]; then
+    elif [ "${CASCADE_ROLE:-}" = "ru_entry" ] || [ "${CASCADE_ROLE:-}" = "foreign_warp_exit" ]; then
+    if command -v tailscale >/dev/null 2>&1; then
+        for _ts_w in $(seq 1 30); do
+            if ip link show tailscale0 >/dev/null 2>&1 && tailscale status --json 2>/dev/null | grep -q '"BackendState"[[:space:]]*:[[:space:]]*"Running"'; then
+                break
+            fi
+            sleep 2
+        done
+    fi
+fi
+
+if [ "${CASCADE_ROLE:-}" = "ru_entry" ]; then
         render_xray_server_config "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$XRAY_SNI" "tailscale_exit" "$XRAY_XHTTP_PATH" "$XRAY_REALITY_DEST"
     elif [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ]; then
         render_xray_cloudflare_nginx_mtls_config "${CF_XRAY_LOCAL_PORT:-10000}" "$XRAY_UUID" "${CF_XHTTP_PATH:-${XRAY_XHTTP_PATH:-/api/v1/stream}}" "${VLESS_OUT_MODE:-direct}" "${CF_TRANSPORT:-xhttp}"
@@ -1768,7 +1779,29 @@ NFT_IP6_EOF
     while ip -6 route del default dev tailscale0 table 52 proto boot 2>/dev/null; do :; done
     while ip -6 route del default dev tailscale0 table 52 metric 1024 2>/dev/null; do :; done
     if [ -n "${EXIT_TS_IP:-}" ] && command -v tailscale &>/dev/null; then
-        if ! ts_err=$(tailscale set --advertise-exit-node=false --exit-node="$EXIT_TS_IP" --exit-node-allow-lan-access=true --accept-routes=true --accept-dns=false 2>&1); then echo "⚠ tailscale set: $ts_err" >&2; fi
+        ip link set dev tailscale0 mtu 1280 txqueuelen 10000 2>/dev/null || true
+        if command -v tc &>/dev/null; then
+            tc qdisc replace dev tailscale0 root fq_codel 2>/dev/null || true
+        fi
+        if command -v ethtool &>/dev/null; then
+            ethtool -K tailscale0 tso off gso off gro off 2>/dev/null || true
+        fi
+        _ts_ok=0
+        for _ts_try in 1 2 3 4 5 6; do
+            if ts_err=$(tailscale set --advertise-exit-node=false --exit-node="$EXIT_TS_IP" --exit-node-allow-lan-access=true --accept-routes=true --accept-dns=false 2>&1); then
+                sleep 1
+                if ip route show table 52 2>/dev/null | grep -q "dev tailscale0" || tailscale status --json 2>/dev/null | grep -q '"ExitNodeStatus"'; then
+                    _ts_ok=1
+                    break
+                fi
+            else
+                echo "⚠ tailscale set (попытка ${_ts_try}): $ts_err" >&2
+            fi
+            sleep 3
+        done
+        if [ "$_ts_ok" -eq 0 ]; then
+            echo "⚠ Не удалось подтвердить exit-node ${EXIT_TS_IP} после 6 попыток" >&2
+        fi
     fi
     ip tcp_metrics flush all 2>/dev/null || true
 elif [ "${CASCADE_ROLE:-}" = "foreign_warp_exit" ]; then
@@ -1829,11 +1862,15 @@ Wants=network-online.target tailscaled.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=120
 ExecStart=/usr/local/bin/bobarev-cascade-ru.sh
 
 [Install]
 WantedBy=multi-user.target
 RU_SVC_EOF
+    if systemctl is-enabled --quiet bobarev-tailscale-exit-restore.service 2>/dev/null || [ -f /etc/systemd/system/bobarev-tailscale-exit-restore.service ]; then
+        silent_run systemctl disable --now bobarev-tailscale-exit-restore.service 2>/dev/null || true
+    fi
     silent_run systemctl daemon-reload
     silent_run systemctl enable --now bobarev-cascade-ru.service
 }
@@ -5350,7 +5387,7 @@ static_ips = [
 ]
 
 fallback_cidrs = [
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.1100.0/22", "103.31.4.0/22",
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.1300.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"
@@ -11249,6 +11286,13 @@ ts43_install_exit_restore() {
  cat > /usr/local/sbin/bobarev-tailscale-exit-restore <<'TS42_RESTORE'
 #!/bin/bash
 set -euo pipefail
+if [ -r /etc/default/bobarev-cascade ]; then
+    # shellcheck disable=SC1091
+    source /etc/default/bobarev-cascade || true
+    if [ "${CASCADE_ROLE:-}" = "ru_entry" ] && [ -n "${EXIT_TS_IP:-}" ]; then
+        exit 0
+    fi
+fi
 [[ -r /etc/bobarev-tailscale/exit-node ]] || exit 0
 read -r node < /etc/bobarev-tailscale/exit-node
 [[ "$node" =~ ^[A-Za-z0-9][A-Za-z0-9.:-]*$ ]] || exit 1
@@ -11272,8 +11316,7 @@ for i in {1..30}; do
  fi
  sleep 2
 done
-echo 'Удалённый exit-node недоступен после перезагрузки — автоматический возврат на прямой WAN для сохранения связности.' >&2
-tailscale set --exit-node= 2>/dev/null || true
+echo "Предупреждение: exit-node ${node} пока не отвечает по ICMP, но оставлен в приоритете (не сбрасывается)." >&2
 exit 0
 TS42_RESTORE
  chmod 700 /usr/local/sbin/bobarev-tailscale-exit-restore || return 1

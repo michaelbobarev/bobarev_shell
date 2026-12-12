@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.14 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.15 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.14"
+SCRIPT_VERSION="3.22.15"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -6130,7 +6130,16 @@ render_xray_cloudflare_nginx_mtls_config() {
     fi
     local out_json="" rule_out_tag="direct"
     if [ "$out_m" = "masque" ]; then
-        out_json='{
+        if is_usque_tun_active; then
+            out_json='{
+      "tag": "masque-out",
+      "protocol": "freedom",
+      "streamSettings": { "sockopt": { "mark": 520, "domainStrategy": "UseIPv4", "tcpNoDelay": true } }
+    },
+    { "tag": "direct", "protocol": "freedom" },
+    { "tag": "block", "protocol": "blackhole" }'
+        else
+            out_json='{
       "tag": "masque-out",
       "protocol": "freedom",
       "streamSettings": { "sockopt": { "dialerProxy": "usque-raw", "domainStrategy": "UseIPv4", "tcpNoDelay": true } }
@@ -6142,6 +6151,7 @@ render_xray_cloudflare_nginx_mtls_config() {
     },
     { "tag": "direct", "protocol": "freedom" },
     { "tag": "block", "protocol": "blackhole" }'
+        fi
         rule_out_tag="masque-out"
     elif [ "$out_m" = "wg0" ]; then
         out_json='{
@@ -6237,19 +6247,30 @@ print_cloudflare_nginx_mtls_links() {
         note_label="alpn=h2, mode=packet-up + TLS Fragment"
     fi
 
-    echo -e "\n${C_CYAN} === CLOUDFLARE CDN (NGINX + mTLS + ${trans_label}) ===${C_RESET}"
+    if [ "${CASCADE_ROLE:-}" = "cloudflare_tunnel_cloudflared" ]; then
+        echo -e "\n${C_CYAN} === CLOUDFLARE TUNNEL (CLOUDFLARED + ${trans_label}) ===${C_RESET}"
+    else
+        echo -e "\n${C_CYAN} === CLOUDFLARE CDN (NGINX + mTLS + ${trans_label}) ===${C_RESET}"
+    fi
     echo -e " Домен: ${C_BOLD}${C_GREEN}${cf_dom}:443${C_RESET} | Внутренний Xray: 127.0.0.1:${CF_XRAY_LOCAL_PORT:-10000} | Path: ${x_path}"
     echo -e "\n ${C_GREEN}1) Основная ссылка через домен Cloudflare (${note_label}):${C_RESET}"
     echo -e " ${C_BOLD}${C_GREEN}${link_dom}${C_RESET}"
     echo -e "\n ${C_YELLOW}2) Резервная ссылка через чистый Anycast IP Cloudflare (${cf_clean}:443):${C_RESET}"
     echo -e " ${C_BOLD}${C_YELLOW}${link_clean}${C_RESET}"
-    echo -e "\n${C_CYAN} Чек-лист панели Cloudflare Dashboard:${C_RESET}"
-    echo -e "  • DNS: A-запись -> IP_VPS, Proxy status = Proxied (оранжевое облако)"
-    echo -e "  • SSL/TLS -> Overview: Full (strict)"
-    echo -e "  • SSL/TLS -> Origin Server: Origin CA (15 years) + Authenticated Origin Pulls: ON"
-    echo -e "  • Network: HTTP/2 to Origin = ON, gRPC = ON"
-    echo -e "  • Caching -> Cache Rules: Hostname equals ${cf_dom} -> Bypass cache"
-    echo -e "  • Проверка лога на сервере: tail -f /var/log/nginx/access.log\n"
+    if [ "${CASCADE_ROLE:-}" = "cloudflare_tunnel_cloudflared" ]; then
+        echo -e "\n${C_CYAN} Чек-лист Cloudflare Zero Trust:${C_RESET}"
+        echo -e "  • Published application routes: ${cf_dom} -> HTTP -> 127.0.0.1:${CF_XRAY_LOCAL_PORT:-10000}"
+        echo -e "  • Network: WebSockets = ON, gRPC = ON"
+        echo -e "  • Логи туннеля и Xray: journalctl -u bobarev-cloudflared -u bobarev-xray -n 30 --no-pager\n"
+    else
+        echo -e "\n${C_CYAN} Чек-лист панели Cloudflare Dashboard:${C_RESET}"
+        echo -e "  • DNS: A-запись -> IP_VPS, Proxy status = Proxied (оранжевое облако)"
+        echo -e "  • SSL/TLS -> Overview: Full (strict)"
+        echo -e "  • SSL/TLS -> Origin Server: Origin CA (15 years) + Authenticated Origin Pulls: ON"
+        echo -e "  • Network: HTTP/2 to Origin = ON, gRPC = ON"
+        echo -e "  • Caching -> Cache Rules: Hostname equals ${cf_dom} -> Bypass cache"
+        echo -e "  • Проверка лога на сервере: tail -f /var/log/nginx/access.log\n"
+    fi
 }
 
 setup_cloudflare_cdn_nginx_mtls_wizard() {
@@ -6591,12 +6612,24 @@ setup_cloudflare_tunnel_cloudflared_wizard() {
         return 0
     fi
     case "$out_choice" in
-        1) out_m="direct" ;;
+        1)
+            if is_usque_tun_active; then
+                disable_usque_nativetun_gateway
+            fi
+            silent_run systemctl stop usque.service 2>/dev/null || true
+            silent_run systemctl disable usque.service 2>/dev/null || true
+            out_m="direct"
+            ;;
         2)
+            silent_run systemctl stop usque.service 2>/dev/null || true
+            silent_run systemctl disable usque.service 2>/dev/null || true
             setup_usque_nativetun_gateway || return 1
             out_m="masque"
             ;;
         3)
+            if is_usque_tun_active; then
+                disable_usque_nativetun_gateway
+            fi
             install_and_setup_usque "l4-socks" "false" || return 1
             out_m="masque"
             ;;

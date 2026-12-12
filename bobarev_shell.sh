@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.13 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.14 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.13"
+SCRIPT_VERSION="3.22.14"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -5387,7 +5387,7 @@ static_ips = [
 ]
 
 fallback_cidrs = [
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.1300.0/22", "103.31.4.0/22",
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.1400.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"
@@ -6509,6 +6509,183 @@ EOF
     print_cloudflare_nginx_mtls_links
 }
 
+setup_cloudflare_tunnel_cloudflared_wizard() {
+    echo -e "${C_CYAN} === CLOUDFLARE TUNNEL (CLOUDFLARED) — 0 ОТКРЫТЫХ ПОРТОВ + ML-KEM-768 ===${C_RESET}\n"
+    ensure_xray_installed || return 1
+
+    # 1. Установка cloudflared (официальный релиз)
+    if [ ! -x /usr/local/bin/cloudflared ] && ! command -v cloudflared >/dev/null 2>&1; then
+        echo -e "${C_BLUE} Загрузка официального клиента cloudflared...${C_RESET}"
+        local arch cf_arch="amd64"
+        arch=$(uname -m)
+        case "$arch" in
+            x86_64|amd64) cf_arch="amd64" ;;
+            aarch64|arm64) cf_arch="arm64" ;;
+            armv7l|armhf) cf_arch="arm" ;;
+        esac
+        local cf_url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${cf_arch}"
+        if ! curl -fsSL --max-time 60 "$cf_url" -o /usr/local/bin/cloudflared; then
+            echo -e "${C_RED} ✘ Не удалось скачать cloudflared (${cf_url}).${C_RESET}"
+            return 1
+        fi
+        chmod +x /usr/local/bin/cloudflared
+        echo -e "${C_GREEN} ✔ cloudflared установлен: $(/usr/local/bin/cloudflared --version 2>/dev/null | head -n 1)${C_RESET}"
+    fi
+    local cf_bin
+    cf_bin=$(command -v cloudflared 2>/dev/null || echo "/usr/local/bin/cloudflared")
+
+    # 2. Токен туннеля (можно вставить как сам токен, так и всю команду cloudflared service install ...)
+    local raw_token="" cf_token=""
+    prompt_default "Вставьте Tunnel Token (или целиком команду 'cloudflared service install ...'):" "" raw_token
+    if [ "$MODULE_CANCELED" = true ] || [ -z "$raw_token" ]; then return 0; fi
+    cf_token=$(printf '%s' "$raw_token" | awk '{print $NF}' | tr -d "\"'\r\n[:space:]")
+    if [ -z "$cf_token" ] || [ "${#cf_token}" -lt 20 ]; then
+        echo -e "${C_RED} ✘ Некорректный токен Cloudflare Tunnel.${C_RESET}"
+        return 1
+    fi
+
+    # 3. Домен из Published application routes
+    local cf_dom=""
+    if [ -f /etc/default/bobarev-cascade ]; then
+        # shellcheck disable=SC1091
+        source /etc/default/bobarev-cascade
+        cf_dom="${CF_CDN_DOMAIN:-}"
+    fi
+    prompt_default "Домен, привязанный в Cloudflare Zero Trust -> Published application routes:" "$cf_dom" cf_dom
+    if [ "$MODULE_CANCELED" = true ] || [ -z "$cf_dom" ]; then return 0; fi
+    cf_dom=$(printf '%s' "$cf_dom" | tr -d '[:space:]')
+
+    # 4. Транспорт и путь
+    local tr_choice="" x_trans="ws"
+    if ! smart_menu "Транспорт внутри Cloudflare Tunnel" "Выберите транспорт для Xray на 127.0.0.1:10000:" 14 "$WT_WIDTH" 2 "tr_choice" \
+        "1" " WebSocket (рекомендуется для cloudflared — работает напрямую из коробки)" \
+        "2" " XHTTP (packet-up — современный SplitHTTP)"; then
+        return 0
+    fi
+    [ "$tr_choice" = "2" ] && x_trans="xhttp"
+
+    local rnd_suf x_path
+    rnd_suf=$(openssl rand -hex 3 2>/dev/null || echo "a7f2c1")
+    x_path="/api/v1/stream-${rnd_suf}"
+    prompt_default "Секретный путь (Path) для Xray (укажите такой же или общий с маршрутом):" "$x_path" x_path
+    [ "$MODULE_CANCELED" = true ] && return 0
+    [ -z "$x_path" ] && x_path="/api/v1/stream-${rnd_suf}"
+    [[ "$x_path" != /* ]] && x_path="/${x_path}"
+
+    # 5. Протокол туннеля cloudflared (в РФ стабильнее http2)
+    local proto_choice="" cf_proto="auto"
+    if ! smart_menu "Протокол исходящего туннеля cloudflared" "Как cloudflared подключается к серверам Cloudflare?" 14 "$WT_WIDTH" 2 "proto_choice" \
+        "1" " HTTP/2 (--protocol http2 — рекомендуется для серверов в РФ / за ТСПУ)" \
+        "2" " Авто / QUIC (подходит для зарубежных VPS)"; then
+        return 0
+    fi
+    [ "$proto_choice" = "1" ] && cf_proto="http2"
+
+    # 6. Куда выпускать трафик с Xray
+    local out_choice="" out_m="direct"
+    if ! smart_menu "Выход в интернет для Xray за Cloudflare Tunnel" "Куда Xray должен отправлять расшифрованный трафик?" 17 "$WT_WIDTH" 4 "out_choice" \
+        "1" " Чистый IP самого VPS (Напрямую — Dual-Stack)" \
+        "2" " Через Cloudflare MASQUE L3 (usque0 TUN — рекомендуется для зарубежного VPS)" \
+        "3" " Через Cloudflare MASQUE L4 (Usque 127.0.0.1:1080 SOCKS5)" \
+        "4" " Через Tailscale Exit Node (если cloudflared запущен в РФ/дома)"; then
+        return 0
+    fi
+    case "$out_choice" in
+        1) out_m="direct" ;;
+        2)
+            setup_usque_nativetun_gateway || return 1
+            out_m="masque"
+            ;;
+        3)
+            install_and_setup_usque "l4-socks" "false" || return 1
+            out_m="masque"
+            ;;
+        4) out_m="tailscale_exit" ;;
+    esac
+
+    ensure_or_init_global_vless_inbound_interactive "Cloudflare Tunnel (cloudflared)" || return 1
+    load_global_vless_credentials || true
+
+    local cf_dec="none" cf_enc="none" cf_enc_algo="none"
+    if prompt_yn "Включить постквантовое шифрование PQC VLESS (ML-KEM-768)? (скрывает UUID и адреса от Cloudflare)" "true"; then
+        local cf_pqc_res
+        cf_pqc_res=$(generate_vless_pqc_keys)
+        IFS='|' read -r cf_enc_algo cf_dec cf_enc <<< "$cf_pqc_res"
+        if [ -z "$cf_dec" ] || [ -z "$cf_enc" ]; then
+            cf_dec="none"
+            cf_enc="none"
+            cf_enc_algo="none"
+        else
+            echo -e "${C_GREEN} ✔ Включён PQC VLESS Encryption (${cf_enc_algo}).${C_RESET}"
+        fi
+    fi
+
+    local x_in_port="10000"
+    render_xray_cloudflare_nginx_mtls_config "$x_in_port" "$XRAY_UUID" "$x_path" "$out_m" "$x_trans" "$cf_dec"
+    if ! $XRAY_BIN run -test -c /etc/xray/config.json; then
+        echo -e "${C_RED} ✘ Ошибка проверки /etc/xray/config.json.${C_RESET}"
+        return 1
+    fi
+    write_xray_service
+    safe_restart_systemd_service bobarev-xray.service
+
+    # Отключаем стандартный cloudflared.service если был, и создаем управляемый bobarev-cloudflared.service
+    systemctl disable --now cloudflared.service >/dev/null 2>&1 || true
+    local proto_flag=""
+    [ "$cf_proto" = "http2" ] && proto_flag="--protocol http2 "
+    cat << CF_SVC > /etc/systemd/system/bobarev-cloudflared.service
+[Unit]
+Description=Bobarev Cloudflare Tunnel (cloudflared)
+After=network-online.target bobarev-xray.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${cf_bin} tunnel --no-autoupdate ${proto_flag}run --token ${cf_token}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+CF_SVC
+    chmod 600 /etc/systemd/system/bobarev-cloudflared.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now bobarev-cloudflared.service >/dev/null 2>&1 || true
+
+    if command -v ufw >/dev/null 2>&1; then
+        if prompt_yn "Закрыть порты 80/tcp и 443/tcp в UFW (чтобы на публичном IP осталось 0 открытых портов)?" "true"; then
+            ufw delete allow 80/tcp >/dev/null 2>&1 || true
+            ufw delete allow 443/tcp >/dev/null 2>&1 || true
+            ufw deny 80/tcp >/dev/null 2>&1 || true
+            ufw deny 443/tcp >/dev/null 2>&1 || true
+            echo -e "${C_GREEN} ✔ Порты 80 и 443 закрыты в UFW — туннель работает только через исходящее подключение cloudflared.${C_RESET}"
+        fi
+    fi
+
+    cat << EOF > /etc/default/bobarev-cascade
+CASCADE_ROLE="cloudflare_tunnel_cloudflared"
+CF_CDN_DOMAIN="${cf_dom}"
+CF_LISTEN_PORT="443"
+CF_XRAY_LOCAL_PORT="${x_in_port}"
+CF_TRANSPORT="${x_trans}"
+CF_XHTTP_PATH="${x_path}"
+CF_CLEAN_IP="${CF_CLEAN_IP:-104.16.132.229}"
+CF_VLESS_DEC="${cf_dec}"
+CF_VLESS_ENC="${cf_enc}"
+CF_VLESS_ALGO="${cf_enc_algo}"
+VLESS_OUT_MODE="${out_m}"
+EOF
+    chmod 600 /etc/default/bobarev-cascade
+
+    echo -e "\n${C_GREEN} ✔ Cloudflare Tunnel (bobarev-cloudflared.service) запущен!${C_RESET}"
+    echo -e "${C_CYAN} Настройка в Cloudflare Zero Trust -> Tunnels -> Published application routes:${C_RESET}"
+    echo -e "  • Public hostname: ${C_BOLD}${cf_dom}${C_RESET}"
+    echo -e "  • Service Type:    ${C_BOLD}HTTP${C_RESET}"
+    echo -e "  • URL:             ${C_BOLD}127.0.0.1:${x_in_port}${C_RESET}\n"
+
+    print_cloudflare_nginx_mtls_links
+}
+
 manage_cloudflare_cdn_vless_menu() {
     while true; do
         MODULE_CANCELED=false
@@ -6524,7 +6701,9 @@ manage_cloudflare_cdn_vless_menu() {
             cur_cport="${CF_LISTEN_PORT:-443}"
             cur_ctrans="${CF_TRANSPORT:-ws}"
         fi
-        if systemctl is-active --quiet bobarev-xray.service 2>/dev/null && [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ] && [ -n "$cur_dom" ]; then
+        if systemctl is-active --quiet bobarev-xray.service 2>/dev/null && [ "${CASCADE_ROLE:-}" = "cloudflare_tunnel_cloudflared" ] && [ -n "$cur_dom" ]; then
+            cf_state="Активен (Cloudflare Tunnel): ${cur_dom} -> 127.0.0.1:${CF_XRAY_LOCAL_PORT:-10000} [${cur_ctrans^^} | Выход: ${cur_out}]"
+        elif systemctl is-active --quiet bobarev-xray.service 2>/dev/null && [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ] && [ -n "$cur_dom" ]; then
             cf_state="Активен (Nginx+mTLS): ${cur_dom}:443 -> 127.0.0.1:${CF_XRAY_LOCAL_PORT:-10000} [Выход: ${cur_out}]"
         elif systemctl is-active --quiet bobarev-xray.service 2>/dev/null && [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_vless" ] && [ -n "$cur_dom" ]; then
             cf_state="Активен: ${cur_dom}:${cur_cport} [${cur_ctrans^^} | ${cur_fmode} | Выход: ${cur_out}]"
@@ -6533,14 +6712,15 @@ manage_cloudflare_cdn_vless_menu() {
         local cf_choice=""
         if ! smart_menu "Зарубежный VPS за Cloudflare CDN: Nginx (mTLS) -> Xray XHTTP/WS (Меню 2 -> 5)" "
 Статус: ${cf_state}
-Защита VPS за Cloudflare (Origin CA + mTLS + Заглушка + UFW CF-Only):" 22 "$WT_WIDTH" 8 "cf_choice" \
+Защита VPS за Cloudflare (Origin CA + mTLS / Cloudflare Tunnel + UFW):" 23 "$WT_WIDTH" 9 "cf_choice" \
             "1" " Настроить VLESS (XHTTP / WS) за Cloudflare (Nginx mTLS + Заглушка + UFW)" \
             "2" " Выбрать выход в интернет: Чистый IP VPS / Cloudflare MASQUE / WireGuard" \
             "3" " Выбрать чистый Anycast IP Cloudflare для обхода фильтрации домена" \
             "4" " Настроить / вставить TLS-сертификат (Cloudflare Origin CA / Let's Encrypt)" \
             "5" " Управление глобальными ключами VLESS и Path" \
             "6" " Показать ссылки и шпаргалку настроек Cloudflare Dashboard" \
-            "7" " Остановить и отключить режим Cloudflare CDN" \
+            "7" " Cloudflare Tunnel (cloudflared) — 0 открытых портов + ML-KEM-768" \
+            "8" " Остановить и отключить режим Cloudflare CDN" \
             "0" " Вернуться в главное меню" || [ "$cf_choice" = "0" ]; then
             break
         fi
@@ -6585,7 +6765,7 @@ manage_cloudflare_cdn_vless_menu() {
                 manage_vless_users_menu
                 ;;
             6)
-                if [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ]; then
+                if [ "${CASCADE_ROLE:-}" = "cloudflare_cdn_nginx_mtls" ] || [ "${CASCADE_ROLE:-}" = "cloudflare_tunnel_cloudflared" ]; then
                     print_cloudflare_nginx_mtls_links
                 else
                     print_cloudflare_cdn_vless_links
@@ -6593,15 +6773,20 @@ manage_cloudflare_cdn_vless_menu() {
                 pause_enter
                 ;;
             7)
-                if prompt_yn "Остановить и отключить режим VLESS за Cloudflare CDN (bobarev-xray, usque, nginx)?" "false"; then
+                setup_cloudflare_tunnel_cloudflared_wizard || true
+                pause_enter
+                ;;
+            8)
+                if prompt_yn "Остановить и отключить режим VLESS за Cloudflare CDN (bobarev-xray, cloudflared, usque, nginx)?" "false"; then
                     rm -f /etc/nginx/sites-enabled/cf-decoy /etc/nginx/sites-available/cf-decoy
                     systemctl reload nginx 2>/dev/null || true
                     if systemctl is-active --quiet wg-quick@wg0 2>/dev/null || [ -f /etc/wireguard/wg0.conf ]; then
                         disable_hybrid_wg_routing
                     fi
-                    silent_run systemctl stop bobarev-xray.service usque.service
-                    silent_run systemctl disable bobarev-xray.service usque.service
-                    rm -f /etc/nginx/conf.d/xray-selfsteal.conf /etc/default/bobarev-cascade
+                    silent_run systemctl stop bobarev-xray.service bobarev-cloudflared.service usque.service
+                    silent_run systemctl disable bobarev-xray.service bobarev-cloudflared.service usque.service
+                    rm -f /etc/systemd/system/bobarev-cloudflared.service /etc/nginx/conf.d/xray-selfsteal.conf /etc/default/bobarev-cascade
+                    systemctl daemon-reload >/dev/null 2>&1 || true
                     echo -e "${C_GREEN} Режим VLESS за Cloudflare CDN остановлен и отключен.${C_RESET}"
                 fi
                 pause_enter

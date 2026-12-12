@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.17 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.18 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.17"
+SCRIPT_VERSION="3.22.18"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -10936,6 +10936,63 @@ EOF
     done
 }
 
+manage_derp_and_headscale() {
+    while true; do
+        MODULE_CANCELED=false
+        local saved_derp_domain="derp.yourdomain.com"
+        if [ -f /etc/default/bobarev-derp ]; then
+            source /etc/default/bobarev-derp
+            saved_derp_domain="${DERP_DOMAIN:-derp.yourdomain.com}"
+        fi
+        local saved_hs_domain="hs.yourdomain.com"
+        local saved_hs_mode="direct"
+        if [ -f /etc/default/bobarev-headscale ]; then
+            source /etc/default/bobarev-headscale
+            saved_hs_domain="${HS_DOMAIN:-hs.yourdomain.com}"
+            saved_hs_mode="${HS_MODE:-direct}"
+        fi
+
+        local derp_state="Не установлен"
+        if is_derp_active; then
+            derp_state="Активен (${saved_derp_domain})"
+        elif [ -f /etc/systemd/system/derper.service ]; then
+            derp_state="Остановлен"
+        fi
+
+        local hs_state="Не установлен"
+        if is_headscale_active; then
+            hs_state="Активен (${saved_hs_domain}, ${saved_hs_mode})"
+        elif command -v headscale >/dev/null 2>&1; then
+            hs_state="Остановлен"
+        fi
+
+        local dh_choice
+        if ! smart_menu "Личный DERP и сервер Headscale" "\nСтатус DERP (derper):    $derp_state\nСтатус Headscale:        $hs_state\n\nВыберите режим или инструмент:" 19 $WT_WIDTH 5 "dh_choice" \
+        "1" " Личный ретранслятор DERP (Cloudflare + STUN)" \
+        "2" " Свой сервер управления Headscale (+ Let's Encrypt / DERP)" \
+        "3" " Показать JSON-код (derpMap) для консоли Tailscale" \
+        "0" " ⬅ Назад"; then
+            break
+        fi
+
+        if [ "$dh_choice" = "0" ]; then break; fi
+        clear
+
+        case "$dh_choice" in
+            1)
+                manage_custom_derp
+                ;;
+            2)
+                manage_headscale
+                ;;
+            3)
+                show_derp_json_interactive
+                pause_enter
+                ;;
+        esac
+    done
+}
+
 print_network_health_summary() {
     local wan_dev=$(get_wan_if)
     local ip_fwd=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo "0")
@@ -12808,7 +12865,7 @@ mod_tailscale() {
         local nf_cur=$(get_tailscale_netfilter_mode)
 
         local ts_choice
-        if ! smart_menu "🔒 Закрытая сеть Tailscale" "Выберите раздел управления сетью Tailscale:" 21 $WT_WIDTH 12 "ts_choice" \
+        if ! smart_menu "🔒 Закрытая сеть Tailscale" "Выберите раздел управления сетью Tailscale:" 20 $WT_WIDTH 11 "ts_choice" \
         "1" " Авторизация и подключение узла" \
         "2" " Настройка шлюза (Exit Node: раздача / подключение)" \
         "3" " Маршруты подсетей (Раздача LAN и приём маршрутов)" \
@@ -12816,10 +12873,9 @@ mod_tailscale() {
         "5" " Ускорение сети и фиксация MTU (MSS Clamping)" \
         "6" " Локальная веб-панель управления (порт 5252)" \
         "7" " Приоритет сетевых правил (UFW / Tailscale NAT)" \
-        "8" " Личный ретранслятор (DERP-сервер)" \
+        "8" " Личный DERP-ретранслятор и свой сервер Headscale" \
         "9" " Диагностика, обход TCP 443 и автозапуск шлюза" \
         "10" " Полный сброс настроек Tailscale" \
-        "11" " Свой сервер управления Headscale (+ Let's Encrypt / DERP)" \
         "0" " ⬅ Назад"; then
             break
         fi
@@ -13116,10 +13172,7 @@ mod_tailscale() {
                 fi
                 ;;
             8)
-                manage_custom_derp
-                ;;
-            11)
-                manage_headscale
+                manage_derp_and_headscale
                 ;;
             10)
                 if prompt_yn "Полностью сбросить все сетевые параметры к заводским значениям?" "false"; then

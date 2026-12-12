@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.16 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.17 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
-# Включает RealiTLScanner, UFW CF-Only, LAN-роутер и аудит сети.
+# Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.16"
+SCRIPT_VERSION="3.22.17"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -10420,6 +10420,522 @@ EOF
     done
 }
 
+# ==============================================================================
+# СВОЙ СЕРВЕР УПРАВЛЕНИЯ HEADSCALE (+ LET'S ENCRYPT / ВСТРОЕННЫЙ DERP)
+# ==============================================================================
+is_headscale_active() {
+    systemctl is-active --quiet headscale.service 2>/dev/null && return 0
+    return 1
+}
+
+get_headscale_user_id() {
+    local uname="${1:-default}"
+    if ! command -v headscale >/dev/null 2>&1; then
+        echo ""
+        return 1
+    fi
+    local uid=""
+    if command -v python3 >/dev/null 2>&1; then
+        uid=$(headscale users list -o json 2>/dev/null | python3 -c "
+import sys, json
+try:
+    data = json.load(sys.stdin)
+    for u in (data or []):
+        if u.get('name') == sys.argv[1]:
+            print(u.get('id', ''))
+            break
+except Exception:
+    pass
+" "$uname" 2>/dev/null || true)
+    fi
+    if [ -z "$uid" ]; then
+        uid=$(headscale users list 2>/dev/null | awk -v u="$uname" '$0 ~ ("[[:space:]]" u "([[:space:]]|$)") {print $1; exit}' || true)
+    fi
+    echo "$uid"
+}
+
+render_headscale_config() {
+    local hs_domain="$1"
+    local hs_mode="$2"          # direct | nginx
+    local hs_emb_derp="$3"      # true | false
+    local hs_only_own_derp="$4" # true | false
+    local hs_pub_ip="$5"
+
+    mkdir -p /etc/headscale /var/lib/headscale /var/run/headscale
+
+    local listen_addr="0.0.0.0:443"
+    local trusted_block="trusted_proxies: []"
+    local tls_block=""
+    if [ "$hs_mode" = "nginx" ]; then
+        listen_addr="127.0.0.1:8080"
+        trusted_block=$'trusted_proxies:\n  - 127.0.0.1/32\n  - ::1/128'
+        tls_block=$'tls:\n  cert_path: ""\n  key_path: ""'
+    else
+        tls_block=$(cat << TLS_EOF
+tls:
+  cert_path: ""
+  key_path: ""
+  acme:
+    hostname: "${hs_domain}"
+    challenge_type: HTTP-01
+    http_listen: ":80"
+    cache_dir: /var/lib/headscale/cache
+TLS_EOF
+)
+    fi
+
+    local derp_urls_block=""
+    if [ "$hs_only_own_derp" = "true" ]; then
+        derp_urls_block="  urls: []"
+    else
+        derp_urls_block=$'  urls:\n    - https://controlplane.tailscale.com/derpmap/default'
+    fi
+
+    local derp_server_block=""
+    if [ "$hs_emb_derp" = "true" ]; then
+        derp_server_block=$(cat << DERP_SRV_EOF
+  server:
+    enabled: true
+    region_id: 900
+    region_code: "myderp"
+    region_name: "Personal DERP"
+    stun_listen_addr: "0.0.0.0:3478"
+    private_key_path: /var/lib/headscale/derp_server_private.key
+    ipv4: "${hs_pub_ip}"
+    verify_clients: true
+    automatically_add_embedded_derp_region: true
+DERP_SRV_EOF
+)
+    else
+        derp_server_block=$'  server:\n    enabled: false'
+    fi
+
+    cat << HS_CFG_EOF > /etc/headscale/config.yaml
+server_url: https://${hs_domain}
+listen_addr: ${listen_addr}
+metrics_listen_addr: ""
+grpc_listen_addr: 127.0.0.1:50443
+grpc_allow_insecure: false
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0770"
+${trusted_block}
+
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
+
+${tls_block}
+
+derp:
+${derp_server_block}
+${derp_urls_block}
+  paths: []
+  auto_update_enabled: true
+  update_frequency: 24h
+
+disable_check_updates: false
+ephemeral_node_inactivity_timeout: 30m
+
+dns:
+  magic_dns: true
+  base_domain: tailnet.internal
+  nameservers:
+    global:
+      - 1.1.1.1
+      - 9.9.9.9
+
+log:
+  level: info
+  format: text
+HS_CFG_EOF
+
+    if id -u headscale >/dev/null 2>&1; then
+        chown -R headscale:headscale /etc/headscale /var/lib/headscale /var/run/headscale 2>/dev/null || true
+    fi
+}
+
+render_headscale_nginx_vhost() {
+    local hs_domain="$1"
+    local cert_dir="/etc/letsencrypt/live/${hs_domain}"
+
+    mkdir -p /var/www/headscale-acme/.well-known/acme-challenge
+
+    if [ ! -s "${cert_dir}/fullchain.pem" ] || [ ! -s "${cert_dir}/privkey.pem" ]; then
+        cat << HS_NGX_HTTP > /etc/nginx/sites-available/bobarev-headscale.conf
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${hs_domain};
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/headscale-acme;
+        default_type "text/plain";
+        allow all;
+    }
+
+    location / {
+        return 404;
+    }
+}
+HS_NGX_HTTP
+        ln -sf /etc/nginx/sites-available/bobarev-headscale.conf /etc/nginx/sites-enabled/bobarev-headscale.conf
+        nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true
+
+        if ! command -v certbot >/dev/null 2>&1; then
+            echo -e "${C_BLUE} Установка certbot...${C_RESET}"
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq certbot >/dev/null 2>&1 || true
+        fi
+
+        echo -e "${C_BLUE} Выпуск бесплатного сертификата Let's Encrypt для ${hs_domain}...${C_RESET}"
+        certbot certonly --webroot -w /var/www/headscale-acme -d "${hs_domain}" \
+            --non-interactive --agree-tos --register-unsafely-without-email || {
+            echo -e "${C_YELLOW} Webroot-проверка не прошла. Пробую standalone на порту 80...${C_RESET}"
+            systemctl stop nginx 2>/dev/null || true
+            certbot certonly --standalone -d "${hs_domain}" \
+                --non-interactive --agree-tos --register-unsafely-without-email || {
+                systemctl start nginx 2>/dev/null || true
+                return 1
+            }
+            systemctl start nginx 2>/dev/null || true
+        }
+    fi
+
+    cat << HS_NGX_HTTPS > /etc/nginx/sites-available/bobarev-headscale.conf
+map \$http_upgrade \$hs_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${hs_domain};
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/headscale-acme;
+        default_type "text/plain";
+        allow all;
+    }
+
+    location / {
+        return 301 https://\$host\$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name ${hs_domain};
+
+    ssl_certificate     ${cert_dir}/fullchain.pem;
+    ssl_certificate_key ${cert_dir}/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$hs_connection_upgrade;
+        proxy_set_header Host \$server_name;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+}
+HS_NGX_HTTPS
+
+    ln -sf /etc/nginx/sites-available/bobarev-headscale.conf /etc/nginx/sites-enabled/bobarev-headscale.conf
+    if nginx -t; then
+        systemctl reload nginx
+        return 0
+    fi
+    return 1
+}
+
+manage_headscale() {
+    while true; do
+        MODULE_CANCELED=false
+        local saved_domain="hs.yourdomain.com"
+        local saved_mode="direct"
+        local saved_derp="true"
+        if [ -f /etc/default/bobarev-headscale ]; then
+            source /etc/default/bobarev-headscale
+            saved_domain="${HS_DOMAIN:-hs.yourdomain.com}"
+            saved_mode="${HS_MODE:-direct}"
+            saved_derp="${HS_EMBEDDED_DERP:-true}"
+        fi
+
+        local hs_state="Не установлен"
+        if is_headscale_active; then
+            hs_state="Активен (${saved_domain}, режим: ${saved_mode}, DERP: ${saved_derp})"
+        elif command -v headscale >/dev/null 2>&1; then
+            hs_state="Установлен, но остановлен"
+        fi
+
+        local hs_choice
+        if ! smart_menu "Свой сервер управления (Headscale + DERP)" "\nСтатус: $hs_state\nВыберите действие:" 18 $WT_WIDTH 7 "hs_choice" \
+        "1" " Установить / Настроить Headscale (+ Let's Encrypt / DERP)" \
+        "2" " Создать пользователя и Pre-Auth ключ для подключения VPS" \
+        "3" " Зарегистрировать Mac / iPhone по команде (nodes register)" \
+        "4" " Список пользователей и узлов (nodes list)" \
+        "5" " Одобрить Exit Node / маршруты подсетей (approve-routes)" \
+        "6" " Остановить и удалить Headscale (и закрыть порты UFW)" \
+        "0" " ⬅ Назад"; then
+            break
+        fi
+
+        if [ "$hs_choice" = "0" ]; then break; fi
+        clear
+
+        case "$hs_choice" in
+            1)
+                echo -e "${C_CYAN} === УСТАНОВКА HEADSCALE (+ LET'S ENCRYPT / ВСТРОЕННЫЙ DERP) ===${C_RESET}"
+                echo -e "${C_YELLOW} ВАЖНО: в Cloudflare для поддомена Headscale должно быть СЕРОЕ облачко (DNS only)!${C_RESET}\n"
+
+                if is_derp_active; then
+                    echo -e "${C_YELLOW} Обнаружен запущенный отдельный derper.service (занимает 443/tcp и 3478/udp).${C_RESET}"
+                    if prompt_yn "Остановить и отключить derper.service, чтобы не конфликтовать с Headscale?" "true"; then
+                        silent_run systemctl stop derper.service
+                        silent_run systemctl disable derper.service
+                        echo -e "${C_GREEN} ✔ Отдельный derper.service остановлен.${C_RESET}"
+                    else
+                        pause_enter
+                        continue
+                    fi
+                fi
+
+                local hs_dom=""
+                prompt_default "Введите ваш поддомен для Headscale (например, hs.yourdomain.com):" "$saved_domain" hs_dom
+                if [ "$MODULE_CANCELED" = true ] || [ -z "$hs_dom" ]; then continue; fi
+
+                local hs_mode_choice=""
+                local hs_mode="direct"
+                if systemctl is-active --quiet nginx 2>/dev/null; then
+                    echo -e "${C_BLUE} Обнаружен активный Nginx. Рекомендуется режим проксирования за Nginx (443/tcp).${C_RESET}"
+                fi
+                if smart_menu "Режим публикации Headscale (HTTPS 443)" "Как принимать HTTPS-подключения клиентов?" 14 $WT_WIDTH 2 "hs_mode_choice" \
+                "1" " Автономный Headscale на 80/443 (встроенный Let's Encrypt)" \
+                "2" " За Nginx на 443/tcp (certbot Let's Encrypt + WebSocket POST)"; then
+                    [ "$hs_mode_choice" = "2" ] && hs_mode="nginx"
+                else
+                    continue
+                fi
+
+                if [ "$hs_mode" = "direct" ]; then
+                    if ! scan_and_warn_occupied_ports_interactive "Headscale (Прямой HTTPS)" "headscale" "80/tcp" "443/tcp"; then
+                        pause_enter
+                        continue
+                    fi
+                fi
+
+                local hs_emb_derp="false"
+                local hs_only_own_derp="false"
+                if prompt_yn "Включить встроенный в Headscale сервер DERP + STUN (порт 3478/udp)?" "true"; then
+                    if scan_and_warn_occupied_ports_interactive "Встроенный DERP STUN" "headscale" "3478/udp"; then
+                        hs_emb_derp="true"
+                        if prompt_yn "Отключить публичные DERP-серверы Tailscale (urls: [] — 100% автономность)?" "false"; then
+                            hs_only_own_derp="true"
+                        fi
+                    fi
+                fi
+
+                local arch_deb="amd64"
+                case "$(dpkg --print-architecture 2>/dev/null || uname -m)" in
+                    arm64|aarch64) arch_deb="arm64" ;;
+                esac
+
+                echo -e "${C_BLUE} Скачивание и установка последнего релиза Headscale (${arch_deb})...${C_RESET}"
+                local hs_url=""
+                hs_url=$(curl -fsSL https://api.github.com/repos/juanfont/headscale/releases/latest 2>/dev/null \
+                    | grep -oE "https://[^\"]+linux_${arch_deb}\.deb" | head -n 1 || true)
+                if [ -z "$hs_url" ]; then
+                    echo -e "${C_RED} Ошибка: не удалось получить ссылку на релиз Headscale с GitHub.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+
+                if ! curl -fsSL "$hs_url" -o /tmp/headscale.deb; then
+                    echo -e "${C_RED} Ошибка скачивания /tmp/headscale.deb.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                DEBIAN_FRONTEND=noninteractive dpkg -i /tmp/headscale.deb >/dev/null 2>&1 || {
+                    DEBIAN_FRONTEND=noninteractive apt-get install -f -yq >/dev/null 2>&1 || true
+                }
+                rm -f /tmp/headscale.deb
+
+                if ! command -v headscale >/dev/null 2>&1; then
+                    echo -e "${C_RED} Ошибка: бинарник headscale не найден после установки.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+
+                local hs_pub_ip=""
+                hs_pub_ip=$(curl -4 -fsSL --connect-timeout 4 https://api.ipify.org 2>/dev/null || true)
+
+                if command -v ufw >/dev/null 2>&1; then
+                    silent_run ufw allow 80/tcp comment 'Headscale ACME HTTP'
+                    silent_run ufw allow 443/tcp comment 'Headscale HTTPS'
+                    [ "$hs_emb_derp" = "true" ] && silent_run ufw allow 3478/udp comment 'Headscale Embedded DERP STUN'
+                fi
+
+                if [ "$hs_mode" = "nginx" ]; then
+                    if ! command -v nginx >/dev/null 2>&1; then
+                        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+                        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx >/dev/null 2>&1 || true
+                    fi
+                    if ! render_headscale_nginx_vhost "$hs_dom"; then
+                        echo -e "${C_RED} Ошибка настройки Nginx / сертификата Let's Encrypt для ${hs_dom}.${C_RESET}"
+                        pause_enter
+                        continue
+                    fi
+                fi
+
+                render_headscale_config "$hs_dom" "$hs_mode" "$hs_emb_derp" "$hs_only_own_derp" "$hs_pub_ip"
+
+                cat << EOF > /etc/default/bobarev-headscale
+HS_DOMAIN="${hs_dom}"
+HS_MODE="${hs_mode}"
+HS_EMBEDDED_DERP="${hs_emb_derp}"
+EOF
+
+                silent_run systemctl daemon-reload
+                silent_run systemctl enable --now headscale.service
+                systemctl restart headscale.service || true
+                sleep 2
+
+                if is_headscale_active; then
+                    headscale users create default >/dev/null 2>&1 || true
+                    echo -e "\n${C_GREEN} ✔ Headscale успешно запущен (${hs_dom})!${C_RESET}"
+                    echo -e "${C_CYAN} Подключение клиентов:${C_RESET}"
+                    echo -e "  • Mac / iPhone (Alternate Server): ${C_WHITE}https://${hs_dom}${C_RESET}"
+                    echo -e "  • Linux: ${C_GREEN}tailscale up --login-server=https://${hs_dom}${C_RESET}"
+                    echo -e "  • Профиль пользователя ${C_BOLD}default${C_RESET} создан (подтверждайте узлы в пункте 3 или через Pre-Auth ключ в пункте 2)."
+                else
+                    echo -e "${C_RED} Служба headscale не запустилась. Последние строки журнала:${C_RESET}"
+                    journalctl -u headscale.service -n 20 --no-pager || true
+                fi
+                pause_enter
+                ;;
+            2)
+                if ! is_headscale_active; then
+                    echo -e "${C_YELLOW} Headscale сейчас не запущен.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                local u_name=""
+                prompt_default "Имя пользователя Headscale:" "default" u_name
+                [ "$MODULE_CANCELED" = true ] || [ -z "$u_name" ] && continue
+                headscale users create "$u_name" >/dev/null 2>&1 || true
+                local u_id=""
+                u_id=$(get_headscale_user_id "$u_name")
+                if [ -z "$u_id" ]; then
+                    echo -e "${C_RED} Не удалось определить ID пользователя '${u_name}'.${C_RESET}"
+                    headscale users list || true
+                    pause_enter
+                    continue
+                fi
+                local pkey=""
+                pkey=$(headscale preauthkeys create --user "$u_id" --reusable --expiration 24h 2>/dev/null | tail -n 1 || true)
+                if [ -n "$pkey" ]; then
+                    echo -e "\n${C_GREEN} ✔ Одноразовый/многоразовый ключ на 24ч создан:${C_RESET}"
+                    echo -e "   ${C_WHITE}${pkey}${C_RESET}"
+                    if [ "$saved_domain" != "hs.yourdomain.com" ]; then
+                        echo -e "\n${C_CYAN} Команда для быстрого подключения другого VPS:${C_RESET}"
+                        echo -e "   ${C_GREEN}tailscale up --login-server=https://${saved_domain} --authkey=${pkey}${C_RESET}"
+                    fi
+                else
+                    echo -e "${C_RED} Ошибка создания ключа preauthkey.${C_RESET}"
+                fi
+                pause_enter
+                ;;
+            3)
+                if ! is_headscale_active; then
+                    echo -e "${C_YELLOW} Headscale сейчас не запущен.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                local u_name=""
+                prompt_default "Пользователь для привязки:" "default" u_name
+                [ "$MODULE_CANCELED" = true ] || [ -z "$u_name" ] && continue
+                headscale users create "$u_name" >/dev/null 2>&1 || true
+                local reg_input=""
+                prompt_clean "Вставьте ключ регистрации (mkey:...) или всю команду из браузера:" reg_input
+                if [ "$MODULE_CANCELED" = false ] && [ -n "$reg_input" ]; then
+                    local mkey=""
+                    mkey=$(echo "$reg_input" | grep -oE 'mkey:[A-Za-z0-9]+' | head -n 1 || echo "$reg_input")
+                    if headscale nodes register --user "$u_name" --key "$mkey"; then
+                        echo -e "${C_GREEN} ✔ Устройство успешно зарегистрировано!${C_RESET}"
+                    else
+                        echo -e "${C_RED} Ошибка регистрации узла.${C_RESET}"
+                    fi
+                fi
+                pause_enter
+                ;;
+            4)
+                echo -e "${C_CYAN} === ПОЛЬЗОВАТЕЛИ И УЗЛЫ HEADSCALE ===${C_RESET}"
+                headscale users list 2>/dev/null || echo " (нет данных)"
+                echo ""
+                headscale nodes list 2>/dev/null || echo " (нет узлов)"
+                pause_enter
+                ;;
+            5)
+                if ! is_headscale_active; then
+                    echo -e "${C_YELLOW} Headscale сейчас не запущен.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                echo -e "${C_CYAN} === МАРШРУТЫ УЗЛОВ (EXIT NODE / SUBNETS) ===${C_RESET}"
+                headscale nodes list-routes 2>/dev/null || true
+                echo ""
+                local n_id=""
+                prompt_clean "Введите ID узла для одобрения маршрутов (пусто — отмена):" n_id
+                if [ "$MODULE_CANCELED" = false ] && [ -n "$n_id" ]; then
+                    local r_str=""
+                    prompt_default "Какие маршруты одобрить (для Exit Node оставьте 0.0.0.0/0,::/0):" "0.0.0.0/0,::/0" r_str
+                    if [ "$MODULE_CANCELED" = false ] && [ -n "$r_str" ]; then
+                        if headscale nodes approve-routes --identifier "$n_id" --routes "$r_str"; then
+                            echo -e "${C_GREEN} ✔ Маршруты ${r_str} одобрены для узла #${n_id}.${C_RESET}"
+                        fi
+                    fi
+                fi
+                pause_enter
+                ;;
+            6)
+                if prompt_yn "Остановить и удалить Headscale (включая конфигурацию Nginx и правило 3478/udp)?" "false"; then
+                    silent_run systemctl stop headscale.service
+                    silent_run systemctl disable headscale.service
+                    rm -f /etc/nginx/sites-enabled/bobarev-headscale.conf /etc/nginx/sites-available/bobarev-headscale.conf
+                    nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true
+                    if command -v ufw >/dev/null 2>&1; then
+                        silent_run ufw delete allow 3478/udp
+                    fi
+                    if prompt_yn "Удалить пакет headscale и базу узлов (/etc/headscale, /var/lib/headscale)?" "false"; then
+                        DEBIAN_FRONTEND=noninteractive dpkg -r headscale >/dev/null 2>&1 || true
+                        rm -rf /etc/headscale /var/lib/headscale /etc/default/bobarev-headscale
+                    fi
+                    echo -e "${C_GREEN} ✔ Headscale остановлен и очищен.${C_RESET}"
+                fi
+                pause_enter
+                ;;
+        esac
+    done
+}
+
 print_network_health_summary() {
     local wan_dev=$(get_wan_if)
     local ip_fwd=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo "0")
@@ -12292,7 +12808,7 @@ mod_tailscale() {
         local nf_cur=$(get_tailscale_netfilter_mode)
 
         local ts_choice
-        if ! smart_menu "🔒 Закрытая сеть Tailscale" "Выберите раздел управления сетью Tailscale:" 20 $WT_WIDTH 11 "ts_choice" \
+        if ! smart_menu "🔒 Закрытая сеть Tailscale" "Выберите раздел управления сетью Tailscale:" 21 $WT_WIDTH 12 "ts_choice" \
         "1" " Авторизация и подключение узла" \
         "2" " Настройка шлюза (Exit Node: раздача / подключение)" \
         "3" " Маршруты подсетей (Раздача LAN и приём маршрутов)" \
@@ -12303,6 +12819,7 @@ mod_tailscale() {
         "8" " Личный ретранслятор (DERP-сервер)" \
         "9" " Диагностика, обход TCP 443 и автозапуск шлюза" \
         "10" " Полный сброс настроек Tailscale" \
+        "11" " Свой сервер управления Headscale (+ Let's Encrypt / DERP)" \
         "0" " ⬅ Назад"; then
             break
         fi
@@ -12600,6 +13117,9 @@ mod_tailscale() {
                 ;;
             8)
                 manage_custom_derp
+                ;;
+            11)
+                manage_headscale
                 ;;
             10)
                 if prompt_yn "Полностью сбросить все сетевые параметры к заводским значениям?" "false"; then

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.26 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.27 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.26"
+SCRIPT_VERSION="3.22.27"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3069,21 +3069,17 @@ test_usque_large_payload() {
     return 1
 }
 
-scan_and_select_usque_endpoint() {
-    [ ! -s /etc/usque/config.json ] && return 1
-    [ ! -x /usr/local/bin/usque ] && return 1
-    echo -e "${C_BLUE} Автосканирование рабочих MASQUE-эндпоинтов и режимов (--http2 / QUIC порты)...${C_RESET}"
-    local was_tun_active="false"
-    if systemctl is-active --quiet bobarev-usque-tun.service 2>/dev/null; then
-        was_tun_active="true"
-        systemctl stop bobarev-usque-tun.service 2>/dev/null || true
-    fi
-    local res=""
-    res=$(python3 - << 'PY_SCAN' || true
-import json, subprocess, time, os, sys, socket
+write_usque_scan_helper() {
+    cat << 'PY_SCAN_HELPER' > /usr/local/sbin/bobarev-usque-scan
+#!/usr/bin/env python3
+import json, subprocess, time, os, sys, socket, ipaddress
 from concurrent.futures import ThreadPoolExecutor
 
+quiet = ("--quiet" in sys.argv)
 cfg_path = "/etc/usque/config.json"
+if not os.path.exists(cfg_path) or not os.access("/usr/local/bin/usque", os.X_OK):
+    sys.exit(1)
+
 data = json.load(open(cfg_path))
 cur_ip = data.get("endpoint_v4") or "162.159.198.2"
 
@@ -3109,16 +3105,16 @@ for port in [1701, 500, 4500, 443]:
     add(cur_ip, port, False)
 add(cur_ip, 443, True)
 
-# 2. HTTP/2 по основным адресам (отсеиваются TCP-префильтром за 1 сек при блокировке 443)
+# 2. HTTP/2 по основным шлюзам
 for ip in ["162.159.198.2", "162.159.198.1", "162.159.197.1", "162.159.199.1", "188.114.96.1", "188.114.97.1"]:
     add(ip, 443, True)
 
-# 3. Полный пул QUIC-портов по всем резервным адресам Cloudflare MASQUE
+# 3. Полный пул QUIC-портов по основным адресам Cloudflare MASQUE
 for ip in all_ips:
     for port in [1701, 500, 4500, 443, 2408, 4443]:
         add(ip, port, False)
 
-def tcp_reachable(ip, port, timeout=1.0):
+def tcp_reachable(ip, port, timeout=0.9):
     try:
         with socket.create_connection((ip, port), timeout=timeout):
             return True
@@ -3132,10 +3128,13 @@ def probe_socks(local_port):
     )
     return ("warp=" in r.stdout or "ip=" in r.stdout)
 
-total = len(candidates)
+def ui(msg):
+    if not quiet:
+        sys.stderr.write(msg)
+        sys.stderr.flush()
+
 batch_size = 6
 base_port = 10820
-checked = 0
 winner = None
 active_procs = []
 tmp_files = []
@@ -3164,17 +3163,19 @@ def cleanup_batch():
             pass
     tmp_files.clear()
 
-try:
+def run_batches(items, label_prefix="Сканирование"):
+    global winner
+    total = len(items)
+    checked = 0
     idx = 0
     while idx < total and winner is None:
         batch = []
         while idx < total and len(batch) < batch_size:
-            ip, port, h2 = candidates[idx]
+            ip, port, h2 = items[idx]
             idx += 1
             if h2 and not tcp_reachable(ip, port, 1.0):
                 checked += 1
-                sys.stderr.write(f"\r   Сканирование: [{checked}/{total}] пропуск {ip}:443 (--http2 недоступен)...{' ' * 10}")
-                sys.stderr.flush()
+                ui(f"\r   {label_prefix}: [{checked}/{total}] пропуск {ip}:{port} (--http2 недоступен)...{' ' * 8}")
                 continue
             batch.append((ip, port, h2))
 
@@ -3182,8 +3183,7 @@ try:
             continue
 
         batch_ips = ", ".join(dict.fromkeys(x[0] for x in batch[:3]))
-        sys.stderr.write(f"\r   Сканирование: [{checked}/{total}] пачка ({batch_ips})...{' ' * 14}")
-        sys.stderr.flush()
+        ui(f"\r   {label_prefix}: [{checked}/{total}] пачка ({batch_ips})...{' ' * 14}")
 
         slots = []
         for slot_i, (ip, port, h2) in enumerate(batch):
@@ -3212,10 +3212,33 @@ try:
                 winner = (ip, port, h2)
                 break
         cleanup_batch()
+
+try:
+    run_batches(candidates, "Сканирование")
+
+    # 4. Резервная авторазведка /24 подсетей 162.159.198.0/24 и 162.159.199.0/24 для --http2 (443, 8443, 8095)
+    if winner is None:
+        ui(f"\r   Разведка /24 подсетей Cloudflare MASQUE для --http2...{' ' * 20}")
+        subnet_ips = []
+        for cidr in ("162.159.199.0/24", "162.159.198.0/24"):
+            for host in ipaddress.IPv4Network(cidr).hosts():
+                s_ip = str(host)
+                if (s_ip, 443, True) not in seen:
+                    subnet_ips.append(s_ip)
+        h2_candidates = []
+        for h2_port in (443, 8443, 8095):
+            with ThreadPoolExecutor(max_workers=64) as ex:
+                ok_flags = list(ex.map(lambda ip: tcp_reachable(ip, h2_port, 0.7), subnet_ips))
+            found_ips = [ip for ip, ok in zip(subnet_ips, ok_flags) if ok][:12]
+            for ip in found_ips:
+                h2_candidates.append((ip, h2_port, True))
+            if h2_candidates:
+                break
+        if h2_candidates:
+            run_batches(h2_candidates, "Разведка /24 (--http2)")
 finally:
     cleanup_batch()
-    sys.stderr.write("\r" + " " * 78 + "\r")
-    sys.stderr.flush()
+    ui("\r" + " " * 78 + "\r")
 
 if winner is not None:
     ip, port, h2 = winner
@@ -3230,8 +3253,26 @@ if winner is not None:
     if port != 443:
         flags.extend(["-P", str(port)])
     print(f"{ip}|{port}|{' '.join(flags)}")
-PY_SCAN
-)
+    sys.exit(0)
+sys.exit(1)
+PY_SCAN_HELPER
+    chmod 700 /usr/local/sbin/bobarev-usque-scan
+}
+
+scan_and_select_usque_endpoint() {
+    [ ! -s /etc/usque/config.json ] && return 1
+    [ ! -x /usr/local/bin/usque ] && return 1
+    echo -e "${C_BLUE} Автосканирование рабочих MASQUE-эндпоинтов и режимов (--http2 / QUIC порты)...${C_RESET}"
+    local was_tun_active="false"
+    if systemctl is-active --quiet bobarev-usque-tun.service 2>/dev/null; then
+        was_tun_active="true"
+        systemctl stop bobarev-usque-tun.service 2>/dev/null || true
+    fi
+    write_usque_scan_helper
+    touch /run/bobarev-usque-scan.lock 2>/dev/null || true
+    local res=""
+    res=$(/usr/local/sbin/bobarev-usque-scan || true)
+    rm -f /run/bobarev-usque-scan.lock 2>/dev/null || true
     if [ -n "$res" ]; then
         local win_ip win_port win_flags
         win_ip=$(printf '%s' "$res" | cut -d'|' -f1)
@@ -3244,7 +3285,6 @@ PY_SCAN
     [ "$was_tun_active" = "true" ] && systemctl start bobarev-usque-tun.service 2>/dev/null || true
     return 1
 }
-
 install_and_setup_usque() {
     # По умолчанию для NaiveProxy используем l4-socks (быстрый потоковый L4
     # TCP-прокси для IPv4 и IPv6,
@@ -3715,8 +3755,13 @@ is_usque_tun_active() {
 }
 
 disable_usque_nativetun_gateway() {
+    systemctl disable --now bobarev-usque-watchdog.timer 2>/dev/null || true
+    systemctl stop bobarev-usque-watchdog.service 2>/dev/null || true
     systemctl disable --now bobarev-usque-tun.service 2>/dev/null || true
     rm -f /etc/systemd/system/bobarev-usque-tun.service \
+          /etc/systemd/system/bobarev-usque-watchdog.service \
+          /etc/systemd/system/bobarev-usque-watchdog.timer \
+          /usr/local/sbin/bobarev-usque-watchdog \
           /usr/local/bin/bobarev-usque-tun-up.sh \
           /usr/local/bin/bobarev-usque-tun-down.sh
     ip -4 rule del iif tailscale0 lookup 208 priority 110 2>/dev/null || true
@@ -3901,8 +3946,84 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
+    write_usque_scan_helper
+    cat << 'WD_SCRIPT' > /usr/local/sbin/bobarev-usque-watchdog
+#!/bin/bash
+set -u
+systemctl is-active --quiet bobarev-usque-tun.service 2>/dev/null || exit 0
+[ -f /run/bobarev-usque-scan.lock ] && exit 0
+
+FAIL_FILE="/run/bobarev-usque-fails"
+if curl -4 -sS --max-time 6 --interface usque0 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | grep -q 'warp=' || \
+   curl -4 -sS --max-time 6 --interface usque0 https://ifconfig.me >/dev/null 2>&1; then
+    rm -f "$FAIL_FILE"
+    exit 0
+fi
+
+fails=0
+[ -r "$FAIL_FILE" ] && fails=$(cat "$FAIL_FILE" 2>/dev/null || echo 0)
+[[ "$fails" =~ ^[0-9]+$ ]] || fails=0
+fails=$((fails + 1))
+echo "$fails" > "$FAIL_FILE"
+[ "$fails" -lt 3 ] && exit 0
+
+rm -f "$FAIL_FILE"
+logger -t bobarev-usque-watchdog "usque0 failed 3 consecutive checks; rescanning MASQUE endpoints..."
+touch /run/bobarev-usque-scan.lock
+systemctl stop bobarev-usque-tun.service 2>/dev/null || true
+
+res=$(/usr/local/sbin/bobarev-usque-scan --quiet || true)
+if [ -n "$res" ] && [ -f /etc/systemd/system/bobarev-usque-tun.service ]; then
+    win_ip=$(printf '%s' "$res" | cut -d'|' -f1)
+    win_port=$(printf '%s' "$res" | cut -d'|' -f2)
+    win_flags=$(printf '%s' "$res" | cut -d'|' -f3)
+    mkdir -p /etc/default
+    touch /etc/default/bobarev-cascade
+    sed -i '/^USQUE_EXTRA_FLAGS=/d' /etc/default/bobarev-cascade 2>/dev/null || true
+    printf 'USQUE_EXTRA_FLAGS="%s"\n' "$win_flags" >> /etc/default/bobarev-cascade
+    tun_extra="$win_flags"
+    if /usr/local/bin/usque nativetun --help 2>&1 | grep -q -- "--always-reconnect"; then
+        tun_extra="${tun_extra} --always-reconnect"
+    fi
+    sed -i "s|^ExecStart=.*|ExecStart=/usr/local/bin/usque -c /etc/usque/config.json nativetun -n usque0 -m 1280 --no-iproute2 ${tun_extra} --on-connect /usr/local/bin/bobarev-usque-tun-up.sh --on-disconnect /usr/local/bin/bobarev-usque-tun-down.sh|" /etc/systemd/system/bobarev-usque-tun.service
+    systemctl daemon-reload
+    logger -t bobarev-usque-watchdog "switched MASQUE endpoint to ${win_ip}:${win_port} (${win_flags:-QUIC})"
+fi
+
+rm -f /run/bobarev-usque-scan.lock
+systemctl start bobarev-usque-tun.service 2>/dev/null || true
+if systemctl is-enabled --quiet bobarev-router-v2.service 2>/dev/null; then
+    systemctl restart bobarev-router-v2.service 2>/dev/null || true
+fi
+WD_SCRIPT
+    chmod 700 /usr/local/sbin/bobarev-usque-watchdog
+
+    cat << 'WD_UNIT' > /etc/systemd/system/bobarev-usque-watchdog.service
+[Unit]
+Description=Bobarev Usque MASQUE Health Watchdog
+After=network-online.target bobarev-usque-tun.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bobarev-usque-watchdog
+WD_UNIT
+
+    cat << 'WD_TIMER' > /etc/systemd/system/bobarev-usque-watchdog.timer
+[Unit]
+Description=Run Bobarev Usque Watchdog every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+WD_TIMER
+
     systemctl daemon-reload
     systemctl enable --now bobarev-usque-tun.service
+    systemctl enable --now bobarev-usque-watchdog.timer >/dev/null 2>&1 || true
     sleep 3
 
     if command -v ufw &>/dev/null && LC_ALL=C ufw status | grep -qw "active"; then

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.25 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.26 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.25"
+SCRIPT_VERSION="3.22.26"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3173,8 +3173,7 @@ try:
             idx += 1
             if h2 and not tcp_reachable(ip, port, 1.0):
                 checked += 1
-                sys.stderr.write(f"
-   Сканирование: [{checked}/{total}] пропуск {ip}:443 (--http2 недоступен)...{' ' * 10}")
+                sys.stderr.write(f"\r   Сканирование: [{checked}/{total}] пропуск {ip}:443 (--http2 недоступен)...{' ' * 10}")
                 sys.stderr.flush()
                 continue
             batch.append((ip, port, h2))
@@ -3183,8 +3182,7 @@ try:
             continue
 
         batch_ips = ", ".join(dict.fromkeys(x[0] for x in batch[:3]))
-        sys.stderr.write(f"
-   Сканирование: [{checked}/{total}] пачка ({batch_ips})...{' ' * 14}")
+        sys.stderr.write(f"\r   Сканирование: [{checked}/{total}] пачка ({batch_ips})...{' ' * 14}")
         sys.stderr.flush()
 
         slots = []
@@ -3216,9 +3214,7 @@ try:
         cleanup_batch()
 finally:
     cleanup_batch()
-    sys.stderr.write("
-" + " " * 78 + "
-")
+    sys.stderr.write("\r" + " " * 78 + "\r")
     sys.stderr.flush()
 
 if winner is not None:

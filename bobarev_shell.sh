@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.32 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.33 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.32"
+SCRIPT_VERSION="3.22.33"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15407,7 +15407,7 @@ l2_vxlan_apply_optimizations() {
     modprobe vxlan 2>/dev/null || true
 
     cat > /etc/sysctl.d/99-bobarev-l2.conf <<SYSCTL_L2
-# Bobarev Shell L2 VXLAN Bridge Optimizations (v3.22.32)
+# Bobarev Shell L2 VXLAN Bridge Optimizations (v3.22.33)
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.ipv4.conf.all.rp_filter = 0
@@ -16068,6 +16068,7 @@ UNIT_L2_RU
 
     l2_vxlan_apply_optimizations "sbc" "" "0" "0" "0"
     systemctl daemon-reload
+    systemctl unmask bobarev-l2-ru.service 2>/dev/null || true
     systemctl enable bobarev-l2-ru.service
     systemctl restart bobarev-l2-ru.service
 
@@ -16253,7 +16254,7 @@ CONF_L2_VPS
         ufw route allow in on vxlan0 >/dev/null 2>&1 || true
     fi
 
-    cat > /etc/systemd/system/bobarev-l2-vps.service /etc/systemd/system/bobarev-l2-ru.service /usr/local/sbin/bobarev-l2-ru <<'UNIT_L2_VPS'
+    cat > /etc/systemd/system/bobarev-l2-vps.service <<'UNIT_L2_VPS'
 [Unit]
 Description=Bobarev L2 VXLAN VPS Master (vxlan0 + dnsmasq DHCP + NAT + QoS)
 After=network-online.target tailscaled.service
@@ -16272,6 +16273,7 @@ UNIT_L2_VPS
 
     l2_vxlan_apply_optimizations "vps" "" "$bw_down" "0" "0"
     systemctl daemon-reload
+    systemctl unmask bobarev-l2-vps.service 2>/dev/null || true
     systemctl enable bobarev-l2-vps.service
     systemctl restart bobarev-l2-vps.service
 
@@ -16435,6 +16437,7 @@ TIMER_L2_WD
 
     l2_vxlan_apply_optimizations "sbc" "$lan_if" "0" "$bw_up" "1"
     systemctl daemon-reload
+    systemctl unmask bobarev-l2-bridge.service 2>/dev/null || true
     systemctl enable bobarev-l2-bridge.service
     systemctl restart bobarev-l2-bridge.service
     systemctl enable bobarev-l2-watchdog.timer
@@ -17382,7 +17385,7 @@ mod_backup_manager() {
         local files_to_pack=()
         for item in /etc/sudoers /etc/sudoers.d /etc/ssh/sshd_config /etc/ssh/sshd_config.d \
             /etc/sysctl.d /etc/ufw /etc/default/ufw /etc/default/bobarev-router \
-            /etc/bobarev-router-v2 /etc/bobarev-l2 /etc/bobarev-tailscale /etc/systemd/system/bobarev-l2-bridge.service /etc/systemd/system/bobarev-l2-vps.service /etc/systemd/system/bobarev-l2-dns.service /etc/systemd/system/bobarev-l2-watchdog.service /etc/systemd/system/bobarev-l2-watchdog.timer /usr/local/sbin/bobarev-l2-bridge /usr/local/sbin/bobarev-l2-vps /usr/local/sbin/bobarev-l2-watchdog /etc/sysctl.d/99-bobarev-l2.conf /var/lib/bobarev-shell-mullvad/config \
+            /etc/bobarev-router-v2 /etc/bobarev-l2 /etc/bobarev-tailscale /etc/systemd/system/bobarev-l2-bridge.service /etc/systemd/system/bobarev-l2-vps.service /etc/systemd/system/bobarev-l2-ru.service /usr/local/sbin/bobarev-l2-ru /etc/systemd/system/bobarev-l2-dns.service /etc/systemd/system/bobarev-l2-watchdog.service /etc/systemd/system/bobarev-l2-watchdog.timer /usr/local/sbin/bobarev-l2-bridge /usr/local/sbin/bobarev-l2-vps /usr/local/sbin/bobarev-l2-watchdog /etc/sysctl.d/99-bobarev-l2.conf /var/lib/bobarev-shell-mullvad/config \
             /var/lib/bobarev-shell-mullvad/client-links.txt /var/lib/bobarev-shell-mullvad/vless-links.txt \
             /usr/local/lib/bobarev-shell /etc/systemd/system/bobarev-shell-return.service \
             /etc/systemd/system/bobarev-shell-dns.service /etc/default/bobarev-netfilter \

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Bobarev Shell v3.22.27 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.29 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.

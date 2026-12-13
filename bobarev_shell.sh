@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.22 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.23 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.22"
+SCRIPT_VERSION="3.22.23"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15082,7 +15082,7 @@ BR26_LEGACY
  cat > /etc/systemd/system/bobarev-router-v2.service <<'UNIT'
 [Unit]
 Description=Local IPv4 router
-After=network-online.target tailscaled.service ufw.service
+After=network-online.target tailscaled.service ufw.service bobarev-usque-tun.service
 Wants=network-online.target tailscaled.service
 [Service]
 Type=oneshot
@@ -15733,6 +15733,17 @@ if [[ "$OUT" == tailscale0 ]]; then
   sleep 2
  done
  [[ "$ready" == true ]] || { echo 'Нет маршрута exit node. Guard снят.'; guard_clean; exit 1; }
+fi
+if [[ "$OUT" == usque0 ]]; then
+ usque_ready=false
+ for attempt in {1..45}; do
+  if ip link show dev usque0 >/dev/null 2>&1 && ip -4 -o addr show dev usque0 2>/dev/null | grep -q 'inet '; then
+   usque_ready=true
+   break
+  fi
+  sleep 2
+ done
+ [[ "$usque_ready" == true ]] || { echo 'Интерфейс usque0 не поднялся за 90 секунд. Guard снят.' >&2; guard_clean; exit 1; }
 fi
 # Missing custom interfaces are not created implicitly.
 for dev in "${LANS[@]}" "$OUT"; do ip link show dev "$dev" >/dev/null || { echo "Отсутствует интерфейс $dev. Сначала создайте его."; exit 1; }; done

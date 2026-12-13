@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.18 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.19 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.18"
+SCRIPT_VERSION="3.22.19"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15827,6 +15827,14 @@ for i in "${!LANS[@]}"; do
 iptables -w 5 -I FORWARD 2 -j BR2_FWD
 iptables -w 5 -t nat -I POSTROUTING 1 -j BR2_NAT
 iptables -w 5 -t mangle -I FORWARD 1 -j BR2_MSS
+if [[ "$OUT" != usque0 ]]; then
+ for lan_if in "${LANS[@]}"; do
+  while ip -4 rule del priority 113 iif "$lan_if" lookup 208 2>/dev/null; do :; done
+ done
+ if [[ -f /usr/local/bin/bobarev-usque-tun-up.sh ]] && grep -q '^ROUTE_LAN="true"' /usr/local/bin/bobarev-usque-tun-up.sh 2>/dev/null; then
+  sed -i 's/^ROUTE_LAN="true"/ROUTE_LAN="false"/' /usr/local/bin/bobarev-usque-tun-up.sh 2>/dev/null || true
+ fi
+fi
 python3 /usr/local/sbin/bobarev-router-routes.py ensure "${networkd_pairs[@]}"
 for i in "${!LANS[@]}"; do
  ip -4 rule add pref "$((5100+i))" iif "${LANS[i]}" lookup "$((199+i))"

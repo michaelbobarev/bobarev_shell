@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.19 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.21 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.19"
+SCRIPT_VERSION="3.22.21"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15138,77 +15138,10 @@ UNIT
  echo 'Применено. Маршруты в обе стороны проверены. Откройте сайт и проверьте IP с LAN-клиента.' 
  )
 }
-br49_netperf() {
- local c ifaces='' svc=/etc/systemd/system/bobarev-netperf.service bin=/usr/local/sbin/bobarev-netperf-apply
- local def='' wan='' cpu_mask='' ncpu
- if [[ -r /etc/bobarev-router-v2/config ]]; then
-  source /etc/bobarev-router-v2/config
-  def="${LANS[*]}"
- fi
- wan=$(ip -4 route show default 2>/dev/null | awk '$1=="default"{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1);exit}}')
- [[ -n "$wan" && "$wan" != tailscale0 ]] && def="$def $wan"
- ncpu=$(nproc 2>/dev/null || echo 1)
- cpu_mask=$(python3 -c "print(hex((1<<int('$ncpu'))-1)[2:])")
- while true; do
-  smart_menu 'Ускорение сети' "Распределяет обработку пакетов по ядрам (RPS/XPS) и ставит fq_codel на очереди интерфейсов.
-Текущие интерфейсы: ${def:-не определены}.
-CPU mask: $cpu_mask.
-Изменения применяются сразу; сервис включается в автозагрузку." 24 "${WT_WIDTH:-85}" 3 c 1 'Включить / обновить' 2 'Отключить и удалить' 0 'Назад' || return 0
-  case "$c" in
-   0) return 0 ;;
-   1) br26_input 'Интерфейсы через пробел (LAN и WAN; tailscale0 не нужен)' "$def" ifaces || continue
-      local ok=true i
-      for i in $ifaces; do
-       [[ "$i" =~ ^[A-Za-z0-9._-]+$ && -e "/sys/class/net/$i" ]] || { echo "Интерфейс $i не найден."; ok=false; }
-      done
-      [[ "$ok" == true ]] || { pause_enter; continue; }
-      nm_yes "Настроить ускорение сети для: $ifaces?" || continue
-      cat > "$bin" <<BR49_NETPERF
-#!/bin/bash
-set -euo pipefail
-for iface in $ifaces; do
- for q in /sys/class/net/\$iface/queues/rx-*/rps_cpus; do
-  [[ -e "\$q" ]] && echo "$cpu_mask" > "\$q" 2>/dev/null || true
- done
- for q in /sys/class/net/\$iface/queues/tx-*/xps_cpus; do
-  [[ -e "\$q" ]] && echo "$cpu_mask" > "\$q" 2>/dev/null || true
- done
- if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "")" = "bbr" ]; then
-  tc qdisc replace dev "\$iface" root fq limit 30000 flow_limit 10000 2>/dev/null || tc qdisc replace dev "\$iface" root fq_codel 2>/dev/null || true
- else
-  tc qdisc replace dev "\$iface" root fq_codel 2>/dev/null || true
- fi
-done
-BR49_NETPERF
-      chmod 700 "$bin" || return 1
-      cat > "$svc" <<BR49_UNIT
-[Unit]
-Description=Bobarev network acceleration (RPS/XPS, fq_codel)
-After=network.target
-[Service]
-Type=oneshot
-ExecStart=$bin
-RemainAfterExit=yes
-[Install]
-WantedBy=multi-user.target
-BR49_UNIT
-      systemctl daemon-reload || return 1
-      systemctl enable --now bobarev-netperf.service || return 1
-      echo 'Применено. Проверка: tc qdisc show; cat /sys/class/net/*/queues/rx-*/rps_cpus' ;;
-   2) nm_yes 'Отключить и удалить настройки ускорения сети?' || continue
-      systemctl disable --now bobarev-netperf.service 2>/dev/null || true
-      rm -f "$svc" "$bin"
-      systemctl daemon-reload || true
-      echo 'Удалено. Очереди/настройки ядер не восстанавливаются автоматически.' ;;
-  esac
-  pause_enter
- done
-}
-
 mod_router_sbc() {
  local choice=''
  while true; do
-  smart_menu 'Режим локального маршрутизатора' 'Выберите действие.' 15 "${WT_WIDTH:-85}" 4 choice 1 'Статус' 2 'Настроить' 3 'Ускорение сети' 0 'Назад' || return 0
+  smart_menu 'Режим локального маршрутизатора' 'Выберите действие.' 14 "${WT_WIDTH:-85}" 3 choice 1 'Статус' 2 'Настроить' 0 'Назад' || return 0
   case "$choice" in
    0) return 0 ;;
    1) if [[ -f /etc/bobarev-router-v2/config ]]; then
@@ -15223,7 +15156,6 @@ mod_router_sbc() {
       else echo 'Маршрутизатор не настроен. Выберите «Настроить».'; fi
       pause_enter ;;
    2) mod_router_sbc_setup || true; pause_enter ;;
-   3) br49_netperf || true; pause_enter ;;
   esac
  done
 }
@@ -15539,6 +15471,13 @@ for dev in "${all_devs[@]}"; do
    [[ -d "$q" && -w "$q/xps_cpus" ]] || continue
    { printf '%s\n' "$cpu_mask" > "$q/xps_cpus"; } 2>/dev/null || true
   done
+  if command -v tc >/dev/null 2>&1; then
+   if [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '')" == "bbr" ]]; then
+    tc qdisc replace dev "$dev" root fq limit 30000 flow_limit 10000 2>/dev/null || tc qdisc replace dev "$dev" root fq_codel 2>/dev/null || true
+   else
+    tc qdisc replace dev "$dev" root fq_codel 2>/dev/null || true
+   fi
+  fi
  fi
  done
 if ! iptables -w 5 -t mangle -C FORWARD -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; then

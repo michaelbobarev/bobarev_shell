@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.21 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.22 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.21"
+SCRIPT_VERSION="3.22.22"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3293,7 +3293,7 @@ verify_usque_masque_ip() {
     if is_usque_tun_active; then
         use_tun=true
         tun_v4=$(ip -4 -o addr show dev usque0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
-        curl_via=(--interface "${tun_v4:-usque0}")
+        curl_via=(--interface usque0)
         echo -e "${C_BLUE} Комплексная проверка цепочки: Xray / Exit Node -> L3-шлюз usque0 (mark 520 / table 208) -> CDN Cloudflare...${C_RESET}"
     else
         echo -e "${C_BLUE} Комплексная проверка цепочки: Xray VLESS-REALITY -> Usque MASQUE (127.0.0.1:1080) -> CDN Cloudflare...${C_RESET}"
@@ -3320,10 +3320,10 @@ verify_usque_masque_ip() {
     fi
 
     if systemctl is-active --quiet bobarev-xray.service 2>/dev/null && ss -Hltn 2>/dev/null | awk '$4 ~ /:10808$/ {found=1} END{exit !found}'; then
-        xray_pipe_ip=$(curl -4 -fsS --max-time 10 --socks5-hostname 127.0.0.1:10808 https://ifconfig.me 2>/dev/null | tr -d '[:space:]' || true)
-        page_code=$(curl -4 -fsSL --max-time 10 --socks5-hostname 127.0.0.1:10808 -o /dev/null -w "%{http_code}" https://www.google.com 2>/dev/null || true)
+        xray_pipe_ip=$(curl -4 -fsS --max-time 12 --socks5-hostname 127.0.0.1:10808 https://ifconfig.me 2>/dev/null | tr -d '[:space:]' || true)
+        page_code=$(curl -4 -sSL --max-time 15 --socks5-hostname 127.0.0.1:10808 -o /dev/null -w "%{http_code}" https://www.google.com 2>/dev/null || true)
     else
-        page_code=$(curl -4 -fsSL --max-time 10 "${curl_via[@]}" -o /dev/null -w "%{http_code}" https://www.google.com 2>/dev/null || true)
+        page_code=$(curl -4 -sSL --max-time 15 "${curl_via[@]}" -o /dev/null -w "%{http_code}" https://www.google.com 2>/dev/null || true)
     fi
 
     local wan_dev pub_ip pub_ip6

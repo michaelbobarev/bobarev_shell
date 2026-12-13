@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.23 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.24 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.23"
+SCRIPT_VERSION="3.22.24"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3073,13 +3073,27 @@ scan_and_select_usque_endpoint() {
     [ ! -s /etc/usque/config.json ] && return 1
     [ ! -x /usr/local/bin/usque ] && return 1
     echo -e "${C_BLUE} Автосканирование рабочих MASQUE-эндпоинтов и режимов (--http2 / QUIC порты)...${C_RESET}"
+    local was_tun_active="false"
+    if systemctl is-active --quiet bobarev-usque-tun.service 2>/dev/null; then
+        was_tun_active="true"
+        systemctl stop bobarev-usque-tun.service 2>/dev/null || true
+    fi
     local res=""
-    res=$(python3 - << 'PY_SCAN' 2>/dev/null || true
-import json, subprocess, time, os
+    res=$(python3 - << 'PY_SCAN' || true
+import json, subprocess, time, os, sys
 
 cfg_path = "/etc/usque/config.json"
 data = json.load(open(cfg_path))
 cur_ip = data.get("endpoint_v4") or "162.159.198.2"
+
+all_ips = [
+    cur_ip,
+    "162.159.199.1", "162.159.199.2",
+    "162.159.198.2", "162.159.198.1",
+    "162.159.197.1", "162.159.197.2",
+    "188.114.96.1", "188.114.97.1",
+    "162.159.192.1", "162.159.193.1", "162.159.195.1",
+]
 
 candidates = []
 seen = set()
@@ -3089,17 +3103,25 @@ def add(ip, port, h2):
         seen.add(k)
         candidates.append(k)
 
-# Сначала проверяем альтернативные QUIC-порты (включая 1701/500/4500/2408/4443), затем TCP+TLS HTTP/2
-for port in [1701, 500, 4500, 4443, 2408, 443]:
+# 1. Быстрая проверка текущего IP (QUIC 1701/500/4500/443 + HTTP/2)
+for port in [1701, 500, 4500, 443]:
     add(cur_ip, port, False)
-for ip in ["162.159.198.2", "162.159.198.1", "162.159.197.1", "188.114.96.1", "188.114.97.1"]:
-    for port in [443, 1701, 4500, 500]:
-        add(ip, port, False)
-for ip in [cur_ip, "162.159.198.2", "162.159.198.1", "162.159.197.1", "162.159.197.2", "162.159.199.1", "188.114.96.1"]:
+add(cur_ip, 443, True)
+
+# 2. HTTP/2 на основных адресах (чтобы не ждать все UDP-порты при блокировке QUIC)
+for ip in ["162.159.198.2", "162.159.198.1", "162.159.197.1", "162.159.199.1", "188.114.96.1", "188.114.97.1"]:
     add(ip, 443, True)
 
+# 3. Полный перебор QUIC-портов по расширенному пулу Cloudflare MASQUE (включая 162.159.199.1/2 и 192/193/195)
+for ip in all_ips:
+    for port in [1701, 500, 4500, 443, 2408, 4443]:
+        add(ip, port, False)
+
 tmp_cfg = "/tmp/usque_scan.json"
-for ip, port, h2 in candidates:
+total = len(candidates)
+for idx, (ip, port, h2) in enumerate(candidates, 1):
+    mode = "--http2" if h2 else f"QUIC:{port}"
+    print(f"   [{idx}/{total}] {ip} ({mode})...", end=" ", file=sys.stderr, flush=True)
     d = dict(data)
     d["endpoint_v4"] = ip
     d["endpoint_h2_v4"] = ip
@@ -3109,9 +3131,9 @@ for ip, port, h2 in candidates:
     if h2:
         cmd.append("--http2")
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(3.0)
+    time.sleep(2.5)
     r = subprocess.run(
-        ["curl", "-4sS", "--max-time", "4", "--socks5-hostname", "127.0.0.1:10819", "https://1.1.1.1/cdn-cgi/trace"],
+        ["curl", "-4sS", "--max-time", "3", "--socks5-hostname", "127.0.0.1:10819", "https://1.1.1.1/cdn-cgi/trace"],
         capture_output=True, text=True
     )
     p.terminate()
@@ -3120,6 +3142,7 @@ for ip, port, h2 in candidates:
     except Exception:
         p.kill()
     if "warp=" in r.stdout or "ip=" in r.stdout:
+        print("OK", file=sys.stderr, flush=True)
         data["endpoint_v4"] = ip
         data["endpoint_h2_v4"] = ip
         with open(cfg_path, "w") as f:
@@ -3132,6 +3155,7 @@ for ip, port, h2 in candidates:
             flags.extend(["-P", str(port)])
         print(f"{ip}|{port}|{' '.join(flags)}")
         break
+    print("таймаут", file=sys.stderr, flush=True)
 
 if os.path.exists(tmp_cfg):
     os.remove(tmp_cfg)
@@ -3146,6 +3170,7 @@ PY_SCAN
         echo -e "${C_GREEN} ✔ Найден рабочий MASQUE-эндпоинт: ${win_ip}:${win_port} (${win_flags:-QUIC})${C_RESET}"
         return 0
     fi
+    [ "$was_tun_active" = "true" ] && systemctl start bobarev-usque-tun.service 2>/dev/null || true
     return 1
 }
 

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.30 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.32 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.30"
+SCRIPT_VERSION="3.22.32"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15407,7 +15407,7 @@ l2_vxlan_apply_optimizations() {
     modprobe vxlan 2>/dev/null || true
 
     cat > /etc/sysctl.d/99-bobarev-l2.conf <<SYSCTL_L2
-# Bobarev Shell L2 VXLAN Bridge Optimizations (v3.22.30)
+# Bobarev Shell L2 VXLAN Bridge Optimizations (v3.22.32)
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.ipv4.conf.all.rp_filter = 0
@@ -15893,6 +15893,201 @@ L2_WD_BIN
     chmod 755 /usr/local/sbin/bobarev-l2-watchdog
 }
 
+
+l2_vxlan_write_runtime_ru() {
+    cat > /usr/local/sbin/bobarev-l2-ru <<'L2_RU_BIN'
+#!/usr/bin/env bash
+set -euo pipefail
+CONFIG="/etc/bobarev-l2/config"
+[[ -r "$CONFIG" ]] || { echo "Missing $CONFIG" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$CONFIG"
+
+wait_for_ts() {
+    local i=0 ts_ip=""
+    while (( i < 45 )); do
+        ts_ip=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+        if [[ -n "$ts_ip" ]] && ip link show dev tailscale0 >/dev/null 2>&1; then
+            echo "$ts_ip"
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+start_l2() {
+    local local_ts_ip="${TS_LOCAL_IP:-}"
+    local detected_ts_ip=""
+    detected_ts_ip=$(wait_for_ts || true)
+    [[ -n "$detected_ts_ip" ]] && local_ts_ip="$detected_ts_ip"
+    [[ -n "$local_ts_ip" && -n "${TS_PEER_IP:-}" ]] || { echo "Tailscale IPs not ready" >&2; exit 1; }
+
+    local vni="${L2_VNI:-42}"
+    local mtu="${L2_MTU:-1220}"
+    local ru_ip="${L2_RU_IP:-10.77.0.2}"
+    local gw_ip="${L2_GW_IP:-10.77.0.1}"
+
+    ip link del vxlan0 2>/dev/null || true
+    ip link add vxlan0 type vxlan id "$vni" local "$local_ts_ip" remote "$TS_PEER_IP" dstport 4789 dev tailscale0
+    ip link set dev vxlan0 mtu "$mtu" txqueuelen 500 up
+    ip addr replace "${ru_ip}/24" dev vxlan0
+
+    sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.vxlan0.rp_filter=0 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.tailscale0.rp_filter=0 >/dev/null 2>&1 || true
+    sysctl -p /etc/sysctl.d/99-bobarev-l2.conf >/dev/null 2>&1 || true
+
+    # Policy routing table 177: only traffic bound to L2_RU_IP (Xray sendThrough) exits via L2 VXLAN
+    ip -4 route replace default via "$gw_ip" dev vxlan0 table 177
+    ip -4 rule del from "$ru_ip" lookup 177 priority 177 2>/dev/null || true
+    ip -4 rule add from "$ru_ip" lookup 177 priority 177
+
+    if modprobe sch_cake 2>/dev/null || tc qdisc help 2>&1 | grep -qi cake; then
+        tc qdisc replace dev vxlan0 root cake besteffort 2>/dev/null || tc qdisc replace dev vxlan0 root fq_codel 2>/dev/null || true
+        tc qdisc replace dev tailscale0 root cake besteffort 2>/dev/null || tc qdisc replace dev tailscale0 root fq_codel 2>/dev/null || true
+    else
+        tc qdisc replace dev vxlan0 root fq_codel 2>/dev/null || true
+        tc qdisc replace dev tailscale0 root fq_codel 2>/dev/null || true
+    fi
+}
+
+stop_l2() {
+    if [[ -r /etc/bobarev-l2/config ]]; then
+        # shellcheck source=/dev/null
+        source /etc/bobarev-l2/config || true
+        [[ -n "${L2_RU_IP:-}" ]] && ip -4 rule del from "${L2_RU_IP}" lookup 177 priority 177 2>/dev/null || true
+    fi
+    ip -4 route flush table 177 2>/dev/null || true
+    ip link del vxlan0 2>/dev/null || true
+}
+
+case "${1:-start}" in
+    start) start_l2 ;;
+    stop) stop_l2 ;;
+    *) echo "Usage: $0 {start|stop}" >&2; exit 1 ;;
+esac
+L2_RU_BIN
+    chmod 755 /usr/local/sbin/bobarev-l2-ru
+}
+
+l2_vxlan_bind_xray() {
+    local bind_ip="${1:-}"
+    local cfg="/etc/xray/config.json"
+    [[ -f "$cfg" ]] || return 1
+    cp -a "$cfg" "${cfg}.l2bak" 2>/dev/null || true
+    python3 - "$cfg" "$bind_ip" <<'PY_XRAY_L2'
+import json, sys
+cfg_path, bind_ip = sys.argv[1], sys.argv[2]
+with open(cfg_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+changed = False
+for ob in data.get("outbounds", []):
+    if ob.get("protocol") == "freedom":
+        if bind_ip:
+            if ob.get("sendThrough") != bind_ip:
+                ob["sendThrough"] = bind_ip
+                changed = True
+        else:
+            if "sendThrough" in ob:
+                del ob["sendThrough"]
+                changed = True
+if changed:
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+PY_XRAY_L2
+    if systemctl is-active --quiet bobarev-xray.service 2>/dev/null || systemctl is-enabled --quiet bobarev-xray.service 2>/dev/null; then
+        systemctl restart bobarev-xray.service 2>/dev/null || true
+    fi
+}
+
+l2_vxlan_setup_ru_relay() {
+    echo -e "${C_CYAN}=== НАСТРОЙКА VPS РФ (КАСКАД: VLESS-XRAY -> L2 VXLAN -> ЗАРУБЕЖНЫЙ VPS) ===${C_RESET}"
+    if ! command -v tailscale >/dev/null 2>&1; then
+        echo -e "${C_RED}Tailscale не установлен. Сначала настройте пункт 3 (Tailscale).${C_RESET}"
+        return 1
+    fi
+    local ts_local=""
+    ts_local=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+    if [[ -z "$ts_local" ]]; then
+        echo -e "${C_RED}У этого VPS нет Tailscale IPv4. Подключите Tailscale.${C_RESET}"
+        return 1
+    fi
+    echo -e "Локальный Tailscale IPv4 VPS РФ: ${C_GREEN}${ts_local}${C_RESET}"
+
+    local peer_ip=""
+    l2_vxlan_pick_peer_ip "Tailscale IPv4 Зарубежного VPS (L2 Master)" "" peer_ip || return 0
+
+    local vni="42" mtu="1220" ru_ip="10.77.0.2" gw_ip="10.77.0.1"
+    prompt_default "VXLAN VNI (должен совпадать с Зарубежным VPS):" "42" vni
+    [[ "$MODULE_CANCELED" == true ]] && return 0
+    prompt_default "Локальный L2-адрес этого VPS РФ (вне DHCP-пула .50-.150):" "10.77.0.2" ru_ip
+    [[ "$MODULE_CANCELED" == true ]] && return 0
+    prompt_default "Шлюз Зарубежного VPS (L2 Master):" "10.77.0.1" gw_ip
+    [[ "$MODULE_CANCELED" == true ]] && return 0
+    prompt_default "MTU для vxlan0:" "1220" mtu
+    [[ "$MODULE_CANCELED" == true ]] && return 0
+
+    mkdir -p /etc/bobarev-l2
+    cat > /etc/bobarev-l2/config <<CONF_L2_RU
+ROLE="ru-relay"
+L2_TRANSPORT="tailscale"
+TS_LOCAL_IP="${ts_local}"
+TS_PEER_IP="${peer_ip}"
+L2_VNI="${vni}"
+L2_MTU="${mtu}"
+L2_RU_IP="${ru_ip}"
+L2_GW_IP="${gw_ip}"
+L2_BW_DOWN="0"
+L2_BW_UP="0"
+CONF_L2_RU
+    chmod 600 /etc/bobarev-l2/config
+
+    l2_vxlan_write_runtime_ru
+
+    if command -v ufw >/dev/null 2>&1; then
+        ufw allow in on tailscale0 proto udp to any port 4789 >/dev/null 2>&1 || true
+    fi
+
+    cat > /etc/systemd/system/bobarev-l2-ru.service <<'UNIT_L2_RU'
+[Unit]
+Description=Bobarev L2 VXLAN RU Relay (vxlan0 + table 177 for Xray)
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/bobarev-l2-ru start
+ExecStop=/usr/local/sbin/bobarev-l2-ru stop
+
+[Install]
+WantedBy=multi-user.target
+UNIT_L2_RU
+
+    l2_vxlan_apply_optimizations "sbc" "" "0" "0" "0"
+    systemctl daemon-reload
+    systemctl enable bobarev-l2-ru.service
+    systemctl restart bobarev-l2-ru.service
+
+    if [[ -f /etc/xray/config.json ]]; then
+        l2_vxlan_bind_xray "$ru_ip"
+        echo -e "${C_GREEN}Xray (/etc/xray/config.json) привязан к L2-выходу (${ru_ip}) и перезапущен!${C_RESET}"
+    else
+        echo -e "${C_YELLOW}Файл /etc/xray/config.json не найден. Установите VLESS (Пункт 2 -> 1) и повторно запустите этот пункт для привязки Xray.${C_RESET}"
+    fi
+
+    echo -e "${C_BLUE}Проверка выхода в интернет через L2 VXLAN (${ru_ip} -> ${gw_ip}):${C_RESET}"
+    local ext_ip=""
+    ext_ip=$(curl -4 -sS --max-time 6 --interface "$ru_ip" https://ifconfig.me 2>/dev/null || true)
+    if [[ -n "$ext_ip" ]]; then
+        echo -e "Внешний IP через L2-каскад: ${C_GREEN}${ext_ip}${C_RESET}"
+    else
+        echo -e "${C_YELLOW}Не удалось получить ответ через ${ru_ip} — проверьте, что на Зарубежном VPS запущен L2 Master (пункт 1).${C_RESET}"
+    fi
+}
+
 l2_vxlan_setup_adblock_dns_vps() {
     echo -e "${C_CYAN}=== ФИЛЬТРУЮЩИЙ DNS НА 10.77.0.1 (VPS) ===${C_RESET}"
     if ! command -v dnsmasq >/dev/null 2>&1; then
@@ -16058,7 +16253,7 @@ CONF_L2_VPS
         ufw route allow in on vxlan0 >/dev/null 2>&1 || true
     fi
 
-    cat > /etc/systemd/system/bobarev-l2-vps.service <<'UNIT_L2_VPS'
+    cat > /etc/systemd/system/bobarev-l2-vps.service /etc/systemd/system/bobarev-l2-ru.service /usr/local/sbin/bobarev-l2-ru <<'UNIT_L2_VPS'
 [Unit]
 Description=Bobarev L2 VXLAN VPS Master (vxlan0 + dnsmasq DHCP + NAT + QoS)
 After=network-online.target tailscaled.service
@@ -16259,7 +16454,7 @@ l2_vxlan_status_diag() {
     fi
     echo "--- Службы ---"
     local u st
-    for u in bobarev-l2-vps.service bobarev-l2-dns.service bobarev-l2-bridge.service bobarev-l2-watchdog.timer; do
+    for u in bobarev-l2-vps.service bobarev-l2-dns.service bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-watchdog.timer; do
         st=$(systemctl is-active "$u" 2>/dev/null) || [[ -n "$st" ]] || st="inactive"
         printf "%-30s %s\n" "$u" "$st"
     done
@@ -16300,7 +16495,8 @@ l2_vxlan_switch_to_l3() {
     if ! prompt_yn "Остановить L2 VXLAN мост и (если настроен) вернуть штатный L3-маршрутизатор?" "false"; then
         return 0
     fi
-    systemctl disable --now bobarev-l2-watchdog.timer bobarev-l2-bridge.service bobarev-l2-dns.service bobarev-l2-vps.service 2>/dev/null || true
+    systemctl disable --now bobarev-l2-watchdog.timer bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-dns.service bobarev-l2-vps.service 2>/dev/null || true
+    [[ -f /etc/xray/config.json ]] && l2_vxlan_bind_xray "" 2>/dev/null || true
     rm -f /run/bobarev-l2-failover.active /run/bobarev-l2-watchdog.fails
     if [[ -r /etc/bobarev-l2/config ]]; then
         # shellcheck source=/dev/null
@@ -16322,9 +16518,9 @@ l2_vxlan_switch_to_l3() {
 manage_l2_vxlan_bridge_menu() {
     local l2_choice=""
     while true; do
-        if ! smart_menu "L2 VXLAN мост (VPS <-> SBC)" "Прозрачный Ethernet-мост (Tailscale/WireGuard + CAKE + IRQ + Failover):" 18 "${WT_WIDTH:-85}" 7 l2_choice \
+        if ! smart_menu "L2 VXLAN мост (VPS <-> SBC)" "Прозрачный Ethernet-мост для LAN/SBC (Tailscale/WG + CAKE + IRQ + Failover):" 18 "${WT_WIDTH:-85}" 7 l2_choice \
             1 "Настроить VPS-сервер (L2 Master: VXLAN + DHCP + NAT + QoS)" \
-            2 "Настроить SBC/Шлюз (L2 Bridge: VXLAN + br0 + Watchdog + IRQ)" \
+            2 "Настроить SBC/NanoPi (L2 Bridge: VXLAN + br0 + Watchdog + IRQ)" \
             3 "Статус, пинг, FDB/DHCP и диагностика MTU" \
             4 "Переприменить оптимизации (BBR + CAKE + IRQ + ethtool)" \
             5 "Настроить фильтрующий DNS на 10.77.0.1 (VPS Adblock)" \
@@ -16350,6 +16546,27 @@ manage_l2_vxlan_bridge_menu() {
                 ;;
             5) l2_vxlan_setup_adblock_dns_vps || true; pause_enter ;;
             6) l2_vxlan_switch_to_l3 || true; pause_enter ;;
+        esac
+    done
+}
+
+manage_l2_vxlan_cascade_menu() {
+    local c_choice=""
+    while true; do
+        if ! smart_menu "Каскад: VLESS-XHTTP + L2 VXLAN (Tailscale)" "Цепочка: Клиент -> VLESS (VPS РФ) -> L2 VXLAN (Tailscale) -> Зарубежный VPS:" 16 "${WT_WIDTH:-85}" 5 c_choice \
+            1 "Настроить Зарубежный VPS (L2 Master: VXLAN + NAT + QoS)" \
+            2 "Настроить VPS РФ (Каскад: VLESS-Xray -> L2 VXLAN -> Зарубеж)" \
+            3 "Статус, пинг, FDB и диагностика MTU" \
+            4 "Отвязать Xray / Остановить L2-каскад" \
+            0 "Назад"; then
+            return 0
+        fi
+        case "$c_choice" in
+            0) return 0 ;;
+            1) l2_vxlan_setup_vps || true; pause_enter ;;
+            2) l2_vxlan_setup_ru_relay || true; pause_enter ;;
+            3) l2_vxlan_status_diag || true; pause_enter ;;
+            4) l2_vxlan_switch_to_l3 || true; pause_enter ;;
         esac
     done
 }
@@ -17081,7 +17298,7 @@ mod_network_reset() {
  echo '--- NAT / MASQUERADE ---'
  iptables -t nat -S POSTROUTING 2>/dev/null | grep -E 'MASQUERADE|SNAT' || true
  echo '--- Активные сетевые службы ---'
- for unit in bobarev-router-v2 bobarev-router-dhcp bobarev-l2-bridge bobarev-l2-vps bobarev-l2-dns bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net bobarev-usque-tun hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
+ for unit in bobarev-router-v2 bobarev-router-dhcp bobarev-l2-bridge bobarev-l2-vps bobarev-l2-ru bobarev-l2-dns bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net bobarev-usque-tun hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
   [[ -f "/etc/systemd/system/$unit.service" ]] || continue
   printf '%-32s %s\n' "$unit" "$(systemctl is-active "$unit.service" 2>/dev/null || echo unknown)"
  done
@@ -17106,7 +17323,7 @@ mod_network_reset() {
    items+=('TS_ADV' 'Отключить анонсирование сервера как exit node' OFF)
   fi
  fi
- for unit in bobarev-l2-bridge bobarev-l2-vps bobarev-l2-dns bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net bobarev-usque-tun hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
+ for unit in bobarev-l2-bridge bobarev-l2-vps bobarev-l2-ru bobarev-l2-dns bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net bobarev-usque-tun hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
   [[ -f "/etc/systemd/system/$unit.service" ]] || continue
   local state
   state="$(systemctl is-active "$unit.service" 2>/dev/null || echo unknown)"
@@ -20314,7 +20531,7 @@ menu_connections_proxies() {
     while true; do
         MODULE_CANCELED=false
         local sub_choice=""
-        if ! smart_menu "🌍 ПРОКСИ, VPN И КАСКАДЫ" "Выберите топологию (без остановки активных сервисов, SSH и Tailscale):" 22 "$WT_WIDTH" 11 sub_choice \
+        if ! smart_menu "🌍 ПРОКСИ, VPN И КАСКАДЫ" "Выберите топологию (без остановки активных сервисов, SSH и Tailscale):" 23 "$WT_WIDTH" 12 sub_choice \
             "1" "Автономный сервер: VLESS-XHTTP (Чистый IP / MASQUE / WG)" \
             "2" "Каскад: VLESS-XHTTP + Finalmask (+ MASQUE)" \
             "3" "Каскад: VLESS-XHTTP + Hysteria 2 QUIC (+ MASQUE)" \
@@ -20325,6 +20542,7 @@ menu_connections_proxies() {
             "8" "Отдельный шлюз Cloudflare MASQUE (usque0 TUN + SOCKS5 :1080)" \
             "9" "Аварийный канал XDNS (VLESS + mKCP поверх DNS 53/udp)" \
             "10" "Прозрачный Xray-релей (РФ 443 -> IPv6/IPv4 -> Зарубеж PQC)" \
+            "11" "Каскад / Шлюз: VLESS-XHTTP + L2 VXLAN (Tailscale)" \
             "0" "⬅ Назад"; then
             return 0
         fi
@@ -20341,6 +20559,7 @@ menu_connections_proxies() {
             8) manage_standalone_masque_submenu || true ;;
             9) manage_emergency_xdns_menu || true ;;
             10) manage_transparent_xray_relay_menu || true ;;
+            11) manage_l2_vxlan_cascade_menu || true ;;
         esac
     done
 }

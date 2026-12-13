@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.24 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.25 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.24"
+SCRIPT_VERSION="3.22.25"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3080,7 +3080,8 @@ scan_and_select_usque_endpoint() {
     fi
     local res=""
     res=$(python3 - << 'PY_SCAN' || true
-import json, subprocess, time, os, sys
+import json, subprocess, time, os, sys, socket
+from concurrent.futures import ThreadPoolExecutor
 
 cfg_path = "/etc/usque/config.json"
 data = json.load(open(cfg_path))
@@ -3103,62 +3104,136 @@ def add(ip, port, h2):
         seen.add(k)
         candidates.append(k)
 
-# 1. Быстрая проверка текущего IP (QUIC 1701/500/4500/443 + HTTP/2)
+# 1. Быстрая пачка для текущего IP (QUIC 1701/500/4500/443 + HTTP/2)
 for port in [1701, 500, 4500, 443]:
     add(cur_ip, port, False)
 add(cur_ip, 443, True)
 
-# 2. HTTP/2 на основных адресах (чтобы не ждать все UDP-порты при блокировке QUIC)
+# 2. HTTP/2 по основным адресам (отсеиваются TCP-префильтром за 1 сек при блокировке 443)
 for ip in ["162.159.198.2", "162.159.198.1", "162.159.197.1", "162.159.199.1", "188.114.96.1", "188.114.97.1"]:
     add(ip, 443, True)
 
-# 3. Полный перебор QUIC-портов по расширенному пулу Cloudflare MASQUE (включая 162.159.199.1/2 и 192/193/195)
+# 3. Полный пул QUIC-портов по всем резервным адресам Cloudflare MASQUE
 for ip in all_ips:
     for port in [1701, 500, 4500, 443, 2408, 4443]:
         add(ip, port, False)
 
-tmp_cfg = "/tmp/usque_scan.json"
-total = len(candidates)
-for idx, (ip, port, h2) in enumerate(candidates, 1):
-    mode = "--http2" if h2 else f"QUIC:{port}"
-    print(f"   [{idx}/{total}] {ip} ({mode})...", end=" ", file=sys.stderr, flush=True)
-    d = dict(data)
-    d["endpoint_v4"] = ip
-    d["endpoint_h2_v4"] = ip
-    with open(tmp_cfg, "w") as f:
-        json.dump(d, f)
-    cmd = ["/usr/local/bin/usque", "socks", "-c", tmp_cfg, "-b", "127.0.0.1", "-p", "10819", "-P", str(port)]
-    if h2:
-        cmd.append("--http2")
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(2.5)
+def tcp_reachable(ip, port, timeout=1.0):
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+def probe_socks(local_port):
     r = subprocess.run(
-        ["curl", "-4sS", "--max-time", "3", "--socks5-hostname", "127.0.0.1:10819", "https://1.1.1.1/cdn-cgi/trace"],
+        ["curl", "-4sS", "--max-time", "3", "--socks5-hostname", f"127.0.0.1:{local_port}", "https://1.1.1.1/cdn-cgi/trace"],
         capture_output=True, text=True
     )
-    p.terminate()
-    try:
-        p.wait(timeout=2)
-    except Exception:
-        p.kill()
-    if "warp=" in r.stdout or "ip=" in r.stdout:
-        print("OK", file=sys.stderr, flush=True)
-        data["endpoint_v4"] = ip
-        data["endpoint_h2_v4"] = ip
-        with open(cfg_path, "w") as f:
-            json.dump(data, f, indent=2)
-        os.chmod(cfg_path, 0o600)
-        flags = []
-        if h2:
-            flags.append("--http2")
-        if port != 443:
-            flags.extend(["-P", str(port)])
-        print(f"{ip}|{port}|{' '.join(flags)}")
-        break
-    print("таймаут", file=sys.stderr, flush=True)
+    return ("warp=" in r.stdout or "ip=" in r.stdout)
 
-if os.path.exists(tmp_cfg):
-    os.remove(tmp_cfg)
+total = len(candidates)
+batch_size = 6
+base_port = 10820
+checked = 0
+winner = None
+active_procs = []
+tmp_files = []
+
+def cleanup_batch():
+    for p in active_procs:
+        try:
+            if p.poll() is None:
+                p.terminate()
+        except Exception:
+            pass
+    for p in active_procs:
+        try:
+            p.wait(timeout=1.5)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+    active_procs.clear()
+    for tf in tmp_files:
+        try:
+            if os.path.exists(tf):
+                os.remove(tf)
+        except Exception:
+            pass
+    tmp_files.clear()
+
+try:
+    idx = 0
+    while idx < total and winner is None:
+        batch = []
+        while idx < total and len(batch) < batch_size:
+            ip, port, h2 = candidates[idx]
+            idx += 1
+            if h2 and not tcp_reachable(ip, port, 1.0):
+                checked += 1
+                sys.stderr.write(f"
+   Сканирование: [{checked}/{total}] пропуск {ip}:443 (--http2 недоступен)...{' ' * 10}")
+                sys.stderr.flush()
+                continue
+            batch.append((ip, port, h2))
+
+        if not batch:
+            continue
+
+        batch_ips = ", ".join(dict.fromkeys(x[0] for x in batch[:3]))
+        sys.stderr.write(f"
+   Сканирование: [{checked}/{total}] пачка ({batch_ips})...{' ' * 14}")
+        sys.stderr.flush()
+
+        slots = []
+        for slot_i, (ip, port, h2) in enumerate(batch):
+            lport = base_port + slot_i
+            tcfg = f"/tmp/usque_scan_{slot_i}.json"
+            d = dict(data)
+            d["endpoint_v4"] = ip
+            d["endpoint_h2_v4"] = ip
+            with open(tcfg, "w") as f:
+                json.dump(d, f)
+            tmp_files.append(tcfg)
+            cmd = ["/usr/local/bin/usque", "socks", "-c", tcfg, "-b", "127.0.0.1", "-p", str(lport), "-P", str(port)]
+            if h2:
+                cmd.append("--http2")
+            p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            active_procs.append(p)
+            slots.append((ip, port, h2, lport))
+
+        time.sleep(2.3)
+        with ThreadPoolExecutor(max_workers=len(slots)) as ex:
+            results = list(ex.map(lambda s: probe_socks(s[3]), slots))
+
+        checked += len(batch)
+        for (ip, port, h2, _), ok in zip(slots, results):
+            if ok:
+                winner = (ip, port, h2)
+                break
+        cleanup_batch()
+finally:
+    cleanup_batch()
+    sys.stderr.write("
+" + " " * 78 + "
+")
+    sys.stderr.flush()
+
+if winner is not None:
+    ip, port, h2 = winner
+    data["endpoint_v4"] = ip
+    data["endpoint_h2_v4"] = ip
+    with open(cfg_path, "w") as f:
+        json.dump(data, f, indent=2)
+    os.chmod(cfg_path, 0o600)
+    flags = []
+    if h2:
+        flags.append("--http2")
+    if port != 443:
+        flags.extend(["-P", str(port)])
+    print(f"{ip}|{port}|{' '.join(flags)}")
 PY_SCAN
 )
     if [ -n "$res" ]; then

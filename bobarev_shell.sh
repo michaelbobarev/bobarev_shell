@@ -6,7 +6,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.28"
+SCRIPT_VERSION="3.22.29"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15357,27 +15357,58 @@ UNIT
 }
 
 # ============================================================================
-# L2 VXLAN BRIDGE (VPS <-> SBC поверх Tailscale) + QOS / BUFFERBLOAT / WATCHDOG
+# L2 VXLAN BRIDGE (VPS <-> SBC поверх Tailscale или WireGuard) + QOS / IRQ / FAILOVER / DNS
 # ============================================================================
+
+l2_vxlan_tune_cpu_irq() {
+    local lan_if="${1:-}"
+    local wan_if="${2:-}"
+    local cpu_perf="${3:-1}"
+
+    # Set CPU governor to performance on SBC if supported
+    if [[ "$cpu_perf" == "1" ]]; then
+        local gov
+        for gov in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+            [[ -w "$gov" ]] && echo "performance" > "$gov" 2>/dev/null || true
+        done
+    fi
+
+    # Spread NIC IRQs across CPU cores (cpu1 for LAN, cpu2 for WAN) when multi-core
+    local ncpus=1
+    ncpus=$(nproc 2>/dev/null || echo 1)
+    if [[ "$ncpus" =~ ^[0-9]+$ && "$ncpus" -gt 1 ]]; then
+        local mask_lan="2" mask_wan="2"
+        if (( ncpus >= 3 )); then
+            mask_wan="4"
+        fi
+        local irq
+        if [[ -n "$lan_if" ]]; then
+            for irq in $(grep -E "[[:space:]]${lan_if}" /proc/interrupts 2>/dev/null | awk -F: '{print $1}' | tr -d ' '); do
+                [[ -w "/proc/irq/${irq}/smp_affinity" ]] && echo "$mask_lan" > "/proc/irq/${irq}/smp_affinity" 2>/dev/null || true
+            done
+        fi
+        if [[ -n "$wan_if" ]]; then
+            for irq in $(grep -E "[[:space:]]${wan_if}" /proc/interrupts 2>/dev/null | awk -F: '{print $1}' | tr -d ' '); do
+                [[ -w "/proc/irq/${irq}/smp_affinity" ]] && echo "$mask_wan" > "/proc/irq/${irq}/smp_affinity" 2>/dev/null || true
+            done
+        fi
+    fi
+}
 
 l2_vxlan_apply_optimizations() {
     local role="${1:-sbc}"
     local lan_if="${2:-}"
     local bw_down="${3:-0}"
     local bw_up="${4:-0}"
+    local cpu_perf="${5:-1}"
 
     modprobe tcp_bbr 2>/dev/null || true
     modprobe sch_cake 2>/dev/null || true
     modprobe vxlan 2>/dev/null || true
 
-    local default_qdisc="fq"
-    if tc qdisc replace dev lo root cake besteffort 2>/dev/null; then
-        tc qdisc del dev lo root 2>/dev/null || true
-    fi
-
     cat > /etc/sysctl.d/99-bobarev-l2.conf <<SYSCTL_L2
-# Bobarev Shell L2 VXLAN Bridge Optimizations
-net.core.default_qdisc = ${default_qdisc}
+# Bobarev Shell L2 VXLAN Bridge Optimizations (v3.22.29)
+net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
@@ -15392,8 +15423,11 @@ SYSCTL_L2
     fi
     sysctl -p /etc/sysctl.d/99-bobarev-l2.conf >/dev/null 2>&1 || true
 
-    # Disable rp_filter on active L2 interfaces
-    for ifn in vxlan0 br0 tailscale0 "$lan_if"; do
+    local wan_if=""
+    wan_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+
+    # Disable rp_filter on active L2/underlay interfaces
+    for ifn in vxlan0 br0 tailscale0 wg-l2 "$lan_if" "$wan_if"; do
         [[ -n "$ifn" && -d "/sys/class/net/$ifn" ]] || continue
         sysctl -w "net.ipv4.conf.${ifn}.rp_filter=0" >/dev/null 2>&1 || true
     done
@@ -15404,38 +15438,50 @@ SYSCTL_L2
         echo 0 > /sys/class/net/br0/bridge/nf_call_ip6tables 2>/dev/null || true
     fi
 
-    # Reduce txqueuelen on tunnel interfaces to cut bufferbloat
-    for ifn in vxlan0 br0; do
+    # Shorten txqueuelen on tunnel interfaces to cut bufferbloat
+    for ifn in vxlan0 br0 wg-l2; do
         [[ -d "/sys/class/net/$ifn" ]] || continue
         ip link set dev "$ifn" txqueuelen 500 2>/dev/null || true
     done
 
-    # Enable NIC offloads on physical LAN port where supported
-    if [[ -n "$lan_if" && -d "/sys/class/net/$lan_if" ]] && command -v ethtool >/dev/null 2>&1; then
-        ethtool -K "$lan_if" gro on gso on tso on 2>/dev/null || true
+    # Enable NIC offloads + ring buffers on BOTH LAN and WAN ports
+    if command -v ethtool >/dev/null 2>&1; then
+        for ifn in "$lan_if" "$wan_if"; do
+            [[ -n "$ifn" && -d "/sys/class/net/$ifn" ]] || continue
+            ethtool -K "$ifn" gro on gso on tso on 2>/dev/null || true
+            ethtool -G "$ifn" rx 1024 tx 1024 2>/dev/null || true
+        done
     fi
 
-    # Apply CAKE (preferred) or fq_codel on vxlan0, br0, tailscale0, and WAN
-    local wan_if=""
-    wan_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    # CPU governor & SMP IRQ affinity on SBC
+    if [[ "$role" == "sbc" ]]; then
+        l2_vxlan_tune_cpu_irq "$lan_if" "$wan_if" "$cpu_perf"
+    fi
+
+    # Apply CAKE (with ack-filter / nat) or fq_codel on vxlan0, br0, underlay, and WAN
     local tc_has_cake=0
     if modprobe sch_cake 2>/dev/null || tc qdisc help 2>&1 | grep -qi cake; then
         tc_has_cake=1
     fi
 
-    for ifn in vxlan0 br0 tailscale0 "$wan_if"; do
+    for ifn in vxlan0 br0 tailscale0 wg-l2 "$wan_if"; do
         [[ -n "$ifn" && -d "/sys/class/net/$ifn" ]] || continue
         if [[ "$tc_has_cake" -eq 1 ]]; then
-            local bw_arg=""
-            if [[ "$ifn" == "vxlan0" || "$ifn" == "tailscale0" || "$ifn" == "$wan_if" ]]; then
-                if [[ "$role" == "sbc" && "${bw_up:-0}" =~ ^[0-9]+$ && "${bw_up:-0}" -gt 0 ]]; then
+            local bw_arg="" extra_args="besteffort"
+            if [[ "$role" == "sbc" && "${bw_up:-0}" =~ ^[0-9]+$ && "${bw_up:-0}" -gt 0 ]]; then
+                if [[ "$ifn" == "vxlan0" || "$ifn" == "tailscale0" || "$ifn" == "wg-l2" || "$ifn" == "$wan_if" ]]; then
                     bw_arg="bandwidth ${bw_up}mbit"
-                elif [[ "$role" == "vps" && "${bw_down:-0}" =~ ^[0-9]+$ && "${bw_down:-0}" -gt 0 && "$ifn" == "vxlan0" ]]; then
-                    bw_arg="bandwidth ${bw_down}mbit"
+                    extra_args="besteffort ack-filter"
                 fi
+            elif [[ "$role" == "vps" && "${bw_down:-0}" =~ ^[0-9]+$ && "${bw_down:-0}" -gt 0 && "$ifn" == "vxlan0" ]]; then
+                bw_arg="bandwidth ${bw_down}mbit"
+                extra_args="besteffort ack-filter"
+            elif [[ "$role" == "vps" && "$ifn" == "$wan_if" ]]; then
+                extra_args="besteffort nat"
             fi
             # shellcheck disable=SC2086
-            tc qdisc replace dev "$ifn" root cake besteffort ${bw_arg} 2>/dev/null || \
+            tc qdisc replace dev "$ifn" root cake ${extra_args} ${bw_arg} 2>/dev/null || \
+                tc qdisc replace dev "$ifn" root cake besteffort ${bw_arg} 2>/dev/null || \
                 tc qdisc replace dev "$ifn" root fq_codel 2>/dev/null || true
         else
             tc qdisc replace dev "$ifn" root fq_codel 2>/dev/null || true
@@ -15516,12 +15562,7 @@ wait_for_ts() {
 }
 
 start_l2() {
-    local local_ts_ip="${TS_LOCAL_IP:-}"
-    local detected_ts_ip=""
-    detected_ts_ip=$(wait_for_ts || true)
-    [[ -n "$detected_ts_ip" ]] && local_ts_ip="$detected_ts_ip"
-    [[ -n "$local_ts_ip" && -n "${TS_PEER_IP:-}" ]] || { echo "Tailscale IPs not ready" >&2; exit 1; }
-
+    local transport="${L2_TRANSPORT:-tailscale}"
     local vni="${L2_VNI:-42}"
     local mtu="${L2_MTU:-1220}"
     local mss="${L2_MSS:-1180}"
@@ -15533,14 +15574,38 @@ start_l2() {
     local wan_if="${L2_WAN_IF:-}"
     [[ -n "$wan_if" ]] || wan_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
 
+    local underlay_dev="tailscale0"
+    local local_underlay_ip=""
+    local remote_underlay_ip=""
+
+    if [[ "$transport" == "wireguard" ]]; then
+        underlay_dev="wg-l2"
+        local_underlay_ip="${WG_LOCAL_IP:-10.78.0.1}"
+        remote_underlay_ip="${WG_PEER_IP:-10.78.0.2}"
+        ip link del wg-l2 2>/dev/null || true
+        ip link add wg-l2 type wireguard
+        wg set wg-l2 listen-port "${WG_PORT:-51822}" private-key /etc/bobarev-l2/wg.key \
+            peer "${WG_PEER_PUB}" allowed-ips "${remote_underlay_ip}/32" persistent-keepalive 25
+        ip addr replace "${local_underlay_ip}/30" dev wg-l2
+        ip link set dev wg-l2 mtu 1420 txqueuelen 500 up
+    else
+        local_underlay_ip="${TS_LOCAL_IP:-}"
+        local detected_ts_ip=""
+        detected_ts_ip=$(wait_for_ts || true)
+        [[ -n "$detected_ts_ip" ]] && local_underlay_ip="$detected_ts_ip"
+        remote_underlay_ip="${TS_PEER_IP:-}"
+        [[ -n "$local_underlay_ip" && -n "$remote_underlay_ip" ]] || { echo "Tailscale IPs not ready" >&2; exit 1; }
+    fi
+
     ip link del vxlan0 2>/dev/null || true
-    ip link add vxlan0 type vxlan id "$vni" local "$local_ts_ip" remote "$TS_PEER_IP" dstport 4789 dev tailscale0
+    ip link add vxlan0 type vxlan id "$vni" local "$local_underlay_ip" remote "$remote_underlay_ip" dstport 4789 dev "$underlay_dev"
     ip link set dev vxlan0 mtu "$mtu" txqueuelen 500 up
     ip addr replace "$gw_cidr" dev vxlan0
 
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.conf.vxlan0.rp_filter=0 >/dev/null 2>&1 || true
+    [[ -d "/sys/class/net/${underlay_dev}" ]] && sysctl -w "net.ipv4.conf.${underlay_dev}.rp_filter=0" >/dev/null 2>&1 || true
     sysctl -p /etc/sysctl.d/99-bobarev-l2.conf >/dev/null 2>&1 || true
 
     if [[ -n "$wan_if" ]]; then
@@ -15562,11 +15627,14 @@ start_l2() {
     fi
     if modprobe sch_cake 2>/dev/null || tc qdisc help 2>&1 | grep -qi cake; then
         # shellcheck disable=SC2086
-        tc qdisc replace dev vxlan0 root cake besteffort ${bw_arg} 2>/dev/null || tc qdisc replace dev vxlan0 root fq_codel 2>/dev/null || true
-        tc qdisc replace dev tailscale0 root cake besteffort 2>/dev/null || tc qdisc replace dev tailscale0 root fq_codel 2>/dev/null || true
+        tc qdisc replace dev vxlan0 root cake besteffort ack-filter ${bw_arg} 2>/dev/null || \
+            tc qdisc replace dev vxlan0 root cake besteffort ${bw_arg} 2>/dev/null || \
+            tc qdisc replace dev vxlan0 root fq_codel 2>/dev/null || true
+        tc qdisc replace dev "$underlay_dev" root cake besteffort 2>/dev/null || tc qdisc replace dev "$underlay_dev" root fq_codel 2>/dev/null || true
+        [[ -n "$wan_if" ]] && { tc qdisc replace dev "$wan_if" root cake besteffort nat 2>/dev/null || tc qdisc replace dev "$wan_if" root fq_codel 2>/dev/null || true; }
     else
         tc qdisc replace dev vxlan0 root fq_codel 2>/dev/null || true
-        tc qdisc replace dev tailscale0 root fq_codel 2>/dev/null || true
+        tc qdisc replace dev "$underlay_dev" root fq_codel 2>/dev/null || true
     fi
 
     pkill -f "dnsmasq.*bobarev-l2-dnsmasq.pid" 2>/dev/null || true
@@ -15589,6 +15657,7 @@ start_l2() {
 stop_l2() {
     pkill -f "dnsmasq.*bobarev-l2-dnsmasq.pid" 2>/dev/null || true
     ip link del vxlan0 2>/dev/null || true
+    ip link del wg-l2 2>/dev/null || true
 }
 
 case "${1:-start}" in
@@ -15624,23 +15693,40 @@ wait_for_ts() {
 }
 
 start_l2() {
-    local local_ts_ip="${TS_LOCAL_IP:-}"
-    local detected_ts_ip=""
-    detected_ts_ip=$(wait_for_ts || true)
-    [[ -n "$detected_ts_ip" ]] && local_ts_ip="$detected_ts_ip"
-    [[ -n "$local_ts_ip" && -n "${TS_PEER_IP:-}" && -n "${L2_LAN_IF:-}" ]] || {
-        echo "L2 config incomplete" >&2; exit 1;
-    }
-
+    local transport="${L2_TRANSPORT:-tailscale}"
     local vni="${L2_VNI:-42}"
     local mtu="${L2_MTU:-1220}"
-    local lan_if="$L2_LAN_IF"
+    local lan_if="${L2_LAN_IF:-}"
+    [[ -n "$lan_if" ]] || { echo "L2_LAN_IF missing" >&2; exit 1; }
+
+    local underlay_dev="tailscale0"
+    local local_underlay_ip=""
+    local remote_underlay_ip=""
+
+    if [[ "$transport" == "wireguard" ]]; then
+        underlay_dev="wg-l2"
+        local_underlay_ip="${WG_LOCAL_IP:-10.78.0.2}"
+        remote_underlay_ip="${WG_PEER_IP:-10.78.0.1}"
+        ip link del wg-l2 2>/dev/null || true
+        ip link add wg-l2 type wireguard
+        wg set wg-l2 private-key /etc/bobarev-l2/wg.key \
+            peer "${WG_PEER_PUB}" endpoint "${WG_ENDPOINT}" allowed-ips "${remote_underlay_ip}/32" persistent-keepalive 20
+        ip addr replace "${local_underlay_ip}/30" dev wg-l2
+        ip link set dev wg-l2 mtu 1420 txqueuelen 500 up
+    else
+        local_underlay_ip="${TS_LOCAL_IP:-}"
+        local detected_ts_ip=""
+        detected_ts_ip=$(wait_for_ts || true)
+        [[ -n "$detected_ts_ip" ]] && local_underlay_ip="$detected_ts_ip"
+        remote_underlay_ip="${TS_PEER_IP:-}"
+        [[ -n "$local_underlay_ip" && -n "$remote_underlay_ip" ]] || { echo "Tailscale IPs not ready" >&2; exit 1; }
+    fi
 
     ip addr flush dev "$lan_if" 2>/dev/null || true
     ip link del br0 2>/dev/null || true
     ip link del vxlan0 2>/dev/null || true
 
-    ip link add vxlan0 type vxlan id "$vni" local "$local_ts_ip" remote "$TS_PEER_IP" dstport 4789 dev tailscale0
+    ip link add vxlan0 type vxlan id "$vni" local "$local_underlay_ip" remote "$remote_underlay_ip" dstport 4789 dev "$underlay_dev"
     ip link add name br0 type bridge stp_state 0 forward_delay 0
 
     ip link set dev "$lan_if" mtu "$mtu" master br0 up
@@ -15655,28 +15741,67 @@ start_l2() {
     sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.conf.vxlan0.rp_filter=0 >/dev/null 2>&1 || true
     sysctl -w net.ipv4.conf.br0.rp_filter=0 >/dev/null 2>&1 || true
+    [[ -d "/sys/class/net/${underlay_dev}" ]] && sysctl -w "net.ipv4.conf.${underlay_dev}.rp_filter=0" >/dev/null 2>&1 || true
     sysctl -p /etc/sysctl.d/99-bobarev-l2.conf >/dev/null 2>&1 || true
 
     iptables -C FORWARD -i br0 -o br0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i br0 -o br0 -j ACCEPT
 
-    if command -v ethtool >/dev/null 2>&1; then
-        ethtool -K "$lan_if" gro on gso on tso on 2>/dev/null || true
-    fi
-
     local wan_if=""
     wan_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+
+    if command -v ethtool >/dev/null 2>&1; then
+        for ifn in "$lan_if" "$wan_if"; do
+            [[ -n "$ifn" && -d "/sys/class/net/$ifn" ]] || continue
+            ethtool -K "$ifn" gro on gso on tso on 2>/dev/null || true
+            ethtool -G "$ifn" rx 1024 tx 1024 2>/dev/null || true
+        done
+    fi
+
+    # CPU governor & SMP IRQ affinity
+    if [[ "${L2_CPU_PERF:-1}" == "1" ]]; then
+        local gov
+        for gov in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+            [[ -w "$gov" ]] && echo "performance" > "$gov" 2>/dev/null || true
+        done
+    fi
+    local ncpus=1
+    ncpus=$(nproc 2>/dev/null || echo 1)
+    if [[ "$ncpus" =~ ^[0-9]+$ && "$ncpus" -gt 1 ]]; then
+        local mask_lan="2" mask_wan="2"
+        (( ncpus >= 3 )) && mask_wan="4"
+        local irq
+        for irq in $(grep -E "[[:space:]]${lan_if}" /proc/interrupts 2>/dev/null | awk -F: '{print $1}' | tr -d ' '); do
+            [[ -w "/proc/irq/${irq}/smp_affinity" ]] && echo "$mask_lan" > "/proc/irq/${irq}/smp_affinity" 2>/dev/null || true
+        done
+        if [[ -n "$wan_if" ]]; then
+            for irq in $(grep -E "[[:space:]]${wan_if}" /proc/interrupts 2>/dev/null | awk -F: '{print $1}' | tr -d ' '); do
+                [[ -w "/proc/irq/${irq}/smp_affinity" ]] && echo "$mask_wan" > "/proc/irq/${irq}/smp_affinity" 2>/dev/null || true
+            done
+        fi
+    fi
+
     local bw_arg=""
     if [[ "${L2_BW_UP:-0}" =~ ^[0-9]+$ && "${L2_BW_UP:-0}" -gt 0 ]]; then
         bw_arg="bandwidth ${L2_BW_UP}mbit"
     fi
     if modprobe sch_cake 2>/dev/null || tc qdisc help 2>&1 | grep -qi cake; then
         # shellcheck disable=SC2086
-        tc qdisc replace dev vxlan0 root cake besteffort ${bw_arg} 2>/dev/null || tc qdisc replace dev vxlan0 root fq_codel 2>/dev/null || true
+        tc qdisc replace dev vxlan0 root cake besteffort ack-filter ${bw_arg} 2>/dev/null || \
+            tc qdisc replace dev vxlan0 root cake besteffort ${bw_arg} 2>/dev/null || \
+            tc qdisc replace dev vxlan0 root fq_codel 2>/dev/null || true
         tc qdisc replace dev br0 root cake besteffort 2>/dev/null || tc qdisc replace dev br0 root fq_codel 2>/dev/null || true
-        tc qdisc replace dev tailscale0 root cake besteffort 2>/dev/null || tc qdisc replace dev tailscale0 root fq_codel 2>/dev/null || true
-        [[ -n "$wan_if" ]] && { tc qdisc replace dev "$wan_if" root cake besteffort ${bw_arg} 2>/dev/null || tc qdisc replace dev "$wan_if" root fq_codel 2>/dev/null || true; }
+        # shellcheck disable=SC2086
+        tc qdisc replace dev "$underlay_dev" root cake besteffort ack-filter ${bw_arg} 2>/dev/null || \
+            tc qdisc replace dev "$underlay_dev" root cake besteffort ${bw_arg} 2>/dev/null || \
+            tc qdisc replace dev "$underlay_dev" root fq_codel 2>/dev/null || true
+        if [[ -n "$wan_if" ]]; then
+            # shellcheck disable=SC2086
+            tc qdisc replace dev "$wan_if" root cake besteffort ack-filter ${bw_arg} 2>/dev/null || \
+                tc qdisc replace dev "$wan_if" root cake besteffort ${bw_arg} 2>/dev/null || \
+                tc qdisc replace dev "$wan_if" root fq_codel 2>/dev/null || true
+        fi
     else
-        for ifn in vxlan0 br0 tailscale0 "$wan_if"; do
+        for ifn in vxlan0 br0 "$underlay_dev" "$wan_if"; do
             [[ -n "$ifn" && -d "/sys/class/net/$ifn" ]] && tc qdisc replace dev "$ifn" root fq_codel 2>/dev/null || true
         done
     fi
@@ -15690,6 +15815,7 @@ start_l2() {
 stop_l2() {
     ip link del br0 2>/dev/null || true
     ip link del vxlan0 2>/dev/null || true
+    ip link del wg-l2 2>/dev/null || true
 }
 
 case "${1:-start}" in
@@ -15709,54 +15835,182 @@ CONFIG="/etc/bobarev-l2/config"
 source "$CONFIG"
 
 FAIL_FILE="/run/bobarev-l2-watchdog.fails"
+FAILOVER_MARK="/run/bobarev-l2-failover.active"
 fails=0
 [[ -r "$FAIL_FILE" ]] && fails=$(cat "$FAIL_FILE" 2>/dev/null || echo 0)
 [[ "$fails" =~ ^[0-9]+$ ]] || fails=0
 
+peer_check_ip="${TS_PEER_IP:-}"
+if [[ "${L2_TRANSPORT:-tailscale}" == "wireguard" ]]; then
+    peer_check_ip="${WG_PEER_IP:-10.78.0.1}"
+fi
+
+# If currently in temporary L3 failover, check whether VPS came back
+if [[ -f "$FAILOVER_MARK" ]]; then
+    local_probe_ip="$peer_check_ip"
+    [[ "${L2_TRANSPORT:-tailscale}" == "wireguard" && -n "${WG_ENDPOINT:-}" ]] && local_probe_ip="${WG_ENDPOINT%%:*}"
+    if [[ -n "$local_probe_ip" ]] && ping -c 2 -W 2 "$local_probe_ip" >/dev/null 2>&1; then
+        logger -t bobarev-l2-watchdog "VPS peer $local_probe_ip recovered; switching back from L3 failover to L2 bridge"
+        systemctl stop bobarev-router-dhcp.service bobarev-router-v2.service 2>/dev/null || true
+        if [[ -n "${L2_LAN_IF:-}" && -f "/etc/systemd/network/05-bobarev-lan-${L2_LAN_IF}.network" ]]; then
+            mkdir -p /etc/bobarev-l2/backup
+            mv "/etc/systemd/network/05-bobarev-lan-${L2_LAN_IF}.network" "/etc/bobarev-l2/backup/05-bobarev-lan-${L2_LAN_IF}.network.bak"
+            networkctl reload 2>/dev/null || true
+        fi
+        rm -f "$FAILOVER_MARK"
+        echo 0 > "$FAIL_FILE"
+        systemctl start bobarev-l2-bridge.service || true
+    fi
+    exit 0
+fi
+
 if ! ip link show dev vxlan0 >/dev/null 2>&1 || ! ip link show dev br0 >/dev/null 2>&1; then
     fails=$((fails + 1))
+elif [[ -n "$peer_check_ip" ]] && ping -c 2 -W 2 "$peer_check_ip" >/dev/null 2>&1; then
+    echo 0 > "$FAIL_FILE"
+    exit 0
 else
-    # Check Tailscale peer reachability (L2 overlay health)
-    if ping -c 2 -W 2 "${TS_PEER_IP}" >/dev/null 2>&1; then
-        echo 0 > "$FAIL_FILE"
-        exit 0
-    fi
     fails=$((fails + 1))
 fi
 
 echo "$fails" > "$FAIL_FILE"
-if (( fails >= 3 )); then
+if (( fails == 3 || fails == 6 )); then
     logger -t bobarev-l2-watchdog "L2 bridge unreachable ($fails consecutive checks); restarting bobarev-l2-bridge.service"
-    echo 0 > "$FAIL_FILE"
     systemctl restart bobarev-l2-bridge.service || true
+elif (( fails >= 10 )) && [[ "${L2_AUTO_FAILOVER:-0}" == "1" ]] && [[ -f /etc/bobarev-router-v2/config ]]; then
+    logger -t bobarev-l2-watchdog "VPS unreachable for $fails checks (~10m); activating temporary L3 failover (bobarev-router-v2)"
+    systemctl stop bobarev-l2-bridge.service 2>/dev/null || true
+    if [[ -n "${L2_LAN_IF:-}" && -f "/etc/bobarev-l2/backup/05-bobarev-lan-${L2_LAN_IF}.network.bak" ]]; then
+        mv "/etc/bobarev-l2/backup/05-bobarev-lan-${L2_LAN_IF}.network.bak" "/etc/systemd/network/05-bobarev-lan-${L2_LAN_IF}.network"
+        networkctl reload 2>/dev/null || true
+    fi
+    systemctl start bobarev-router-v2.service 2>/dev/null || true
+    [[ -f /etc/systemd/system/bobarev-router-dhcp.service ]] && systemctl start bobarev-router-dhcp.service 2>/dev/null || true
+    touch "$FAILOVER_MARK"
+    echo 0 > "$FAIL_FILE"
 fi
 L2_WD_BIN
     chmod 755 /usr/local/sbin/bobarev-l2-watchdog
 }
 
+l2_vxlan_setup_adblock_dns_vps() {
+    echo -e "${C_CYAN}=== ФИЛЬТРУЮЩИЙ DNS НА 10.77.0.1 (VPS) ===${C_RESET}"
+    if ! command -v dnsmasq >/dev/null 2>&1; then
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq dnsmasq-base >/dev/null
+    fi
+    mkdir -p /etc/bobarev-l2
+    local hosts_file="/etc/bobarev-l2/adblock.hosts"
+    echo -e "${C_BLUE}Загрузка списка блокировки рекламы/трекеров (StevenBlack hosts)...${C_RESET}"
+    if curl -fsSL --max-time 20 "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts" -o "${hosts_file}.tmp" 2>/dev/null && [[ -s "${hosts_file}.tmp" ]]; then
+        grep -E '^0\.0\.0\.0[[:space:]]+' "${hosts_file}.tmp" | grep -vE '0\.0\.0\.0$' > "$hosts_file" || mv "${hosts_file}.tmp" "$hosts_file"
+        rm -f "${hosts_file}.tmp"
+    else
+        echo -e "${C_YELLOW}Не удалось скачать внешний список; создан пустой ${hosts_file} (можно пополнять вручную).${C_RESET}"
+        touch "$hosts_file"
+    fi
+
+    local upstream1="1.1.1.1" upstream2="9.9.9.9"
+    prompt_default "Upstream DNS #1:" "1.1.1.1" upstream1
+    [[ "$MODULE_CANCELED" == true ]] && return 0
+    prompt_default "Upstream DNS #2:" "9.9.9.9" upstream2
+    [[ "$MODULE_CANCELED" == true ]] && return 0
+
+    cat > /etc/bobarev-l2/dns.conf <<DNS_CONF
+listen-address=10.77.0.1
+bind-interfaces
+port=53
+no-resolv
+server=${upstream1}
+server=${upstream2}
+cache-size=4096
+addn-hosts=${hosts_file}
+DNS_CONF
+
+    cat > /etc/systemd/system/bobarev-l2-dns.service <<'UNIT_L2_DNS'
+[Unit]
+Description=Bobarev L2 Filtering DNS on 10.77.0.1
+After=bobarev-l2-vps.service
+Requires=bobarev-l2-vps.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --pid-file=/run/bobarev-l2-dns.pid --conf-file=/etc/bobarev-l2/dns.conf
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT_L2_DNS
+
+    if command -v ufw >/dev/null 2>&1; then
+        ufw allow in on vxlan0 proto udp to 10.77.0.1 port 53 >/dev/null 2>&1 || true
+        ufw allow in on vxlan0 proto tcp to 10.77.0.1 port 53 >/dev/null 2>&1 || true
+    fi
+
+    if [[ -f /etc/bobarev-l2/config ]]; then
+        if grep -qE '^L2_DNS=' /etc/bobarev-l2/config; then
+            sed -i 's|^L2_DNS=.*|L2_DNS="10.77.0.1"|' /etc/bobarev-l2/config
+        else
+            echo 'L2_DNS="10.77.0.1"' >> /etc/bobarev-l2/config
+        fi
+    fi
+
+    systemctl daemon-reload
+    systemctl enable bobarev-l2-dns.service
+    systemctl restart bobarev-l2-vps.service 2>/dev/null || true
+    systemctl restart bobarev-l2-dns.service
+
+    local count=0
+    count=$(wc -l < "$hosts_file" 2>/dev/null || echo 0)
+    echo -e "${C_GREEN}Фильтрующий DNS на 10.77.0.1:53 запущен (загружено правил: ${count})!${C_RESET}"
+}
+
 l2_vxlan_setup_vps() {
     echo -e "${C_CYAN}=== НАСТРОЙКА L2 VXLAN MASTER (VPS) ===${C_RESET}"
-    if ! command -v tailscale >/dev/null 2>&1; then
-        echo -e "${C_RED}Tailscale не установлен. Сначала настройте пункт 3 (Tailscale).${C_RESET}"
-        return 1
-    fi
-    local ts_local=""
-    ts_local=$(tailscale ip -4 2>/dev/null | head -n1 || true)
-    if [[ -z "$ts_local" ]]; then
-        echo -e "${C_RED}У этого VPS нет Tailscale IPv4. Подключите Tailscale.${C_RESET}"
-        return 1
-    fi
-    echo -e "Локальный Tailscale IPv4 VPS: ${C_GREEN}${ts_local}${C_RESET}"
+    local t_choice="tailscale"
+    smart_menu "Транспорт под L2 VXLAN (VPS)" "Выберите нижний шифрованный транспорт:" 14 "${WT_WIDTH:-85}" 2 t_choice \
+        "tailscale" "Tailscale P2P (простой, NAT traversal, MTU 1220)" \
+        "wireguard" "Ядерный WireGuard (макс. скорость на ARM, MTU 1370)" || return 0
 
-    local peer_ip=""
-    l2_vxlan_pick_peer_ip "Tailscale IPv4 домашнего шлюза (NanoPi/SBC)" "" peer_ip || return 0
+    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_port="51822"
+    local default_mtu="1220"
 
-    local vni="42" mtu="1220" gw_cidr="10.77.0.1/24" dhcp_start="10.77.0.50" dhcp_end="10.77.0.150" dns_list="1.1.1.1,8.8.8.8" bw_down="0"
+    if [[ "$t_choice" == "wireguard" ]]; then
+        default_mtu="1370"
+        if ! command -v wg >/dev/null 2>&1; then
+            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
+        fi
+        mkdir -p /etc/bobarev-l2
+        if [[ ! -s /etc/bobarev-l2/wg.key ]]; then
+            wg genkey | tee /etc/bobarev-l2/wg.key >/dev/null
+            chmod 600 /etc/bobarev-l2/wg.key
+        fi
+        wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
+        echo -e "Публичный ключ WireGuard этого VPS: ${C_GREEN}${wg_pub}${C_RESET}"
+        prompt_default "Порт UDP для WireGuard L2:" "51822" wg_port
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+        prompt_default "Публичный ключ WireGuard SBC (NanoPi):" "" wg_peer_pub
+        [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
+    else
+        if ! command -v tailscale >/dev/null 2>&1; then
+            echo -e "${C_RED}Tailscale не установлен. Сначала настройте пункт 3 (Tailscale).${C_RESET}"
+            return 1
+        fi
+        ts_local=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+        if [[ -z "$ts_local" ]]; then
+            echo -e "${C_RED}У этого VPS нет Tailscale IPv4. Подключите Tailscale.${C_RESET}"
+            return 1
+        fi
+        echo -e "Локальный Tailscale IPv4 VPS: ${C_GREEN}${ts_local}${C_RESET}"
+        l2_vxlan_pick_peer_ip "Tailscale IPv4 домашнего шлюза (NanoPi/SBC)" "" peer_ip || return 0
+    fi
+
+    local vni="42" mtu="$default_mtu" gw_cidr="10.77.0.1/24" dhcp_start="10.77.0.50" dhcp_end="10.77.0.150" dns_list="1.1.1.1,8.8.8.8" bw_down="0"
     prompt_default "VXLAN VNI (идентификатор туннеля):" "42" vni
     [[ "$MODULE_CANCELED" == true ]] && return 0
-    prompt_default "MTU для vxlan0 (1220 оптимально поверх Tailscale):" "1220" mtu
+    prompt_default "MTU для vxlan0 (${default_mtu} оптимально):" "$default_mtu" mtu
     [[ "$MODULE_CANCELED" == true ]] && return 0
-    prompt_default "DNS для клиентов (1.1.1.1,8.8.8.8 или 10.77.0.1 для AdGuard):" "1.1.1.1,8.8.8.8" dns_list
+    prompt_default "DNS для клиентов (1.1.1.1,8.8.8.8 или 10.77.0.1 для фильтра):" "1.1.1.1,8.8.8.8" dns_list
     [[ "$MODULE_CANCELED" == true ]] && return 0
     prompt_default "Ограничение исходящего канала CAKE к дому (Мбит/с, 0 = без лимита):" "0" bw_down
     [[ "$MODULE_CANCELED" == true ]] && return 0
@@ -15773,8 +16027,13 @@ l2_vxlan_setup_vps() {
     mkdir -p /etc/bobarev-l2
     cat > /etc/bobarev-l2/config <<CONF_L2_VPS
 ROLE="vps"
+L2_TRANSPORT="${t_choice}"
 TS_LOCAL_IP="${ts_local}"
 TS_PEER_IP="${peer_ip}"
+WG_LOCAL_IP="10.78.0.1"
+WG_PEER_IP="10.78.0.2"
+WG_PORT="${wg_port}"
+WG_PEER_PUB="${wg_peer_pub}"
 L2_VNI="${vni}"
 L2_MTU="${mtu}"
 L2_MSS="${mss}"
@@ -15793,6 +16052,8 @@ CONF_L2_VPS
 
     if command -v ufw >/dev/null 2>&1; then
         ufw allow in on tailscale0 proto udp to any port 4789 >/dev/null 2>&1 || true
+        ufw allow in on wg-l2 proto udp to any port 4789 >/dev/null 2>&1 || true
+        [[ "$t_choice" == "wireguard" ]] && ufw allow "${wg_port}/udp" >/dev/null 2>&1 || true
         ufw allow in on vxlan0 proto udp to any port 67:68 >/dev/null 2>&1 || true
         ufw route allow in on vxlan0 >/dev/null 2>&1 || true
     fi
@@ -15814,35 +16075,59 @@ RestartSec=5
 WantedBy=multi-user.target
 UNIT_L2_VPS
 
-    l2_vxlan_apply_optimizations "vps" "" "$bw_down" "0"
+    l2_vxlan_apply_optimizations "vps" "" "$bw_down" "0" "0"
     systemctl daemon-reload
-    systemctl enable --now bobarev-l2-vps.service
+    systemctl enable bobarev-l2-vps.service
+    systemctl restart bobarev-l2-vps.service
 
-    echo -e "${C_GREEN}L2 VXLAN Master на VPS запущен!${C_RESET}"
+    echo -e "${C_GREEN}L2 VXLAN Master на VPS запущен и перезагружен с новыми параметрами!${C_RESET}"
     systemctl --no-pager -l status bobarev-l2-vps.service | head -n 14 || true
 }
 
 l2_vxlan_setup_sbc() {
     echo -e "${C_CYAN}=== НАСТРОЙКА L2 VXLAN BRIDGE (SBC / NanoPi) ===${C_RESET}"
-    if ! command -v tailscale >/dev/null 2>&1; then
-        echo -e "${C_RED}Tailscale не установлен. Сначала настройте пункт 3 (Tailscale).${C_RESET}"
-        return 1
-    fi
-    local ts_local=""
-    ts_local=$(tailscale ip -4 2>/dev/null | head -n1 || true)
-    if [[ -z "$ts_local" ]]; then
-        echo -e "${C_RED}У этого узла нет Tailscale IPv4. Подключите Tailscale.${C_RESET}"
-        return 1
-    fi
-    echo -e "Локальный Tailscale IPv4 шлюза: ${C_GREEN}${ts_local}${C_RESET}"
+    local t_choice="tailscale"
+    smart_menu "Транспорт под L2 VXLAN (SBC)" "Выберите нижний шифрованный транспорт:" 14 "${WT_WIDTH:-85}" 2 t_choice \
+        "tailscale" "Tailscale P2P (простой, NAT traversal, MTU 1220)" \
+        "wireguard" "Ядерный WireGuard (макс. скорость на ARM, MTU 1370)" || return 0
 
-    local peer_ip=""
-    l2_vxlan_pick_peer_ip "Tailscale IPv4 VPS-сервера" "" peer_ip || return 0
+    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_endpoint=""
+    local default_mtu="1220"
+
+    if [[ "$t_choice" == "wireguard" ]]; then
+        default_mtu="1370"
+        if ! command -v wg >/dev/null 2>&1; then
+            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
+        fi
+        mkdir -p /etc/bobarev-l2
+        if [[ ! -s /etc/bobarev-l2/wg.key ]]; then
+            wg genkey | tee /etc/bobarev-l2/wg.key >/dev/null
+            chmod 600 /etc/bobarev-l2/wg.key
+        fi
+        wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
+        echo -e "Публичный ключ WireGuard этого SBC: ${C_GREEN}${wg_pub}${C_RESET}"
+        prompt_default "Публичный ключ WireGuard VPS:" "" wg_peer_pub
+        [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
+        prompt_default "Endpoint VPS (IP:51822):" "" wg_endpoint
+        [[ "$MODULE_CANCELED" == true || -z "$wg_endpoint" ]] && return 0
+    else
+        if ! command -v tailscale >/dev/null 2>&1; then
+            echo -e "${C_RED}Tailscale не установлен. Сначала настройте пункт 3 (Tailscale).${C_RESET}"
+            return 1
+        fi
+        ts_local=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+        if [[ -z "$ts_local" ]]; then
+            echo -e "${C_RED}У этого узла нет Tailscale IPv4. Подключите Tailscale.${C_RESET}"
+            return 1
+        fi
+        echo -e "Локальный Tailscale IPv4 шлюза: ${C_GREEN}${ts_local}${C_RESET}"
+        l2_vxlan_pick_peer_ip "Tailscale IPv4 VPS-сервера" "" peer_ip || return 0
+    fi
 
     local wan_if=""
     wan_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
     local default_lan=""
-    default_lan=$(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -Ev "^(lo|${wan_if:-none}|tailscale0|br0|vxlan0|usque0|docker.*|veth.*)$" | head -n1 || true)
+    default_lan=$(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -Ev "^(lo|${wan_if:-none}|tailscale0|wg-l2|br0|vxlan0|usque0|docker.*|veth.*)$" | head -n1 || true)
 
     local lan_if=""
     prompt_default "Физический LAN-порт к роутеру/клиенту (кроме WAN ${wan_if:-?}):" "${default_lan:-enP1p17s0}" lan_if
@@ -15856,13 +16141,17 @@ l2_vxlan_setup_sbc() {
         return 1
     fi
 
-    local vni="42" mtu="1220" bw_up="0"
+    local vni="42" mtu="$default_mtu" bw_up="0" auto_failover="0"
     prompt_default "VXLAN VNI (должен совпадать с VPS):" "42" vni
     [[ "$MODULE_CANCELED" == true ]] && return 0
-    prompt_default "MTU моста br0/vxlan0 (должен совпадать с VPS):" "1220" mtu
+    prompt_default "MTU моста br0/vxlan0 (должен совпадать с VPS):" "$default_mtu" mtu
     [[ "$MODULE_CANCELED" == true ]] && return 0
-    prompt_default "Ограничение аплоада CAKE (Мбит/с, напр. 43 для канала 46 Мбит/с, 0 = без лимита):" "0" bw_up
+    prompt_default "Ограничение аплоада CAKE (Мбит/с, напр. 92 для канала 99 Мбит/с, 0 = без лимита):" "0" bw_up
     [[ "$MODULE_CANCELED" == true ]] && return 0
+
+    if [[ -f /etc/bobarev-router-v2/config ]] && prompt_yn "Включить авто-откат на L3 через 10 мин при падении VPS (и авто-возврат)?" "true"; then
+        auto_failover="1"
+    fi
 
     mkdir -p /etc/bobarev-l2/backup
 
@@ -15885,13 +16174,20 @@ l2_vxlan_setup_sbc() {
 
     cat > /etc/bobarev-l2/config <<CONF_L2_SBC
 ROLE="sbc"
+L2_TRANSPORT="${t_choice}"
 TS_LOCAL_IP="${ts_local}"
 TS_PEER_IP="${peer_ip}"
+WG_LOCAL_IP="10.78.0.2"
+WG_PEER_IP="10.78.0.1"
+WG_PEER_PUB="${wg_peer_pub}"
+WG_ENDPOINT="${wg_endpoint}"
 L2_LAN_IF="${lan_if}"
 L2_VNI="${vni}"
 L2_MTU="${mtu}"
 L2_BW_DOWN="0"
 L2_BW_UP="${bw_up}"
+L2_CPU_PERF="1"
+L2_AUTO_FAILOVER="${auto_failover}"
 CONF_L2_SBC
     chmod 600 /etc/bobarev-l2/config
 
@@ -15899,6 +16195,7 @@ CONF_L2_SBC
 
     if command -v ufw >/dev/null 2>&1; then
         ufw allow in on tailscale0 proto udp to any port 4789 >/dev/null 2>&1 || true
+        ufw allow in on wg-l2 proto udp to any port 4789 >/dev/null 2>&1 || true
         ufw allow in on vxlan0 proto udp to any port 67:68 >/dev/null 2>&1 || true
     fi
 
@@ -15941,12 +16238,14 @@ AccuracySec=10s
 WantedBy=timers.target
 TIMER_L2_WD
 
-    l2_vxlan_apply_optimizations "sbc" "$lan_if" "0" "$bw_up"
+    l2_vxlan_apply_optimizations "sbc" "$lan_if" "0" "$bw_up" "1"
     systemctl daemon-reload
-    systemctl enable --now bobarev-l2-bridge.service
-    systemctl enable --now bobarev-l2-watchdog.timer
+    systemctl enable bobarev-l2-bridge.service
+    systemctl restart bobarev-l2-bridge.service
+    systemctl enable bobarev-l2-watchdog.timer
+    systemctl restart bobarev-l2-watchdog.timer
 
-    echo -e "${C_GREEN}L2 VXLAN Bridge на SBC запущен и защищён watchdog-таймером!${C_RESET}"
+    echo -e "${C_GREEN}L2 VXLAN Bridge на SBC запущен, оптимизирован и защищён watchdog-таймером!${C_RESET}"
     bridge link show 2>/dev/null || true
 }
 
@@ -15959,8 +16258,10 @@ l2_vxlan_status_diag() {
         echo "Конфигурация /etc/bobarev-l2/config не найдена."
     fi
     echo "--- Службы ---"
-    for u in bobarev-l2-vps.service bobarev-l2-bridge.service bobarev-l2-watchdog.timer; do
-        printf "%-30s %s\n" "$u" "$(systemctl is-active "$u" 2>/dev/null || echo inactive)"
+    local u st
+    for u in bobarev-l2-vps.service bobarev-l2-dns.service bobarev-l2-bridge.service bobarev-l2-watchdog.timer; do
+        st=$(systemctl is-active "$u" 2>/dev/null) || [[ -n "$st" ]] || st="inactive"
+        printf "%-30s %s\n" "$u" "$st"
     done
     echo "--- Мост и VXLAN ---"
     bridge link show 2>/dev/null || true
@@ -15969,7 +16270,7 @@ l2_vxlan_status_diag() {
     bridge fdb show dev vxlan0 2>/dev/null || true
     echo "--- QoS / TCP ---"
     sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc net.ipv4.tcp_mtu_probing 2>/dev/null || true
-    for ifn in vxlan0 br0 tailscale0; do
+    for ifn in vxlan0 br0 tailscale0 wg-l2; do
         [[ -d "/sys/class/net/$ifn" ]] && tc qdisc show dev "$ifn" 2>/dev/null || true
     done
     if [[ -f /var/lib/misc/bobarev-l2-dnsmasq.leases ]]; then
@@ -15977,12 +16278,20 @@ l2_vxlan_status_diag() {
         cat /var/lib/misc/bobarev-l2-dnsmasq.leases
     fi
     if [[ -r /etc/bobarev-l2/config ]]; then
-        local ts_peer=""
-        ts_peer=$(grep -E '^TS_PEER_IP=' /etc/bobarev-l2/config | cut -d= -f2- | tr -d '"' || true)
-        if [[ -n "$ts_peer" ]]; then
-            echo "--- Тест Tailscale-пира ($ts_peer) и Path MTU ---"
-            ping -c 3 -W 2 "$ts_peer" 2>/dev/null || true
-            ping -M do -s 1192 -c 2 -W 2 "$ts_peer" 2>/dev/null || true
+        local peer_ip="" mtu_val="1220"
+        # shellcheck source=/dev/null
+        source /etc/bobarev-l2/config || true
+        mtu_val="${L2_MTU:-1220}"
+        if [[ "${L2_TRANSPORT:-tailscale}" == "wireguard" ]]; then
+            peer_ip="${WG_PEER_IP:-}"
+        else
+            peer_ip="${TS_PEER_IP:-}"
+        fi
+        if [[ -n "$peer_ip" ]]; then
+            local df_size=$((mtu_val - 28))
+            echo "--- Тест пира ($peer_ip) и Path MTU (${mtu_val}B) ---"
+            ping -c 3 -W 2 "$peer_ip" 2>/dev/null || true
+            ping -M do -s "$df_size" -c 2 -W 2 "$peer_ip" 2>/dev/null || true
         fi
     fi
 }
@@ -15991,7 +16300,8 @@ l2_vxlan_switch_to_l3() {
     if ! prompt_yn "Остановить L2 VXLAN мост и (если настроен) вернуть штатный L3-маршрутизатор?" "false"; then
         return 0
     fi
-    systemctl disable --now bobarev-l2-watchdog.timer bobarev-l2-bridge.service bobarev-l2-vps.service 2>/dev/null || true
+    systemctl disable --now bobarev-l2-watchdog.timer bobarev-l2-bridge.service bobarev-l2-dns.service bobarev-l2-vps.service 2>/dev/null || true
+    rm -f /run/bobarev-l2-failover.active /run/bobarev-l2-watchdog.fails
     if [[ -r /etc/bobarev-l2/config ]]; then
         # shellcheck source=/dev/null
         source /etc/bobarev-l2/config || true
@@ -16012,12 +16322,13 @@ l2_vxlan_switch_to_l3() {
 manage_l2_vxlan_bridge_menu() {
     local l2_choice=""
     while true; do
-        if ! smart_menu "L2 VXLAN мост (VPS <-> SBC)" "Прозрачный Ethernet-мост поверх Tailscale с CAKE/BBR и watchdog:" 17 "${WT_WIDTH:-85}" 6 l2_choice \
+        if ! smart_menu "L2 VXLAN мост (VPS <-> SBC)" "Прозрачный Ethernet-мост (Tailscale/WireGuard + CAKE + IRQ + Failover):" 18 "${WT_WIDTH:-85}" 7 l2_choice \
             1 "Настроить VPS-сервер (L2 Master: VXLAN + DHCP + NAT + QoS)" \
-            2 "Настроить SBC/Шлюз (L2 Bridge: VXLAN + br0 + Watchdog + QoS)" \
+            2 "Настроить SBC/Шлюз (L2 Bridge: VXLAN + br0 + Watchdog + IRQ)" \
             3 "Статус, пинг, FDB/DHCP и диагностика MTU" \
-            4 "Переприменить сетевые оптимизации (BBR + CAKE/fq_codel + sysctl)" \
-            5 "Остановить L2 мост / Вернуться на L3 маршрутизатор" \
+            4 "Переприменить оптимизации (BBR + CAKE ack-filter + IRQ + ethtool)" \
+            5 "Настроить фильтрующий DNS на 10.77.0.1 (VPS Adblock)" \
+            6 "Остановить L2 мост / Вернуться на L3 маршрутизатор" \
             0 "Назад"; then
             return 0
         fi
@@ -16030,14 +16341,15 @@ manage_l2_vxlan_bridge_menu() {
                 if [[ -r /etc/bobarev-l2/config ]]; then
                     # shellcheck source=/dev/null
                     source /etc/bobarev-l2/config || true
-                    l2_vxlan_apply_optimizations "${ROLE:-sbc}" "${L2_LAN_IF:-}" "${L2_BW_DOWN:-0}" "${L2_BW_UP:-0}"
+                    l2_vxlan_apply_optimizations "${ROLE:-sbc}" "${L2_LAN_IF:-}" "${L2_BW_DOWN:-0}" "${L2_BW_UP:-0}" "${L2_CPU_PERF:-1}"
                 else
-                    l2_vxlan_apply_optimizations "sbc" "" "0" "0"
+                    l2_vxlan_apply_optimizations "sbc" "" "0" "0" "1"
                 fi
-                echo -e "${C_GREEN}Оптимизации (BBR, CAKE/fq_codel, rp_filter=0, sysctl) применены.${C_RESET}"
+                echo -e "${C_GREEN}Оптимизации (BBR, CAKE ack-filter/nat, IRQ, ethtool, sysctl) применены.${C_RESET}"
                 pause_enter
                 ;;
-            5) l2_vxlan_switch_to_l3 || true; pause_enter ;;
+            5) l2_vxlan_setup_adblock_dns_vps || true; pause_enter ;;
+            6) l2_vxlan_switch_to_l3 || true; pause_enter ;;
         esac
     done
 }
@@ -16045,7 +16357,7 @@ manage_l2_vxlan_bridge_menu() {
 mod_router_sbc() {
  local choice=''
  while true; do
-  smart_menu 'Режим локального маршрутизатора' 'Выберите режим L3 или L2 VXLAN мост.' 15 "${WT_WIDTH:-85}" 4 choice 1 'Статус L3 маршрутизатора' 2 'Настроить L3 маршрутизатор' 3 'L2 VXLAN мост (VPS <-> SBC поверх Tailscale)' 0 'Назад' || return 0
+  smart_menu 'Режим локального маршрутизатора' 'Выберите режим L3 или L2 VXLAN мост.' 15 "${WT_WIDTH:-85}" 4 choice 1 'Статус L3 маршрутизатора' 2 'Настроить L3 маршрутизатор' 3 'L2 VXLAN мост (VPS <-> SBC поверх Tailscale/WG)' 0 'Назад' || return 0
   case "$choice" in
    0) return 0 ;;
    1) if [[ -f /etc/bobarev-router-v2/config ]]; then
@@ -16769,7 +17081,7 @@ mod_network_reset() {
  echo '--- NAT / MASQUERADE ---'
  iptables -t nat -S POSTROUTING 2>/dev/null | grep -E 'MASQUERADE|SNAT' || true
  echo '--- Активные сетевые службы ---'
- for unit in bobarev-router-v2 bobarev-router-dhcp bobarev-l2-bridge bobarev-l2-vps bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net bobarev-usque-tun hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
+ for unit in bobarev-router-v2 bobarev-router-dhcp bobarev-l2-bridge bobarev-l2-vps bobarev-l2-dns bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net bobarev-usque-tun hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
   [[ -f "/etc/systemd/system/$unit.service" ]] || continue
   printf '%-32s %s\n' "$unit" "$(systemctl is-active "$unit.service" 2>/dev/null || echo unknown)"
  done
@@ -16794,7 +17106,7 @@ mod_network_reset() {
    items+=('TS_ADV' 'Отключить анонсирование сервера как exit node' OFF)
   fi
  fi
- for unit in bobarev-l2-bridge bobarev-l2-vps bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net bobarev-usque-tun hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
+ for unit in bobarev-l2-bridge bobarev-l2-vps bobarev-l2-dns bobarev-cascade-ru bobarev-xray yggdrasil bobarev-ygg-net bobarev-usque-tun hysteria-client hysteria-server usque naive-mesh-bridge xray-mesh-socks xraymesh; do
   [[ -f "/etc/systemd/system/$unit.service" ]] || continue
   local state
   state="$(systemctl is-active "$unit.service" 2>/dev/null || echo unknown)"
@@ -16853,7 +17165,7 @@ mod_backup_manager() {
         local files_to_pack=()
         for item in /etc/sudoers /etc/sudoers.d /etc/ssh/sshd_config /etc/ssh/sshd_config.d \
             /etc/sysctl.d /etc/ufw /etc/default/ufw /etc/default/bobarev-router \
-            /etc/bobarev-router-v2 /etc/bobarev-l2 /etc/bobarev-tailscale /etc/systemd/system/bobarev-l2-bridge.service /etc/systemd/system/bobarev-l2-vps.service /etc/systemd/system/bobarev-l2-watchdog.service /etc/systemd/system/bobarev-l2-watchdog.timer /usr/local/sbin/bobarev-l2-bridge /usr/local/sbin/bobarev-l2-vps /usr/local/sbin/bobarev-l2-watchdog /etc/sysctl.d/99-bobarev-l2.conf /var/lib/bobarev-shell-mullvad/config \
+            /etc/bobarev-router-v2 /etc/bobarev-l2 /etc/bobarev-tailscale /etc/systemd/system/bobarev-l2-bridge.service /etc/systemd/system/bobarev-l2-vps.service /etc/systemd/system/bobarev-l2-dns.service /etc/systemd/system/bobarev-l2-watchdog.service /etc/systemd/system/bobarev-l2-watchdog.timer /usr/local/sbin/bobarev-l2-bridge /usr/local/sbin/bobarev-l2-vps /usr/local/sbin/bobarev-l2-watchdog /etc/sysctl.d/99-bobarev-l2.conf /var/lib/bobarev-shell-mullvad/config \
             /var/lib/bobarev-shell-mullvad/client-links.txt /var/lib/bobarev-shell-mullvad/vless-links.txt \
             /usr/local/lib/bobarev-shell /etc/systemd/system/bobarev-shell-return.service \
             /etc/systemd/system/bobarev-shell-dns.service /etc/default/bobarev-netfilter \

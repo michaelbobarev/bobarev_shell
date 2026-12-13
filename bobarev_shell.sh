@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.33 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.34 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.33"
+SCRIPT_VERSION="3.22.34"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -457,7 +457,7 @@ ensure_tailscale_cgnat_rule() {
     cat << 'RULE_EOF' > /etc/systemd/system/bobarev-ts-cgnat-rule.service
 [Unit]
 Description=Tailscale CGNAT table 52 priority 95 rule
-After=network-online.target tailscaled.service bobarev-router.service bobarev-router-v2.service bobarev-cascade-ru.service bobarev-tailscale-exit-restore.service NetworkManager.service
+After=network-online.target tailscaled.service bobarev-usque-tun.service usque.service bobarev-router.service bobarev-router-v2.service bobarev-cascade-ru.service bobarev-tailscale-exit-restore.service NetworkManager.service
 Wants=network-online.target
 
 [Service]
@@ -15407,7 +15407,7 @@ l2_vxlan_apply_optimizations() {
     modprobe vxlan 2>/dev/null || true
 
     cat > /etc/sysctl.d/99-bobarev-l2.conf <<SYSCTL_L2
-# Bobarev Shell L2 VXLAN Bridge Optimizations (v3.22.33)
+# Bobarev Shell L2 VXLAN Bridge Optimizations (v3.22.34)
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.ipv4.conf.all.rp_filter = 0
@@ -15608,9 +15608,20 @@ start_l2() {
     [[ -d "/sys/class/net/${underlay_dev}" ]] && sysctl -w "net.ipv4.conf.${underlay_dev}.rp_filter=0" >/dev/null 2>&1 || true
     sysctl -p /etc/sysctl.d/99-bobarev-l2.conf >/dev/null 2>&1 || true
 
-    if [[ -n "$wan_if" ]]; then
-        iptables -t nat -C POSTROUTING -s "$subnet" -o "$wan_if" -j MASQUERADE 2>/dev/null || \
-            iptables -t nat -A POSTROUTING -s "$subnet" -o "$wan_if" -j MASQUERADE
+    local out_if="${L2_OUT_IF:-$wan_if}"
+    if [[ "$out_if" == "usque0" ]] && ip link show dev usque0 >/dev/null 2>&1; then
+        ip -4 route replace default dev usque0 table 178
+        ip -4 rule del iif vxlan0 lookup 178 priority 178 2>/dev/null || true
+        ip -4 rule add iif vxlan0 lookup 178 priority 178
+        iptables -t nat -C POSTROUTING -s "$subnet" -o usque0 -j MASQUERADE 2>/dev/null || \
+            iptables -t nat -A POSTROUTING -s "$subnet" -o usque0 -j MASQUERADE
+    else
+        ip -4 rule del iif vxlan0 lookup 178 priority 178 2>/dev/null || true
+        ip -4 route flush table 178 2>/dev/null || true
+        if [[ -n "$wan_if" ]]; then
+            iptables -t nat -C POSTROUTING -s "$subnet" -o "$wan_if" -j MASQUERADE 2>/dev/null || \
+                iptables -t nat -A POSTROUTING -s "$subnet" -o "$wan_if" -j MASQUERADE
+        fi
     fi
     iptables -C FORWARD -i vxlan0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i vxlan0 -j ACCEPT
     iptables -C FORWARD -o vxlan0 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
@@ -15656,6 +15667,8 @@ start_l2() {
 
 stop_l2() {
     pkill -f "dnsmasq.*bobarev-l2-dnsmasq.pid" 2>/dev/null || true
+    ip -4 rule del iif vxlan0 lookup 178 priority 178 2>/dev/null || true
+    ip -4 route flush table 178 2>/dev/null || true
     ip link del vxlan0 2>/dev/null || true
     ip link del wg-l2 2>/dev/null || true
 }
@@ -16214,6 +16227,14 @@ l2_vxlan_setup_vps() {
     local mss=$((mtu - 40))
     local wan_if=""
     wan_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    local out_if="$wan_if"
+    if ip link show dev usque0 >/dev/null 2>&1 || [[ -s /etc/usque/config.json ]]; then
+        local out_choice="wan"
+        smart_menu "Выход L2-трафика в интернет (VPS)" "Через какой интерфейс выпускать клиентов L2 (vxlan0):" 14 "${WT_WIDTH:-85}" 2 out_choice \
+            "wan" "Прямой IP сервера (${wan_if:-WAN})" \
+            "usque0" "Cloudflare WARP / MASQUE L3 (usque0)" || return 0
+        [[ "$out_choice" == "usque0" ]] && out_if="usque0"
+    fi
 
     if ! command -v dnsmasq >/dev/null 2>&1; then
         echo -e "${C_BLUE}Установка dnsmasq-base (без конфликтующего системного сервиса)...${C_RESET}"
@@ -16239,6 +16260,7 @@ L2_DHCP_START="${dhcp_start}"
 L2_DHCP_END="${dhcp_end}"
 L2_DNS="${dns_list}"
 L2_WAN_IF="${wan_if}"
+L2_OUT_IF="${out_if}"
 L2_BW_DOWN="${bw_down}"
 L2_BW_UP="0"
 CONF_L2_VPS

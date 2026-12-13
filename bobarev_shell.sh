@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.29 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.30 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.29"
+SCRIPT_VERSION="3.22.30"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15407,7 +15407,7 @@ l2_vxlan_apply_optimizations() {
     modprobe vxlan 2>/dev/null || true
 
     cat > /etc/sysctl.d/99-bobarev-l2.conf <<SYSCTL_L2
-# Bobarev Shell L2 VXLAN Bridge Optimizations (v3.22.29)
+# Bobarev Shell L2 VXLAN Bridge Optimizations (v3.22.30)
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.ipv4.conf.all.rp_filter = 0
@@ -15471,11 +15471,11 @@ SYSCTL_L2
             if [[ "$role" == "sbc" && "${bw_up:-0}" =~ ^[0-9]+$ && "${bw_up:-0}" -gt 0 ]]; then
                 if [[ "$ifn" == "vxlan0" || "$ifn" == "tailscale0" || "$ifn" == "wg-l2" || "$ifn" == "$wan_if" ]]; then
                     bw_arg="bandwidth ${bw_up}mbit"
-                    extra_args="besteffort ack-filter"
+                    extra_args="besteffort"
                 fi
             elif [[ "$role" == "vps" && "${bw_down:-0}" =~ ^[0-9]+$ && "${bw_down:-0}" -gt 0 && "$ifn" == "vxlan0" ]]; then
                 bw_arg="bandwidth ${bw_down}mbit"
-                extra_args="besteffort ack-filter"
+                extra_args="besteffort"
             elif [[ "$role" == "vps" && "$ifn" == "$wan_if" ]]; then
                 extra_args="besteffort nat"
             fi
@@ -15627,7 +15627,7 @@ start_l2() {
     fi
     if modprobe sch_cake 2>/dev/null || tc qdisc help 2>&1 | grep -qi cake; then
         # shellcheck disable=SC2086
-        tc qdisc replace dev vxlan0 root cake besteffort ack-filter ${bw_arg} 2>/dev/null || \
+        tc qdisc replace dev vxlan0 root cake besteffort ${bw_arg} 2>/dev/null || \
             tc qdisc replace dev vxlan0 root cake besteffort ${bw_arg} 2>/dev/null || \
             tc qdisc replace dev vxlan0 root fq_codel 2>/dev/null || true
         tc qdisc replace dev "$underlay_dev" root cake besteffort 2>/dev/null || tc qdisc replace dev "$underlay_dev" root fq_codel 2>/dev/null || true
@@ -15786,17 +15786,17 @@ start_l2() {
     fi
     if modprobe sch_cake 2>/dev/null || tc qdisc help 2>&1 | grep -qi cake; then
         # shellcheck disable=SC2086
-        tc qdisc replace dev vxlan0 root cake besteffort ack-filter ${bw_arg} 2>/dev/null || \
+        tc qdisc replace dev vxlan0 root cake besteffort ${bw_arg} 2>/dev/null || \
             tc qdisc replace dev vxlan0 root cake besteffort ${bw_arg} 2>/dev/null || \
             tc qdisc replace dev vxlan0 root fq_codel 2>/dev/null || true
         tc qdisc replace dev br0 root cake besteffort 2>/dev/null || tc qdisc replace dev br0 root fq_codel 2>/dev/null || true
         # shellcheck disable=SC2086
-        tc qdisc replace dev "$underlay_dev" root cake besteffort ack-filter ${bw_arg} 2>/dev/null || \
+        tc qdisc replace dev "$underlay_dev" root cake besteffort ${bw_arg} 2>/dev/null || \
             tc qdisc replace dev "$underlay_dev" root cake besteffort ${bw_arg} 2>/dev/null || \
             tc qdisc replace dev "$underlay_dev" root fq_codel 2>/dev/null || true
         if [[ -n "$wan_if" ]]; then
             # shellcheck disable=SC2086
-            tc qdisc replace dev "$wan_if" root cake besteffort ack-filter ${bw_arg} 2>/dev/null || \
+            tc qdisc replace dev "$wan_if" root cake besteffort ${bw_arg} 2>/dev/null || \
                 tc qdisc replace dev "$wan_if" root cake besteffort ${bw_arg} 2>/dev/null || \
                 tc qdisc replace dev "$wan_if" root fq_codel 2>/dev/null || true
         fi
@@ -16326,7 +16326,7 @@ manage_l2_vxlan_bridge_menu() {
             1 "Настроить VPS-сервер (L2 Master: VXLAN + DHCP + NAT + QoS)" \
             2 "Настроить SBC/Шлюз (L2 Bridge: VXLAN + br0 + Watchdog + IRQ)" \
             3 "Статус, пинг, FDB/DHCP и диагностика MTU" \
-            4 "Переприменить оптимизации (BBR + CAKE ack-filter + IRQ + ethtool)" \
+            4 "Переприменить оптимизации (BBR + CAKE + IRQ + ethtool)" \
             5 "Настроить фильтрующий DNS на 10.77.0.1 (VPS Adblock)" \
             6 "Остановить L2 мост / Вернуться на L3 маршрутизатор" \
             0 "Назад"; then
@@ -16345,7 +16345,7 @@ manage_l2_vxlan_bridge_menu() {
                 else
                     l2_vxlan_apply_optimizations "sbc" "" "0" "0" "1"
                 fi
-                echo -e "${C_GREEN}Оптимизации (BBR, CAKE ack-filter/nat, IRQ, ethtool, sysctl) применены.${C_RESET}"
+                echo -e "${C_GREEN}Оптимизации (BBR, CAKE/nat, IRQ, ethtool, sysctl) применены.${C_RESET}"
                 pause_enter
                 ;;
             5) l2_vxlan_setup_adblock_dns_vps || true; pause_enter ;;

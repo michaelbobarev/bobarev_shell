@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.38 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.39 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.38"
+SCRIPT_VERSION="3.22.39"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16323,14 +16323,21 @@ l2_vxlan_setup_ru_relay() {
     [[ "$MODULE_CANCELED" == true ]] && return 0
 
     if [[ -z "$old_ru_ip" && "$t_choice" == "tailscale" && -n "$ts_local" && -n "$peer_ip" ]]; then
-        echo -e "${C_BLUE}Сканирование занятых L2-адресов на Зарубежном VPS (10.77.0.2..15)...${C_RESET}"
+        echo -e "${C_BLUE}Сканирование занятых L2-адресов на Зарубежном VPS (10.77.0.2..15, до 3 сек)...${C_RESET}"
+        if command -v ufw >/dev/null 2>&1; then
+            ufw allow in on tailscale0 proto udp to any port 4789 >/dev/null 2>&1 || true
+        fi
+        sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
+        sysctl -w net.ipv4.conf.tailscale0.rp_filter=0 >/dev/null 2>&1 || true
+        ip link del vxlan0-probe 2>/dev/null || true
         if ip link add vxlan0-probe type vxlan id "$vni" local "$ts_local" remote "$peer_ip" dstport 4789 dev tailscale0 2>/dev/null; then
+            sysctl -w net.ipv4.conf.vxlan0-probe.rp_filter=0 >/dev/null 2>&1 || true
             ip link set dev vxlan0-probe mtu "$default_mtu" up 2>/dev/null || true
             ip addr replace 10.77.0.250/24 dev vxlan0-probe 2>/dev/null || true
-            if ping -c 1 -W 1 10.77.0.1 >/dev/null 2>&1; then
+            if ping -c 4 -i 0.5 -W 1 10.77.0.1 >/dev/null 2>&1; then
                 local _oct _busy_list="" _free_ip=""
                 for _oct in $(seq 2 15); do
-                    ping -c 1 -W 1 "10.77.0.${_oct}" >/dev/null 2>&1 &
+                    ping -c 2 -i 0.4 -W 1 "10.77.0.${_oct}" >/dev/null 2>&1 &
                 done
                 wait
                 for _oct in $(seq 2 15); do
@@ -16345,6 +16352,8 @@ l2_vxlan_setup_ru_relay() {
                     [[ -n "$_busy_list" ]] && echo -e "Заняты в L2:${C_YELLOW}${_busy_list}${C_RESET}"
                     echo -e "Рекомендуемый свободный адрес: ${C_GREEN}${ru_ip}${C_RESET}"
                 fi
+            else
+                echo -e "${C_YELLOW}Шлюз 10.77.0.1 пока не ответил — оставлю адрес по умолчанию (${ru_ip}).${C_RESET}"
             fi
             ip link del vxlan0-probe 2>/dev/null || true
         fi

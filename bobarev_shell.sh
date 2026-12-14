@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.39 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.40 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.39"
+SCRIPT_VERSION="3.22.40"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15578,7 +15578,7 @@ start_l2() {
     local local_underlay_ip=""
     local -a peer_underlay_ips=()
 
-    if [[ "$transport" == "wireguard" ]]; then
+    if [[ "$transport" == "wireguard" || "$transport" == "wg-wstunnel" ]]; then
         underlay_dev="wg-l2"
         local_underlay_ip="${WG_LOCAL_IP:-10.78.0.1}"
         ip link del wg-l2 2>/dev/null || true
@@ -15805,7 +15805,7 @@ start_l2() {
     local local_underlay_ip=""
     local remote_underlay_ip=""
 
-    if [[ "$transport" == "wireguard" ]]; then
+    if [[ "$transport" == "wireguard" || "$transport" == "wg-wstunnel" ]]; then
         underlay_dev="wg-l2"
         local_underlay_ip="${WG_LOCAL_IP:-10.78.0.2}"
         remote_underlay_ip="${WG_PEER_IP:-10.78.0.1}"
@@ -15988,7 +15988,7 @@ fails=0
 [[ "$fails" =~ ^[0-9]+$ ]] || fails=0
 
 peer_check_ip="${TS_PEER_IP:-}"
-if [[ "${L2_TRANSPORT:-tailscale}" == "wireguard" ]]; then
+if [[ "${L2_TRANSPORT:-tailscale}" == "wireguard" || "${L2_TRANSPORT:-tailscale}" == "wg-wstunnel" ]]; then
     peer_check_ip="${WG_PEER_IP:-10.78.0.1}"
 elif [[ "${L2_TRANSPORT:-tailscale}" == "amneziawg" ]]; then
     peer_check_ip="${AWG_PEER_IP:-10.78.0.1}"
@@ -15998,6 +15998,7 @@ fi
 if [[ -f "$FAILOVER_MARK" ]]; then
     local_probe_ip="$peer_check_ip"
     [[ "${L2_TRANSPORT:-tailscale}" == "wireguard" && -n "${WG_ENDPOINT:-}" ]] && local_probe_ip="${WG_ENDPOINT%%:*}"
+    [[ "${L2_TRANSPORT:-tailscale}" == "wg-wstunnel" && -n "${WS_REMOTE_HOST:-}" ]] && local_probe_ip="${WS_REMOTE_HOST}"
     [[ "${L2_TRANSPORT:-tailscale}" == "amneziawg" && -n "${AWG_ENDPOINT:-}" ]] && local_probe_ip="${AWG_ENDPOINT%%:*}"
     if [[ -n "$local_probe_ip" ]] && ping -c 2 -W 2 "$local_probe_ip" >/dev/null 2>&1; then
         logger -t bobarev-l2-watchdog "VPS peer $local_probe_ip recovered; switching back from L3 failover to L2 bridge"
@@ -16026,6 +16027,7 @@ fi
 echo "$fails" > "$FAIL_FILE"
 if (( fails == 3 || fails == 6 )); then
     logger -t bobarev-l2-watchdog "L2 bridge unreachable ($fails consecutive checks); restarting bobarev-l2-bridge.service"
+    [[ "${L2_TRANSPORT:-}" == "wg-wstunnel" ]] && systemctl restart bobarev-wstunnel.service 2>/dev/null || true
     systemctl restart bobarev-l2-bridge.service || true
 elif (( fails >= 10 )) && [[ "${L2_AUTO_FAILOVER:-0}" == "1" ]] && [[ -f /etc/bobarev-router-v2/config ]]; then
     logger -t bobarev-l2-watchdog "VPS unreachable for $fails checks (~10m); activating temporary L3 failover (bobarev-router-v2)"
@@ -16078,7 +16080,7 @@ start_l2() {
     local local_underlay_ip=""
     local remote_underlay_ip=""
 
-    if [[ "$transport" == "wireguard" ]]; then
+    if [[ "$transport" == "wireguard" || "$transport" == "wg-wstunnel" ]]; then
         underlay_dev="wg-l2"
         local_underlay_ip="${WG_LOCAL_IP:-10.78.0.2}"
         remote_underlay_ip="${WG_PEER_IP:-10.78.0.1}"
@@ -16212,6 +16214,7 @@ echo "$fails" > "$FAIL_FILE"
 if (( fails >= 2 )); then
     logger -t bobarev-l2-ru-watchdog "L2 cascade gateway $gw_ip unreachable (${fails}x); restarting bobarev-l2-ru.service"
     echo 0 > "$FAIL_FILE"
+    [[ "${L2_TRANSPORT:-}" == "wg-wstunnel" ]] && systemctl restart bobarev-wstunnel.service 2>/dev/null || true
     systemctl restart bobarev-l2-ru.service || true
 fi
 L2_RU_WD
@@ -16248,20 +16251,125 @@ PY_XRAY_L2
     fi
 }
 
+ensure_wstunnel_installed() {
+    if command -v wstunnel >/dev/null 2>&1 || [[ -x /usr/local/bin/wstunnel ]]; then
+        return 0
+    fi
+    local arch=""
+    case "$(uname -m)" in
+        x86_64|amd64) arch="amd64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        armv7l|armhf) arch="armv7" ;;
+        *) echo -e "${C_RED}Неподдерживаемая архитектура для wstunnel: $(uname -m)${C_RESET}"; return 1 ;;
+    esac
+    echo -e "${C_BLUE}Загрузка актуального релиза wstunnel (${arch})...${C_RESET}"
+    local ver="" tmp_dir=""
+    ver=$(curl -fsSL --max-time 15 "https://api.github.com/repos/erebe/wstunnel/releases/latest" 2>/dev/null | grep -oP '"tag_name": "\K[^"]+' | head -n1 || true)
+    [[ -n "$ver" ]] || ver="v10.1.7"
+    tmp_dir=$(mktemp -d)
+    local url="https://github.com/erebe/wstunnel/releases/download/${ver}/wstunnel_${ver#v}_linux_${arch}.tar.gz"
+    if ! curl -fsSL --max-time 60 "$url" -o "${tmp_dir}/wstunnel.tar.gz" 2>/dev/null; then
+        rm -rf "$tmp_dir"
+        echo -e "${C_RED}Не удалось скачать wstunnel (${url}).${C_RESET}"
+        return 1
+    fi
+    tar -xzf "${tmp_dir}/wstunnel.tar.gz" -C "$tmp_dir" wstunnel
+    install -m 755 "${tmp_dir}/wstunnel" /usr/local/bin/wstunnel
+    rm -rf "$tmp_dir"
+    echo -e "${C_GREEN}wstunnel ${ver} установлен в /usr/local/bin/wstunnel${C_RESET}"
+}
+
+l2_vxlan_prepare_clean_slate() {
+    local keep_wstunnel="${1:-0}"
+    echo -e "${C_BLUE}Очистка предыдущего L2-слоя (tailscale0 и SSH остаются активны)...${C_RESET}"
+    systemctl stop bobarev-l2-watchdog.timer bobarev-l2-ru-watchdog.timer 2>/dev/null || true
+    systemctl stop bobarev-l2-vps.service bobarev-l2-dns.service bobarev-l2-bridge.service bobarev-l2-ru.service 2>/dev/null || true
+    if [[ "$keep_wstunnel" != "1" ]]; then
+        systemctl disable --now bobarev-wstunnel.service 2>/dev/null || true
+    else
+        systemctl stop bobarev-wstunnel.service 2>/dev/null || true
+    fi
+    pkill -f "dnsmasq.*bobarev-l2-dnsmasq.pid" 2>/dev/null || true
+    pkill -f "amneziawg-go.*awg-l2" 2>/dev/null || true
+    ip link del vxlan0 2>/dev/null || true
+    ip link del wg-l2 2>/dev/null || true
+    ip link del awg-l2 2>/dev/null || true
+    ip -4 rule del iif vxlan0 lookup 178 priority 178 2>/dev/null || true
+    ip -4 route flush table 178 2>/dev/null || true
+    ip -4 route flush table 177 2>/dev/null || true
+}
+
+l2_vxlan_setup_wstunnel_service() {
+    local role="$1" wg_port="$2" ws_port="$3" ws_token="$4" ws_remote_host="${5:-}"
+    local exec_cmd=""
+    if [[ "$role" == "vps" ]]; then
+        exec_cmd="/usr/local/bin/wstunnel server --restrict-to 127.0.0.1:${wg_port} --restrict-http-upgrade-path-prefix ${ws_token} wss://0.0.0.0:${ws_port}"
+    else
+        exec_cmd="/usr/local/bin/wstunnel client --http-upgrade-path-prefix ${ws_token} -L udp://${wg_port}:127.0.0.1:${wg_port}?timeout_sec=0 wss://${ws_remote_host}:${ws_port}"
+    fi
+    cat > /etc/systemd/system/bobarev-wstunnel.service <<UNIT_WS
+[Unit]
+Description=Bobarev wstunnel TCP/WSS transport for L2 (${role})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${exec_cmd}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT_WS
+    systemctl daemon-reload
+    systemctl unmask bobarev-wstunnel.service 2>/dev/null || true
+    systemctl enable bobarev-wstunnel.service
+    systemctl restart bobarev-wstunnel.service
+}
+
 l2_vxlan_setup_ru_relay() {
     echo -e "${C_CYAN}=== НАСТРОЙКА VPS РФ (КАСКАД: VLESS-XRAY -> L2 VXLAN -> ЗАРУБЕЖНЫЙ VPS) ===${C_RESET}"
     local t_choice="tailscale"
-    smart_menu "Транспорт под L2 VXLAN (VPS РФ)" "Выберите нижний шифрованный транспорт:" 15 "${WT_WIDTH:-85}" 3 t_choice \
+    smart_menu "Транспорт под L2 VXLAN (VPS РФ)" "Выберите нижний шифрованный транспорт:" 16 "${WT_WIDTH:-85}" 4 t_choice \
         "tailscale" "Tailscale P2P (простой, NAT traversal, MTU 1220)" \
         "amneziawg" "AmneziaWG (обфускация от ТСПУ/DPI, 1 UDP-порт, MTU 1370)" \
-        "wireguard" "Ядерный WireGuard (макс. скорость, MTU 1370)" || return 0
+        "wireguard" "Ядерный WireGuard (макс. скорость, MTU 1370)" \
+        "wg-wstunnel" "WireGuard + wstunnel (TCP 8443, если убили UDP)" || return 0
 
-    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_endpoint="" wg_local_ip="10.78.0.2"
+    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_endpoint="" wg_local_ip="10.78.0.2" wg_port="51822"
+    local ws_port="8443" ws_token="" ws_remote_host=""
     local awg_pub="" awg_peer_pub="" awg_endpoint="" awg_params="" awg_local_ip="10.78.0.2"
     local awg_s1="45" awg_s2="90" awg_h1="101234567" awg_h2="301234567" awg_h3="501234567" awg_h4="701234567"
     local default_mtu="1220"
 
-    if [[ "$t_choice" == "wireguard" ]]; then
+    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+        default_mtu="1370"
+        if ! command -v wg >/dev/null 2>&1; then
+            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
+        fi
+        ensure_wstunnel_installed || return 1
+        mkdir -p /etc/bobarev-l2
+        if [[ ! -s /etc/bobarev-l2/wg.key ]]; then
+            wg genkey | tee /etc/bobarev-l2/wg.key >/dev/null
+            chmod 600 /etc/bobarev-l2/wg.key
+        fi
+        wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
+        echo -e "Публичный ключ WireGuard этого VPS РФ: ${C_GREEN}${wg_pub}${C_RESET}"
+        prompt_default "IP или домен Зарубежного VPS (для wss://):" "" ws_remote_host
+        [[ "$MODULE_CANCELED" == true || -z "$ws_remote_host" ]] && return 0
+        prompt_default "TCP-порт wstunnel на Зарубежном VPS:" "8443" ws_port
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+        prompt_default "Секретный токен wstunnel (WS_TOKEN с Зарубежного VPS):" "" ws_token
+        [[ "$MODULE_CANCELED" == true || -z "$ws_token" ]] && return 0
+        prompt_default "Публичный ключ WireGuard Зарубежного VPS:" "" wg_peer_pub
+        [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
+        prompt_default "Локальный UDP-порт WireGuard (совпадает с сервером):" "51822" wg_port
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+        wg_endpoint="127.0.0.1:${wg_port}"
+        prompt_default "Туннельный IP этого узла (.2 для 1-го, .3 для 2-го и т.д.):" "10.78.0.2" wg_local_ip
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+    elif [[ "$t_choice" == "wireguard" ]]; then
         default_mtu="1370"
         if ! command -v wg >/dev/null 2>&1; then
             apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
@@ -16366,6 +16474,12 @@ l2_vxlan_setup_ru_relay() {
     prompt_default "MTU для vxlan0 (${default_mtu} оптимально):" "$default_mtu" mtu
     [[ "$MODULE_CANCELED" == true ]] && return 0
 
+    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+        l2_vxlan_prepare_clean_slate 1
+    else
+        l2_vxlan_prepare_clean_slate 0
+    fi
+
     mkdir -p /etc/bobarev-l2
     cat > /etc/bobarev-l2/config <<CONF_L2_RU
 ROLE="ru-relay"
@@ -16374,8 +16488,12 @@ TS_LOCAL_IP="${ts_local}"
 TS_PEER_IP="${peer_ip}"
 WG_LOCAL_IP="${wg_local_ip}"
 WG_PEER_IP="10.78.0.1"
+WG_PORT="${wg_port}"
 WG_PEER_PUB="${wg_peer_pub}"
 WG_ENDPOINT="${wg_endpoint}"
+WS_PORT="${ws_port}"
+WS_TOKEN="${ws_token}"
+WS_REMOTE_HOST="${ws_remote_host}"
 AWG_LOCAL_IP="${awg_local_ip}"
 AWG_PEER_IP="10.78.0.1"
 AWG_PEER_PUB="${awg_peer_pub}"
@@ -16445,6 +16563,9 @@ AccuracySec=10s
 WantedBy=timers.target
 TIMER_L2_RU_WD
 
+    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+        l2_vxlan_setup_wstunnel_service "ru-relay" "$wg_port" "$ws_port" "$ws_token" "$ws_remote_host"
+    fi
     l2_vxlan_apply_optimizations "sbc" "" "0" "0" "0"
     systemctl daemon-reload
     systemctl unmask bobarev-l2-ru.service 2>/dev/null || true
@@ -16545,6 +16666,7 @@ UNIT_L2_DNS
 l2_vxlan_setup_vps() {
     echo -e "${C_CYAN}=== НАСТРОЙКА L2 VXLAN MASTER (VPS) ===${C_RESET}"
     local old_ts_peers="" old_wg_peers="" old_awg_peers="" old_wg_port="51822" old_awg_port="51823"
+    local old_ws_port="8443" old_ws_token=""
     local old_vni="42" old_mtu="" old_dns="1.1.1.1,8.8.8.8" old_bw_down="0" old_transport=""
     if [[ -r /etc/bobarev-l2/config ]]; then
         old_transport=$(grep -E '^L2_TRANSPORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
@@ -16553,6 +16675,8 @@ l2_vxlan_setup_vps() {
         old_awg_peers=$(grep -E '^AWG_PEER_PUB=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         old_wg_port=$(grep -E '^WG_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         old_awg_port=$(grep -E '^AWG_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_ws_port=$(grep -E '^WS_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_ws_token=$(grep -E '^WS_TOKEN=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         old_vni=$(grep -E '^L2_VNI=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         old_mtu=$(grep -E '^L2_MTU=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         old_dns=$(grep -E '^L2_DNS=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
@@ -16564,17 +16688,59 @@ l2_vxlan_setup_vps() {
     fi
 
     local t_choice="tailscale"
-    smart_menu "Транспорт под L2 VXLAN (VPS)" "Выберите нижний шифрованный транспорт:" 15 "${WT_WIDTH:-85}" 3 t_choice \
+    smart_menu "Транспорт под L2 VXLAN (VPS)" "Выберите нижний шифрованный транспорт:" 16 "${WT_WIDTH:-85}" 4 t_choice \
         "tailscale" "Tailscale P2P (простой, NAT traversal, MTU 1220)" \
         "amneziawg" "AmneziaWG (обфускация от ТСПУ/DPI, 1 UDP-порт, MTU 1370)" \
-        "wireguard" "Ядерный WireGuard (макс. скорость на ARM, MTU 1370)" || return 0
+        "wireguard" "Ядерный WireGuard (макс. скорость на ARM, MTU 1370)" \
+        "wg-wstunnel" "WireGuard + wstunnel (TCP 8443, если убили UDP)" || return 0
 
     local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_port="${old_wg_port:-51822}"
+    local ws_port="${old_ws_port:-8443}" ws_token="${old_ws_token:-}"
     local awg_pub="" awg_peer_pub="" awg_port="${old_awg_port:-51823}"
     local awg_s1="" awg_s2="" awg_h1="" awg_h2="" awg_h3="" awg_h4=""
     local default_mtu="1220"
 
-    if [[ "$t_choice" == "wireguard" ]]; then
+    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+        default_mtu="1370"
+        if ! command -v wg >/dev/null 2>&1; then
+            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
+        fi
+        ensure_wstunnel_installed || return 1
+        mkdir -p /etc/bobarev-l2
+        if [[ ! -s /etc/bobarev-l2/wg.key ]]; then
+            wg genkey | tee /etc/bobarev-l2/wg.key >/dev/null
+            chmod 600 /etc/bobarev-l2/wg.key
+        fi
+        wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
+        [[ -z "$ws_token" ]] && ws_token=$(openssl rand -hex 16 2>/dev/null || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+        echo -e "Публичный ключ WireGuard этого VPS: ${C_GREEN}${wg_pub}${C_RESET}"
+        echo -e "Секретный токен wstunnel (WS_TOKEN): ${C_CYAN}${ws_token}${C_RESET}"
+        prompt_default "TCP-порт wstunnel (wss://):" "${ws_port:-8443}" ws_port
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+        prompt_default "Внутренний UDP-порт WireGuard (127.0.0.1):" "${wg_port:-51822}" wg_port
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+        if [[ -n "$old_wg_peers" ]]; then
+            local -a _warr=()
+            IFS=',' read -ra _warr <<< "$old_wg_peers"
+            local _wn=${#_warr[@]}
+            echo -e "Уже настроено WG-пиров: ${C_CYAN}${_wn}${C_RESET} (заняты 10.78.0.2..10.78.0.$((_wn + 1))). Следующий свободный: ${C_GREEN}10.78.0.$((_wn + 2))${C_RESET}"
+            if prompt_yn "Добавить новый ключ WireGuard к существующим (не удаляя старых)?" "true"; then
+                local new_wg_pub=""
+                prompt_default "Новый публичный ключ WG (получит 10.78.0.$((_wn + 2))):" "" new_wg_pub
+                [[ "$MODULE_CANCELED" == true ]] && return 0
+                new_wg_pub="${new_wg_pub//[[:space:]]/}"
+                if [[ -n "$new_wg_pub" ]]; then
+                    wg_peer_pub="${old_wg_peers},${new_wg_pub}"
+                else
+                    wg_peer_pub="$old_wg_peers"
+                fi
+            fi
+        fi
+        if [[ -z "$wg_peer_pub" ]]; then
+            prompt_default "Публичный ключ(и) WireGuard узлов (1 или несколько через запятую -> 10.78.0.2, .3...):" "" wg_peer_pub
+            [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
+        fi
+    elif [[ "$t_choice" == "wireguard" ]]; then
         default_mtu="1370"
         if ! command -v wg >/dev/null 2>&1; then
             apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
@@ -16721,6 +16887,12 @@ l2_vxlan_setup_vps() {
         apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq dnsmasq-base >/dev/null
     fi
 
+    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+        l2_vxlan_prepare_clean_slate 1
+    else
+        l2_vxlan_prepare_clean_slate 0
+    fi
+
     mkdir -p /etc/bobarev-l2
     cat > /etc/bobarev-l2/config <<CONF_L2_VPS
 ROLE="vps"
@@ -16731,6 +16903,8 @@ WG_LOCAL_IP="10.78.0.1"
 WG_PEER_IP="10.78.0.2"
 WG_PORT="${wg_port}"
 WG_PEER_PUB="${wg_peer_pub}"
+WS_PORT="${ws_port}"
+WS_TOKEN="${ws_token}"
 AWG_LOCAL_IP="10.78.0.1"
 AWG_PEER_IP="10.78.0.2"
 AWG_PORT="${awg_port}"
@@ -16767,6 +16941,11 @@ CONF_L2_VPS
         ufw allow in on awg-l2 proto udp to any port 4789 >/dev/null 2>&1 || true
         [[ "$t_choice" == "wireguard" ]] && ufw allow "${wg_port}/udp" >/dev/null 2>&1 || true
         [[ "$t_choice" == "amneziawg" ]] && ufw allow "${awg_port}/udp" >/dev/null 2>&1 || true
+        if [[ "$t_choice" == "wg-wstunnel" ]]; then
+            ufw allow "${ws_port}/tcp" >/dev/null 2>&1 || true
+            ufw delete allow "${wg_port}/udp" >/dev/null 2>&1 || true
+            ufw delete allow "${awg_port}/udp" >/dev/null 2>&1 || true
+        fi
         ufw allow in on vxlan0 proto udp to any port 67:68 >/dev/null 2>&1 || true
         ufw route allow in on vxlan0 >/dev/null 2>&1 || true
     fi
@@ -16788,6 +16967,9 @@ RestartSec=5
 WantedBy=multi-user.target
 UNIT_L2_VPS
 
+    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+        l2_vxlan_setup_wstunnel_service "vps" "$wg_port" "$ws_port" "$ws_token"
+    fi
     l2_vxlan_apply_optimizations "vps" "" "$bw_down" "0" "0"
     systemctl daemon-reload
     systemctl unmask bobarev-l2-vps.service 2>/dev/null || true
@@ -16795,23 +16977,57 @@ UNIT_L2_VPS
     systemctl restart bobarev-l2-vps.service
 
     echo -e "${C_GREEN}L2 VXLAN Master на VPS запущен и перезагружен с новыми параметрами!${C_RESET}"
+    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+        echo -e "${C_CYAN}=== ДАННЫЕ ДЛЯ КЛИЕНТА (NanoPi / VPS РФ) ===${C_RESET}"
+        echo -e "  TCP-порт wstunnel:  ${C_GREEN}${ws_port}${C_RESET}"
+        echo -e "  Секретный WS_TOKEN: ${C_GREEN}${ws_token}${C_RESET}"
+        echo -e "  Публичный ключ WG:  ${C_GREEN}${wg_pub}${C_RESET}"
+    fi
     systemctl --no-pager -l status bobarev-l2-vps.service | head -n 14 || true
 }
 
 l2_vxlan_setup_sbc() {
     echo -e "${C_CYAN}=== НАСТРОЙКА L2 VXLAN BRIDGE (SBC / NanoPi) ===${C_RESET}"
     local t_choice="tailscale"
-    smart_menu "Транспорт под L2 VXLAN (SBC)" "Выберите нижний шифрованный транспорт:" 15 "${WT_WIDTH:-85}" 3 t_choice \
+    smart_menu "Транспорт под L2 VXLAN (SBC)" "Выберите нижний шифрованный транспорт:" 16 "${WT_WIDTH:-85}" 4 t_choice \
         "tailscale" "Tailscale P2P (простой, NAT traversal, MTU 1220)" \
         "amneziawg" "AmneziaWG (обфускация от ТСПУ/DPI, 1 UDP-порт, MTU 1370)" \
-        "wireguard" "Ядерный WireGuard (макс. скорость на ARM, MTU 1370)" || return 0
+        "wireguard" "Ядерный WireGuard (макс. скорость на ARM, MTU 1370)" \
+        "wg-wstunnel" "WireGuard + wstunnel (TCP 8443, если убили UDP)" || return 0
 
-    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_endpoint="" wg_local_ip="10.78.0.2"
+    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_endpoint="" wg_local_ip="10.78.0.2" wg_port="51822"
+    local ws_port="8443" ws_token="" ws_remote_host=""
     local awg_pub="" awg_peer_pub="" awg_endpoint="" awg_params="" awg_local_ip="10.78.0.2"
     local awg_s1="45" awg_s2="90" awg_h1="101234567" awg_h2="301234567" awg_h3="501234567" awg_h4="701234567"
     local default_mtu="1220"
 
-    if [[ "$t_choice" == "wireguard" ]]; then
+    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+        default_mtu="1370"
+        if ! command -v wg >/dev/null 2>&1; then
+            apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
+        fi
+        ensure_wstunnel_installed || return 1
+        mkdir -p /etc/bobarev-l2
+        if [[ ! -s /etc/bobarev-l2/wg.key ]]; then
+            wg genkey | tee /etc/bobarev-l2/wg.key >/dev/null
+            chmod 600 /etc/bobarev-l2/wg.key
+        fi
+        wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
+        echo -e "Публичный ключ WireGuard этого SBC: ${C_GREEN}${wg_pub}${C_RESET}"
+        prompt_default "IP или домен Зарубежного VPS (для wss://):" "" ws_remote_host
+        [[ "$MODULE_CANCELED" == true || -z "$ws_remote_host" ]] && return 0
+        prompt_default "TCP-порт wstunnel на Зарубежном VPS:" "8443" ws_port
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+        prompt_default "Секретный токен wstunnel (WS_TOKEN с Зарубежного VPS):" "" ws_token
+        [[ "$MODULE_CANCELED" == true || -z "$ws_token" ]] && return 0
+        prompt_default "Публичный ключ WireGuard VPS:" "" wg_peer_pub
+        [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
+        prompt_default "Локальный UDP-порт WireGuard (совпадает с сервером):" "51822" wg_port
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+        wg_endpoint="127.0.0.1:${wg_port}"
+        prompt_default "Туннельный IP этого узла (.2 для 1-го, .3 для 2-го и т.д.):" "10.78.0.2" wg_local_ip
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+    elif [[ "$t_choice" == "wireguard" ]]; then
         default_mtu="1370"
         if ! command -v wg >/dev/null 2>&1; then
             apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
@@ -16895,8 +17111,13 @@ l2_vxlan_setup_sbc() {
 
     mkdir -p /etc/bobarev-l2/backup
 
-    # Cleanly stop & disable competing L3 services so they never conflict with br0
+    # Cleanly stop & disable competing L3 & previous L2 services so they never conflict with br0
     systemctl disable --now bobarev-router-dhcp.service bobarev-router-v2.service dnsmasq.service bobarev-usque-tun.service bobarev-usque-watchdog.timer 2>/dev/null || true
+    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+        l2_vxlan_prepare_clean_slate 1
+    else
+        l2_vxlan_prepare_clean_slate 0
+    fi
 
     # Back up systemd-networkd LAN unit if present and drop stale L3 IP/rule
     local net_unit="/etc/systemd/network/05-bobarev-lan-${lan_if}.network"
@@ -16919,8 +17140,12 @@ TS_LOCAL_IP="${ts_local}"
 TS_PEER_IP="${peer_ip}"
 WG_LOCAL_IP="${wg_local_ip}"
 WG_PEER_IP="10.78.0.1"
+WG_PORT="${wg_port}"
 WG_PEER_PUB="${wg_peer_pub}"
 WG_ENDPOINT="${wg_endpoint}"
+WS_PORT="${ws_port}"
+WS_TOKEN="${ws_token}"
+WS_REMOTE_HOST="${ws_remote_host}"
 AWG_LOCAL_IP="${awg_local_ip}"
 AWG_PEER_IP="10.78.0.1"
 AWG_PEER_PUB="${awg_peer_pub}"
@@ -16992,6 +17217,9 @@ AccuracySec=10s
 WantedBy=timers.target
 TIMER_L2_WD
 
+    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+        l2_vxlan_setup_wstunnel_service "sbc" "$wg_port" "$ws_port" "$ws_token" "$ws_remote_host"
+    fi
     l2_vxlan_apply_optimizations "sbc" "$lan_if" "0" "$bw_up" "1"
     systemctl daemon-reload
     systemctl unmask bobarev-l2-bridge.service 2>/dev/null || true
@@ -17014,7 +17242,7 @@ l2_vxlan_status_diag() {
     fi
     echo "--- Службы ---"
     local u st
-    for u in bobarev-l2-vps.service bobarev-l2-dns.service bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-watchdog.timer bobarev-l2-ru-watchdog.timer; do
+    for u in bobarev-wstunnel.service bobarev-l2-vps.service bobarev-l2-dns.service bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-watchdog.timer bobarev-l2-ru-watchdog.timer; do
         st=$(systemctl is-active "$u" 2>/dev/null) || [[ -n "$st" ]] || st="inactive"
         printf "%-30s %s\n" "$u" "$st"
     done
@@ -17041,7 +17269,7 @@ l2_vxlan_status_diag() {
         # shellcheck source=/dev/null
         source /etc/bobarev-l2/config || true
         mtu_val="${L2_MTU:-1220}"
-        if [[ "${L2_TRANSPORT:-tailscale}" == "wireguard" ]]; then
+        if [[ "${L2_TRANSPORT:-tailscale}" == "wireguard" || "${L2_TRANSPORT:-tailscale}" == "wg-wstunnel" ]]; then
             peer_ip="${WG_PEER_IP:-}"
         elif [[ "${L2_TRANSPORT:-tailscale}" == "amneziawg" ]]; then
             peer_ip="${AWG_PEER_IP:-}"
@@ -17068,7 +17296,7 @@ l2_vxlan_switch_to_l3() {
     if ! prompt_yn "Остановить L2 VXLAN мост и (если настроен) вернуть штатный L3-маршрутизатор?" "false"; then
         return 0
     fi
-    systemctl disable --now bobarev-l2-watchdog.timer bobarev-l2-ru-watchdog.timer bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-dns.service bobarev-l2-vps.service 2>/dev/null || true
+    systemctl disable --now bobarev-l2-watchdog.timer bobarev-l2-ru-watchdog.timer bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-dns.service bobarev-l2-vps.service bobarev-wstunnel.service 2>/dev/null || true
     [[ -f /etc/xray/config.json ]] && l2_vxlan_bind_xray "" 2>/dev/null || true
     rm -f /run/bobarev-l2-failover.active /run/bobarev-l2-watchdog.fails
     if [[ -r /etc/bobarev-l2/config ]]; then
@@ -17144,7 +17372,7 @@ l2_vxlan_remove_peer() {
     transport=$(grep -E '^L2_TRANSPORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
     transport="${transport:-tailscale}"
     case "$transport" in
-        wireguard) field="WG_PEER_PUB" ;;
+        wireguard|wg-wstunnel) field="WG_PEER_PUB" ;;
         amneziawg) field="AWG_PEER_PUB" ;;
         *) field="TS_PEER_IP" ;;
     esac
@@ -18070,7 +18298,7 @@ mod_backup_manager() {
         local files_to_pack=()
         for item in /etc/sudoers /etc/sudoers.d /etc/ssh/sshd_config /etc/ssh/sshd_config.d \
             /etc/sysctl.d /etc/ufw /etc/default/ufw /etc/default/bobarev-router \
-            /etc/bobarev-router-v2 /etc/bobarev-l2 /etc/bobarev-tailscale /etc/systemd/system/bobarev-l2-bridge.service /etc/systemd/system/bobarev-l2-vps.service /etc/systemd/system/bobarev-l2-ru.service /usr/local/sbin/bobarev-l2-ru /etc/systemd/system/bobarev-l2-dns.service /etc/systemd/system/bobarev-l2-watchdog.service /etc/systemd/system/bobarev-l2-watchdog.timer /usr/local/sbin/bobarev-l2-bridge /usr/local/sbin/bobarev-l2-vps /usr/local/sbin/bobarev-l2-watchdog /etc/sysctl.d/99-bobarev-l2.conf /var/lib/bobarev-shell-mullvad/config \
+            /etc/bobarev-router-v2 /etc/bobarev-l2 /etc/bobarev-tailscale /etc/systemd/system/bobarev-l2-bridge.service /etc/systemd/system/bobarev-l2-vps.service /etc/systemd/system/bobarev-l2-ru.service /etc/systemd/system/bobarev-wstunnel.service /usr/local/bin/wstunnel /usr/local/sbin/bobarev-l2-ru /etc/systemd/system/bobarev-l2-dns.service /etc/systemd/system/bobarev-l2-watchdog.service /etc/systemd/system/bobarev-l2-watchdog.timer /usr/local/sbin/bobarev-l2-bridge /usr/local/sbin/bobarev-l2-vps /usr/local/sbin/bobarev-l2-watchdog /etc/sysctl.d/99-bobarev-l2.conf /var/lib/bobarev-shell-mullvad/config \
             /var/lib/bobarev-shell-mullvad/client-links.txt /var/lib/bobarev-shell-mullvad/vless-links.txt \
             /usr/local/lib/bobarev-shell /etc/systemd/system/bobarev-shell-return.service \
             /etc/systemd/system/bobarev-shell-dns.service /etc/default/bobarev-netfilter \

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.40 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.41 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.40"
+SCRIPT_VERSION="3.22.41"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15598,7 +15598,7 @@ start_l2() {
             peer_underlay_ips+=("$p_ip")
             idx=$((idx + 1))
         done
-        [[ ${#peer_underlay_ips[@]} -gt 0 ]] || { echo "No WireGuard peers configured" >&2; exit 1; }
+        true
         ip addr replace "${local_underlay_ip}/24" dev wg-l2
         ip link set dev wg-l2 mtu 1420 txqueuelen 500 up
     elif [[ "$transport" == "amneziawg" ]]; then
@@ -15654,7 +15654,7 @@ EOF_AWG_PEER
             peer_underlay_ips+=("$p_ip")
             idx=$((idx + 1))
         done
-        [[ ${#peer_underlay_ips[@]} -gt 0 ]] || { echo "No AmneziaWG peers configured" >&2; exit 1; }
+        true
         chmod 600 /etc/bobarev-l2/awg-l2.conf
         awg setconf awg-l2 /etc/bobarev-l2/awg-l2.conf
         ip addr replace "${local_underlay_ip}/24" dev awg-l2
@@ -16737,8 +16737,9 @@ l2_vxlan_setup_vps() {
             fi
         fi
         if [[ -z "$wg_peer_pub" ]]; then
-            prompt_default "Публичный ключ(и) WireGuard узлов (1 или несколько через запятую -> 10.78.0.2, .3...):" "" wg_peer_pub
-            [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
+            prompt_default "Публичный ключ(и) клиентов WG (Enter = пропустить и добавить после настройки клиента):" "" wg_peer_pub
+            [[ "$MODULE_CANCELED" == true ]] && return 0
+            wg_peer_pub="${wg_peer_pub//[[:space:]]/}"
         fi
     elif [[ "$t_choice" == "wireguard" ]]; then
         default_mtu="1370"
@@ -16772,8 +16773,9 @@ l2_vxlan_setup_vps() {
             fi
         fi
         if [[ -z "$wg_peer_pub" ]]; then
-            prompt_default "Публичный ключ(и) WireGuard узлов (1 или несколько через запятую -> 10.78.0.2, .3...):" "" wg_peer_pub
-            [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
+            prompt_default "Публичный ключ(и) клиентов WG (Enter = пропустить и добавить после настройки клиента):" "" wg_peer_pub
+            [[ "$MODULE_CANCELED" == true ]] && return 0
+            wg_peer_pub="${wg_peer_pub//[[:space:]]/}"
         fi
     elif [[ "$t_choice" == "amneziawg" ]]; then
         default_mtu="1370"
@@ -16823,8 +16825,9 @@ l2_vxlan_setup_vps() {
             fi
         fi
         if [[ -z "$awg_peer_pub" ]]; then
-            prompt_default "Публичный ключ(и) AmneziaWG узлов (1 или несколько через запятую -> 10.78.0.2, .3...):" "" awg_peer_pub
-            [[ "$MODULE_CANCELED" == true || -z "$awg_peer_pub" ]] && return 0
+            prompt_default "Публичный ключ(и) клиентов AWG (Enter = пропустить и добавить после настройки клиента):" "" awg_peer_pub
+            [[ "$MODULE_CANCELED" == true ]] && return 0
+            awg_peer_pub="${awg_peer_pub//[[:space:]]/}"
         fi
     else
         if ! command -v tailscale >/dev/null 2>&1; then
@@ -16977,11 +16980,23 @@ UNIT_L2_VPS
     systemctl restart bobarev-l2-vps.service
 
     echo -e "${C_GREEN}L2 VXLAN Master на VPS запущен и перезагружен с новыми параметрами!${C_RESET}"
-    if [[ "$t_choice" == "wg-wstunnel" ]]; then
-        echo -e "${C_CYAN}=== ДАННЫЕ ДЛЯ КЛИЕНТА (NanoPi / VPS РФ) ===${C_RESET}"
-        echo -e "  TCP-порт wstunnel:  ${C_GREEN}${ws_port}${C_RESET}"
-        echo -e "  Секретный WS_TOKEN: ${C_GREEN}${ws_token}${C_RESET}"
-        echo -e "  Публичный ключ WG:  ${C_GREEN}${wg_pub}${C_RESET}"
+    if [[ "$t_choice" == "wg-wstunnel" || "$t_choice" == "wireguard" || "$t_choice" == "amneziawg" ]]; then
+        echo -e "${C_CYAN}=== ДАННЫЕ ЭТОГО VPS ДЛЯ КЛИЕНТА (NanoPi / VPS РФ) ===${C_RESET}"
+        if [[ "$t_choice" == "wg-wstunnel" ]]; then
+            echo -e "  TCP-порт wstunnel:  ${C_GREEN}${ws_port}${C_RESET}"
+            echo -e "  Секретный WS_TOKEN: ${C_GREEN}${ws_token}${C_RESET}"
+            echo -e "  Публичный ключ WG:  ${C_GREEN}${wg_pub}${C_RESET}"
+        elif [[ "$t_choice" == "wireguard" ]]; then
+            echo -e "  UDP-порт WG:        ${C_GREEN}${wg_port}${C_RESET}"
+            echo -e "  Публичный ключ WG:  ${C_GREEN}${wg_pub}${C_RESET}"
+        else
+            echo -e "  UDP-порт AWG:       ${C_GREEN}${awg_port}${C_RESET}"
+            echo -e "  Публичный ключ AWG: ${C_GREEN}${awg_pub}${C_RESET}"
+            echo -e "  Обфускация:         ${C_GREEN}${awg_s1}:${awg_s2}:${awg_h1}:${awg_h2}:${awg_h3}:${awg_h4}${C_RESET}"
+        fi
+        if [[ -z "$wg_peer_pub" && -z "$awg_peer_pub" ]]; then
+            echo -e "${C_YELLOW}Следующий шаг: настрой NanoPi / VPS РФ (введи данные выше), скопируй его ключ и запусти этот пункт на VPS ещё раз, чтобы вписать ключ клиента.${C_RESET}"
+        fi
     fi
     systemctl --no-pager -l status bobarev-l2-vps.service | head -n 14 || true
 }

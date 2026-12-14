@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.42 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.43 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.42"
+SCRIPT_VERSION="3.22.43"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -17572,10 +17572,138 @@ PY_REM
     echo -e "${C_GREEN}Пир удалён, bobarev-l2-vps.service перезапущен.${C_RESET}"
 }
 
+l2_vxlan_manage_keys() {
+    local k_choice=""
+    while true; do
+        if ! smart_menu "Ключи и токены L2 (WG / AWG / wstunnel)" "Просмотр, перегенерация и сброс ключей:" 17 "${WT_WIDTH:-85}" 6 k_choice             1 "Показать текущие ключи, WS_TOKEN и активность пиров"             2 "Перегенерировать ключ WireGuard (wg.key)"             3 "Перегенерировать ключ AmneziaWG (awg.key)"             4 "Перегенерировать секретный WS_TOKEN (wstunnel)"             5 "Удалить все ключи и конфиг L2 (сброс до чистого листа)"             0 "Назад"; then
+            return 0
+        fi
+        case "$k_choice" in
+            0) return 0 ;;
+            1)
+                echo -e "${C_CYAN}=== КЛЮЧИ И ТОКЕНЫ L2 ===${C_RESET}"
+                if [[ -s /etc/bobarev-l2/wg.key ]]; then
+                    echo -e "Публичный ключ WG:  ${C_GREEN}$(wg pubkey < /etc/bobarev-l2/wg.key 2>/dev/null || echo ошибка)${C_RESET}"
+                    if prompt_yn "Показать также ПРИВАТНЫЙ ключ WG?" "false"; then
+                        echo -e "Приватный ключ WG:  ${C_YELLOW}$(cat /etc/bobarev-l2/wg.key)${C_RESET}"
+                    fi
+                else
+                    echo "Ключ WG (/etc/bobarev-l2/wg.key) не создан."
+                fi
+                if [[ -s /etc/bobarev-l2/awg.key ]]; then
+                    echo -e "Публичный ключ AWG: ${C_GREEN}$(awg pubkey < /etc/bobarev-l2/awg.key 2>/dev/null || echo ошибка)${C_RESET}"
+                    if prompt_yn "Показать также ПРИВАТНЫЙ ключ AWG?" "false"; then
+                        echo -e "Приватный ключ AWG: ${C_YELLOW}$(cat /etc/bobarev-l2/awg.key)${C_RESET}"
+                    fi
+                fi
+                if [[ -r /etc/bobarev-l2/config ]]; then
+                    local _tr="" _wp="" _wt="" _wpeers=""
+                    _tr=$(grep -E '^L2_TRANSPORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+                    _wp=$(grep -E '^WS_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+                    _wt=$(grep -E '^WS_TOKEN=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+                    _wpeers=$(grep -E '^WG_PEER_PUB=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+                    echo -e "Транспорт L2:       ${C_CYAN}${_tr:-не задан}${C_RESET}"
+                    [[ -n "$_wp" ]] && echo -e "TCP-порт wstunnel:  ${C_GREEN}${_wp}${C_RESET}"
+                    [[ -n "$_wt" ]] && echo -e "Секретный WS_TOKEN: ${C_GREEN}${_wt}${C_RESET}"
+                    [[ -n "$_wpeers" ]] && echo -e "Пиры WG в конфиге:  ${_wpeers}"
+                fi
+                if ip link show dev wg-l2 >/dev/null 2>&1; then
+                    echo -e "${C_CYAN}--- Активность пиров (wg show wg-l2) ---${C_RESET}"
+                    wg show wg-l2 2>/dev/null || true
+                elif ip link show dev awg-l2 >/dev/null 2>&1 && command -v awg >/dev/null 2>&1; then
+                    echo -e "${C_CYAN}--- Активность пиров (awg show awg-l2) ---${C_RESET}"
+                    awg show awg-l2 2>/dev/null || true
+                fi
+                pause_enter
+                ;;
+            2)
+                if ! command -v wg >/dev/null 2>&1; then
+                    echo -e "${C_RED}Утилита wg не установлена.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                if prompt_yn "Перегенерировать /etc/bobarev-l2/wg.key? (Старый ключ перестанет работать на пирах!)" "false"; then
+                    mkdir -p /etc/bobarev-l2
+                    wg genkey | tee /etc/bobarev-l2/wg.key >/dev/null
+                    chmod 600 /etc/bobarev-l2/wg.key
+                    local new_wg_pub=""
+                    new_wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
+                    echo -e "${C_GREEN}Новый публичный ключ WG: ${new_wg_pub}${C_RESET}"
+                    for s in bobarev-l2-vps.service bobarev-l2-bridge.service bobarev-l2-ru.service; do
+                        systemctl is-active --quiet "$s" 2>/dev/null && systemctl restart "$s" 2>/dev/null || true
+                    done
+                    echo -e "${C_YELLOW}Не забудьте обновить этот публичный ключ на ответной стороне.${C_RESET}"
+                fi
+                pause_enter
+                ;;
+            3)
+                if ! command -v awg >/dev/null 2>&1; then
+                    echo -e "${C_RED}Утилита awg (AmneziaWG) не установлена.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                if prompt_yn "Перегенерировать /etc/bobarev-l2/awg.key? (Старый ключ перестанет работать на пирах!)" "false"; then
+                    mkdir -p /etc/bobarev-l2
+                    awg genkey | tee /etc/bobarev-l2/awg.key >/dev/null
+                    chmod 600 /etc/bobarev-l2/awg.key
+                    local new_awg_pub=""
+                    new_awg_pub=$(awg pubkey < /etc/bobarev-l2/awg.key)
+                    echo -e "${C_GREEN}Новый публичный ключ AWG: ${new_awg_pub}${C_RESET}"
+                    for s in bobarev-l2-vps.service bobarev-l2-bridge.service bobarev-l2-ru.service; do
+                        systemctl is-active --quiet "$s" 2>/dev/null && systemctl restart "$s" 2>/dev/null || true
+                    done
+                    echo -e "${C_YELLOW}Не забудьте обновить этот публичный ключ на ответной стороне.${C_RESET}"
+                fi
+                pause_enter
+                ;;
+            4)
+                if [[ ! -r /etc/bobarev-l2/config ]]; then
+                    echo -e "${C_YELLOW}Конфигурация /etc/bobarev-l2/config не найдена.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                if prompt_yn "Сгенерировать новый WS_TOKEN и перезапустить wstunnel? (Нужно будет обновить токен на клиентах!)" "false"; then
+                    local new_tok="" _role="" _wgp="" _wsp="" _wsr=""
+                    new_tok=$(openssl rand -hex 16 2>/dev/null || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+                    _role=$(grep -E '^ROLE=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+                    _wgp=$(grep -E '^WG_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+                    _wsp=$(grep -E '^WS_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+                    _wsr=$(grep -E '^WS_REMOTE_HOST=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+                    python3 - /etc/bobarev-l2/config "$new_tok" <<'PY_TOK'
+import pathlib, re, sys
+p, tok = pathlib.Path(sys.argv[1]), sys.argv[2]
+txt = p.read_text(encoding="utf-8")
+if re.search(r'^WS_TOKEN=', txt, re.M):
+    txt = re.sub(r'^WS_TOKEN=.*$', f'WS_TOKEN="{tok}"', txt, flags=re.M)
+else:
+    txt += f'
+WS_TOKEN="{tok}"
+'
+p.write_text(txt, encoding="utf-8")
+PY_TOK
+                    l2_vxlan_setup_wstunnel_service "${_role:-vps}" "${_wgp:-51822}" "${_wsp:-8443}" "$new_tok" "${_wsr:-}"
+                    echo -e "${C_GREEN}Новый WS_TOKEN: ${new_tok}${C_RESET}"
+                    echo -e "${C_GREEN}bobarev-wstunnel.service перезапущен.${C_RESET}"
+                fi
+                pause_enter
+                ;;
+            5)
+                if prompt_yn "Полностью остановить L2/wstunnel и удалить /etc/bobarev-l2 (ключи + конфиг)?" "false"; then
+                    l2_vxlan_prepare_clean_slate 0
+                    systemctl disable bobarev-l2-watchdog.timer bobarev-l2-ru-watchdog.timer bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-dns.service bobarev-l2-vps.service bobarev-wstunnel.service 2>/dev/null || true
+                    rm -rf /etc/bobarev-l2
+                    echo -e "${C_GREEN}Все ключи, токены и конфиги L2 удалены. Можно настраивать с чистого листа.${C_RESET}"
+                fi
+                pause_enter
+                ;;
+        esac
+    done
+}
+
 manage_l2_vxlan_bridge_menu() {
     local l2_choice=""
     while true; do
-        if ! smart_menu "L2 VXLAN мост (VPS <-> SBC)" "Прозрачный Ethernet-мост для LAN/SBC (Tailscale/AWG/WG + CAKE + IRQ + Failover):" 20 "${WT_WIDTH:-85}" 9 l2_choice \
+        if ! smart_menu "L2 VXLAN мост (VPS <-> SBC)" "Прозрачный Ethernet-мост для LAN/SBC (Tailscale/AWG/WG + CAKE + IRQ + Failover):" 21 "${WT_WIDTH:-85}" 10 l2_choice \
             1 "Настроить VPS-сервер (L2 Master: VXLAN + DHCP + NAT + QoS)" \
             2 "Настроить SBC/NanoPi (L2 Bridge: VXLAN + br0 + Watchdog + IRQ)" \
             3 "Статус, пинг, FDB/DHCP и диагностика MTU" \
@@ -17584,6 +17712,7 @@ manage_l2_vxlan_bridge_menu() {
             6 "Остановить L2 мост / Вернуться на L3 маршрутизатор" \
             7 "Переключить выход L2 Master (Прямой WAN <-> usque0)" \
             8 "Удалить пира с L2 Master" \
+            9 "Менеджмент ключей и токенов L2 (просмотр / перегенерация / сброс)" \
             0 "Назад"; then
             return 0
         fi
@@ -17607,6 +17736,7 @@ manage_l2_vxlan_bridge_menu() {
             6) l2_vxlan_switch_to_l3 || true; pause_enter ;;
             7) l2_vxlan_toggle_exit || true; pause_enter ;;
             8) l2_vxlan_remove_peer || true; pause_enter ;;
+            9) l2_vxlan_manage_keys || true ;;
         esac
     done
 }
@@ -17614,13 +17744,14 @@ manage_l2_vxlan_bridge_menu() {
 manage_l2_vxlan_cascade_menu() {
     local c_choice=""
     while true; do
-        if ! smart_menu "Каскад: VLESS-XHTTP + L2 VXLAN (TS/AWG/WG)" "Цепочка: Клиент -> VLESS (VPS РФ) -> L2 VXLAN -> Зарубежный VPS:" 18 "${WT_WIDTH:-85}" 7 c_choice \
+        if ! smart_menu "Каскад: VLESS-XHTTP + L2 VXLAN (TS/AWG/WG)" "Цепочка: Клиент -> VLESS (VPS РФ) -> L2 VXLAN -> Зарубежный VPS:" 19 "${WT_WIDTH:-85}" 8 c_choice \
             1 "Настроить Зарубежный VPS (L2 Master: VXLAN + NAT + QoS)" \
             2 "Настроить VPS РФ (Каскад: VLESS-Xray -> L2 VXLAN -> Зарубеж)" \
             3 "Переключить выход L2 Master (Прямой WAN <-> usque0)" \
             4 "Удалить пира с L2 Master" \
             5 "Статус, пинг, FDB и диагностика MTU" \
             6 "Отвязать Xray / Остановить L2-каскад" \
+            7 "Менеджмент ключей и токенов L2 (просмотр / перегенерация / сброс)" \
             0 "Назад"; then
             return 0
         fi
@@ -17632,6 +17763,7 @@ manage_l2_vxlan_cascade_menu() {
             4) l2_vxlan_remove_peer || true; pause_enter ;;
             5) l2_vxlan_status_diag || true; pause_enter ;;
             6) l2_vxlan_switch_to_l3 || true; pause_enter ;;
+            7) l2_vxlan_manage_keys || true ;;
         esac
     done
 }

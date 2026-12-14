@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.41 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.42 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.41"
+SCRIPT_VERSION="3.22.42"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15561,6 +15561,32 @@ wait_for_ts() {
     return 1
 }
 
+
+ensure_direct_endpoint_route() {
+    local host="${1:-}"
+    [[ -n "$host" && "$host" != "127.0.0.1" ]] || return 0
+    local ip=""
+    if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        ip="$host"
+    else
+        ip=$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR==1{print $1}' || true)
+    fi
+    if [[ -n "$ip" ]]; then
+        ip -4 rule del to "$ip" lookup main priority 90 2>/dev/null || true
+        ip -4 rule add to "$ip" lookup main priority 90 2>/dev/null || true
+        echo "$ip" > /run/bobarev-l2-endpoint.ip
+    fi
+}
+
+clear_direct_endpoint_route() {
+    if [[ -r /run/bobarev-l2-endpoint.ip ]]; then
+        local ip=""
+        ip=$(cat /run/bobarev-l2-endpoint.ip 2>/dev/null || true)
+        [[ -n "$ip" ]] && ip -4 rule del to "$ip" lookup main priority 90 2>/dev/null || true
+        rm -f /run/bobarev-l2-endpoint.ip
+    fi
+}
+
 start_l2() {
     local transport="${L2_TRANSPORT:-tailscale}"
     local vni="${L2_VNI:-42}"
@@ -15579,6 +15605,11 @@ start_l2() {
     local -a peer_underlay_ips=()
 
     if [[ "$transport" == "wireguard" || "$transport" == "wg-wstunnel" ]]; then
+        if [[ "$transport" == "wg-wstunnel" ]]; then
+            ensure_direct_endpoint_route "${WS_REMOTE_HOST:-}"
+        else
+            ensure_direct_endpoint_route "${WG_ENDPOINT%%:*}"
+        fi
         underlay_dev="wg-l2"
         local_underlay_ip="${WG_LOCAL_IP:-10.78.0.1}"
         ip link del wg-l2 2>/dev/null || true
@@ -15602,6 +15633,7 @@ start_l2() {
         ip addr replace "${local_underlay_ip}/24" dev wg-l2
         ip link set dev wg-l2 mtu 1420 txqueuelen 500 up
     elif [[ "$transport" == "amneziawg" ]]; then
+        ensure_direct_endpoint_route "${AWG_ENDPOINT%%:*}"
         underlay_dev="awg-l2"
         local_underlay_ip="${AWG_LOCAL_IP:-10.78.0.1}"
         ip link del awg-l2 2>/dev/null || true
@@ -15760,6 +15792,7 @@ stop_l2() {
     ip link del wg-l2 2>/dev/null || true
     ip link del awg-l2 2>/dev/null || true
     pkill -f "amneziawg-go.*awg-l2" 2>/dev/null || true
+    clear_direct_endpoint_route
 }
 
 case "${1:-start}" in
@@ -15794,6 +15827,32 @@ wait_for_ts() {
     return 1
 }
 
+
+ensure_direct_endpoint_route() {
+    local host="${1:-}"
+    [[ -n "$host" && "$host" != "127.0.0.1" ]] || return 0
+    local ip=""
+    if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        ip="$host"
+    else
+        ip=$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR==1{print $1}' || true)
+    fi
+    if [[ -n "$ip" ]]; then
+        ip -4 rule del to "$ip" lookup main priority 90 2>/dev/null || true
+        ip -4 rule add to "$ip" lookup main priority 90 2>/dev/null || true
+        echo "$ip" > /run/bobarev-l2-endpoint.ip
+    fi
+}
+
+clear_direct_endpoint_route() {
+    if [[ -r /run/bobarev-l2-endpoint.ip ]]; then
+        local ip=""
+        ip=$(cat /run/bobarev-l2-endpoint.ip 2>/dev/null || true)
+        [[ -n "$ip" ]] && ip -4 rule del to "$ip" lookup main priority 90 2>/dev/null || true
+        rm -f /run/bobarev-l2-endpoint.ip
+    fi
+}
+
 start_l2() {
     local transport="${L2_TRANSPORT:-tailscale}"
     local vni="${L2_VNI:-42}"
@@ -15806,6 +15865,11 @@ start_l2() {
     local remote_underlay_ip=""
 
     if [[ "$transport" == "wireguard" || "$transport" == "wg-wstunnel" ]]; then
+        if [[ "$transport" == "wg-wstunnel" ]]; then
+            ensure_direct_endpoint_route "${WS_REMOTE_HOST:-}"
+        else
+            ensure_direct_endpoint_route "${WG_ENDPOINT%%:*}"
+        fi
         underlay_dev="wg-l2"
         local_underlay_ip="${WG_LOCAL_IP:-10.78.0.2}"
         remote_underlay_ip="${WG_PEER_IP:-10.78.0.1}"
@@ -15816,6 +15880,7 @@ start_l2() {
         ip addr replace "${local_underlay_ip}/24" dev wg-l2
         ip link set dev wg-l2 mtu 1420 txqueuelen 500 up
     elif [[ "$transport" == "amneziawg" ]]; then
+        ensure_direct_endpoint_route "${AWG_ENDPOINT%%:*}"
         underlay_dev="awg-l2"
         local_underlay_ip="${AWG_LOCAL_IP:-10.78.0.2}"
         remote_underlay_ip="${AWG_PEER_IP:-10.78.0.1}"
@@ -15963,6 +16028,7 @@ stop_l2() {
     ip link del wg-l2 2>/dev/null || true
     ip link del awg-l2 2>/dev/null || true
     pkill -f "amneziawg-go.*awg-l2" 2>/dev/null || true
+    clear_direct_endpoint_route
 }
 
 case "${1:-start}" in
@@ -16069,6 +16135,32 @@ wait_for_ts() {
     return 1
 }
 
+
+ensure_direct_endpoint_route() {
+    local host="${1:-}"
+    [[ -n "$host" && "$host" != "127.0.0.1" ]] || return 0
+    local ip=""
+    if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        ip="$host"
+    else
+        ip=$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR==1{print $1}' || true)
+    fi
+    if [[ -n "$ip" ]]; then
+        ip -4 rule del to "$ip" lookup main priority 90 2>/dev/null || true
+        ip -4 rule add to "$ip" lookup main priority 90 2>/dev/null || true
+        echo "$ip" > /run/bobarev-l2-endpoint.ip
+    fi
+}
+
+clear_direct_endpoint_route() {
+    if [[ -r /run/bobarev-l2-endpoint.ip ]]; then
+        local ip=""
+        ip=$(cat /run/bobarev-l2-endpoint.ip 2>/dev/null || true)
+        [[ -n "$ip" ]] && ip -4 rule del to "$ip" lookup main priority 90 2>/dev/null || true
+        rm -f /run/bobarev-l2-endpoint.ip
+    fi
+}
+
 start_l2() {
     local transport="${L2_TRANSPORT:-tailscale}"
     local vni="${L2_VNI:-42}"
@@ -16081,6 +16173,11 @@ start_l2() {
     local remote_underlay_ip=""
 
     if [[ "$transport" == "wireguard" || "$transport" == "wg-wstunnel" ]]; then
+        if [[ "$transport" == "wg-wstunnel" ]]; then
+            ensure_direct_endpoint_route "${WS_REMOTE_HOST:-}"
+        else
+            ensure_direct_endpoint_route "${WG_ENDPOINT%%:*}"
+        fi
         underlay_dev="wg-l2"
         local_underlay_ip="${WG_LOCAL_IP:-10.78.0.2}"
         remote_underlay_ip="${WG_PEER_IP:-10.78.0.1}"
@@ -16091,6 +16188,7 @@ start_l2() {
         ip addr replace "${local_underlay_ip}/24" dev wg-l2
         ip link set dev wg-l2 mtu 1420 txqueuelen 500 up
     elif [[ "$transport" == "amneziawg" ]]; then
+        ensure_direct_endpoint_route "${AWG_ENDPOINT%%:*}"
         underlay_dev="awg-l2"
         local_underlay_ip="${AWG_LOCAL_IP:-10.78.0.2}"
         remote_underlay_ip="${AWG_PEER_IP:-10.78.0.1}"
@@ -16177,6 +16275,7 @@ stop_l2() {
     ip link del wg-l2 2>/dev/null || true
     ip link del awg-l2 2>/dev/null || true
     pkill -f "amneziawg-go.*awg-l2" 2>/dev/null || true
+    clear_direct_endpoint_route
 }
 
 case "${1:-start}" in
@@ -16282,6 +16381,14 @@ ensure_wstunnel_installed() {
 l2_vxlan_prepare_clean_slate() {
     local keep_wstunnel="${1:-0}"
     echo -e "${C_BLUE}Очистка предыдущего L2-слоя (tailscale0 и SSH остаются активны)...${C_RESET}"
+    if command -v tailscale >/dev/null 2>&1; then
+        local active_exit=""
+        active_exit=$(tailscale status 2>/dev/null | awk '/exit node/{print $1; exit}' || true)
+        if [[ -n "$active_exit" ]]; then
+            echo -e "${C_YELLOW}Обнаружен активный Tailscale Exit Node (${active_exit}) — отключаю, чтобы не зациклить L2-транспорт...${C_RESET}"
+            tailscale set --exit-node= >/dev/null 2>&1 || true
+        fi
+    fi
     systemctl stop bobarev-l2-watchdog.timer bobarev-l2-ru-watchdog.timer 2>/dev/null || true
     systemctl stop bobarev-l2-vps.service bobarev-l2-dns.service bobarev-l2-bridge.service bobarev-l2-ru.service 2>/dev/null || true
     if [[ "$keep_wstunnel" != "1" ]]; then
@@ -16358,8 +16465,17 @@ l2_vxlan_setup_ru_relay() {
         echo -e "Публичный ключ WireGuard этого VPS РФ: ${C_GREEN}${wg_pub}${C_RESET}"
         prompt_default "IP или домен Зарубежного VPS (для wss://):" "" ws_remote_host
         [[ "$MODULE_CANCELED" == true || -z "$ws_remote_host" ]] && return 0
-        prompt_default "TCP-порт wstunnel на Зарубежном VPS:" "8443" ws_port
+        prompt_default "TCP-порт wstunnel на Зарубежном VPS (443 или 8443):" "443" ws_port
         [[ "$MODULE_CANCELED" == true ]] && return 0
+        if command -v tailscale >/dev/null 2>&1 && tailscale status 2>/dev/null | grep -q "exit node"; then
+            echo -e "${C_YELLOW}Отключаю мешающий Tailscale Exit Node перед проверкой связи...${C_RESET}"
+            tailscale set --exit-node= >/dev/null 2>&1 || true
+        fi
+        if timeout 3 bash -c "</dev/tcp/${ws_remote_host}/${ws_port}" 2>/dev/null; then
+            echo -e "${C_GREEN}✔ TCP ${ws_remote_host}:${ws_port} доступен!${C_RESET}"
+        else
+            echo -e "${C_YELLOW}⚠ TCP ${ws_remote_host}:${ws_port} пока не отвечает (проверь порт/фаервол на зарубежном VPS).${C_RESET}"
+        fi
         prompt_default "Секретный токен wstunnel (WS_TOKEN с Зарубежного VPS):" "" ws_token
         [[ "$MODULE_CANCELED" == true || -z "$ws_token" ]] && return 0
         prompt_default "Публичный ключ WireGuard Зарубежного VPS:" "" wg_peer_pub
@@ -16715,7 +16831,16 @@ l2_vxlan_setup_vps() {
         [[ -z "$ws_token" ]] && ws_token=$(openssl rand -hex 16 2>/dev/null || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
         echo -e "Публичный ключ WireGuard этого VPS: ${C_GREEN}${wg_pub}${C_RESET}"
         echo -e "Секретный токен wstunnel (WS_TOKEN): ${C_CYAN}${ws_token}${C_RESET}"
-        prompt_default "TCP-порт wstunnel (wss://):" "${ws_port:-8443}" ws_port
+        local rec_ws_port="${old_ws_port:-}"
+        if [[ -z "$rec_ws_port" ]]; then
+            if ss -tlnH '( sport = :443 )' 2>/dev/null | grep -q .; then
+                rec_ws_port="8443"
+            else
+                rec_ws_port="443"
+                echo -e "${C_GREEN}Порт 443/tcp свободен — рекомендую использовать его (лучшая маскировка под HTTPS).${C_RESET}"
+            fi
+        fi
+        prompt_default "TCP-порт wstunnel (wss://):" "${rec_ws_port}" ws_port
         [[ "$MODULE_CANCELED" == true ]] && return 0
         prompt_default "Внутренний UDP-порт WireGuard (127.0.0.1):" "${wg_port:-51822}" wg_port
         [[ "$MODULE_CANCELED" == true ]] && return 0
@@ -17031,8 +17156,17 @@ l2_vxlan_setup_sbc() {
         echo -e "Публичный ключ WireGuard этого SBC: ${C_GREEN}${wg_pub}${C_RESET}"
         prompt_default "IP или домен Зарубежного VPS (для wss://):" "" ws_remote_host
         [[ "$MODULE_CANCELED" == true || -z "$ws_remote_host" ]] && return 0
-        prompt_default "TCP-порт wstunnel на Зарубежном VPS:" "8443" ws_port
+        prompt_default "TCP-порт wstunnel на Зарубежном VPS (443 или 8443):" "443" ws_port
         [[ "$MODULE_CANCELED" == true ]] && return 0
+        if command -v tailscale >/dev/null 2>&1 && tailscale status 2>/dev/null | grep -q "exit node"; then
+            echo -e "${C_YELLOW}Отключаю мешающий Tailscale Exit Node перед проверкой связи...${C_RESET}"
+            tailscale set --exit-node= >/dev/null 2>&1 || true
+        fi
+        if timeout 3 bash -c "</dev/tcp/${ws_remote_host}/${ws_port}" 2>/dev/null; then
+            echo -e "${C_GREEN}✔ TCP ${ws_remote_host}:${ws_port} доступен!${C_RESET}"
+        else
+            echo -e "${C_YELLOW}⚠ TCP ${ws_remote_host}:${ws_port} пока не отвечает (проверь порт/фаервол на зарубежном VPS).${C_RESET}"
+        fi
         prompt_default "Секретный токен wstunnel (WS_TOKEN с Зарубежного VPS):" "" ws_token
         [[ "$MODULE_CANCELED" == true || -z "$ws_token" ]] && return 0
         prompt_default "Публичный ключ WireGuard VPS:" "" wg_peer_pub

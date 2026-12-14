@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.43 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.44 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.43"
+SCRIPT_VERSION="3.22.44"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -17549,8 +17549,8 @@ l2_vxlan_remove_peer() {
         i=$((i + 1))
     done
     local pick=""
-    smart_menu "Удалить пира с L2 Master (${transport})" "Выберите пира для удаления:" 16 "${WT_WIDTH:-85}" "${#clean_items[@]}" pick "${menu_args[@]}" || return 0
-    if ! prompt_yn "Удалить выбранного пира и перезапустить L2 Master?" "false"; then
+    smart_menu "Удалить клиента с L2 Master (${transport})" "Выберите клиента для удаления:" 16 "${WT_WIDTH:-85}" "${#clean_items[@]}" pick "${menu_args[@]}" || return 0
+    if ! prompt_yn "Удалить выбранного клиента и перезапустить L2 Master?" "false"; then
         return 0
     fi
     local -a updated=()
@@ -17569,7 +17569,7 @@ txt = re.sub(rf'^{fld}=.*$', f'{fld}="{val}"', txt, flags=re.M)
 p.write_text(txt, encoding="utf-8")
 PY_REM
     systemctl restart bobarev-l2-vps.service
-    echo -e "${C_GREEN}Пир удалён, bobarev-l2-vps.service перезапущен.${C_RESET}"
+    echo -e "${C_GREEN}Клиент удалён, bobarev-l2-vps.service перезапущен.${C_RESET}"
 }
 
 l2_vxlan_manage_keys() {
@@ -17704,15 +17704,15 @@ manage_l2_vxlan_bridge_menu() {
     local l2_choice=""
     while true; do
         if ! smart_menu "L2 VXLAN мост (VPS <-> SBC)" "Прозрачный Ethernet-мост для LAN/SBC (Tailscale/AWG/WG + CAKE + IRQ + Failover):" 21 "${WT_WIDTH:-85}" 10 l2_choice \
-            1 "Настроить VPS-сервер (L2 Master: VXLAN + DHCP + NAT + QoS)" \
-            2 "Настроить SBC/NanoPi (L2 Bridge: VXLAN + br0 + Watchdog + IRQ)" \
+            1 "Зарубежный VPS (L2 Master + DHCP)" \
+            2 "SBC / NanoPi (L2 Bridge br0)" \
             3 "Статус, пинг, FDB/DHCP и диагностика MTU" \
             4 "Переприменить оптимизации (BBR + CAKE + IRQ + ethtool)" \
             5 "Настроить фильтрующий DNS на 10.77.0.1 (VPS Adblock)" \
             6 "Остановить L2 мост / Вернуться на L3 маршрутизатор" \
-            7 "Переключить выход L2 Master (Прямой WAN <-> usque0)" \
-            8 "Удалить пира с L2 Master" \
-            9 "Менеджмент ключей и токенов L2 (просмотр / перегенерация / сброс)" \
+            7 "Выход L2 Master (WAN <-> usque0)" \
+            8 "Удалить клиента (peer) с L2 Master" \
+            9 "Ключи и токены L2 (управление)" \
             0 "Назад"; then
             return 0
         fi
@@ -17744,14 +17744,14 @@ manage_l2_vxlan_bridge_menu() {
 manage_l2_vxlan_cascade_menu() {
     local c_choice=""
     while true; do
-        if ! smart_menu "Каскад: VLESS-XHTTP + L2 VXLAN (TS/AWG/WG)" "Цепочка: Клиент -> VLESS (VPS РФ) -> L2 VXLAN -> Зарубежный VPS:" 19 "${WT_WIDTH:-85}" 8 c_choice \
-            1 "Настроить Зарубежный VPS (L2 Master: VXLAN + NAT + QoS)" \
-            2 "Настроить VPS РФ (Каскад: VLESS-Xray -> L2 VXLAN -> Зарубеж)" \
-            3 "Переключить выход L2 Master (Прямой WAN <-> usque0)" \
-            4 "Удалить пира с L2 Master" \
+        if ! smart_menu "Каскад: VLESS + L2 VXLAN" "Цепочка: Клиент -> VLESS (VPS РФ) -> L2 VXLAN -> Зарубежный VPS:" 19 "${WT_WIDTH:-85}" 8 c_choice \
+            1 "Зарубежный VPS (L2 Master)" \
+            2 "VPS РФ (Каскад VLESS -> L2)" \
+            3 "Выход L2 Master (WAN <-> usque0)" \
+            4 "Удалить клиента (peer) с L2 Master" \
             5 "Статус, пинг, FDB и диагностика MTU" \
             6 "Отвязать Xray / Остановить L2-каскад" \
-            7 "Менеджмент ключей и токенов L2 (просмотр / перегенерация / сброс)" \
+            7 "Ключи и токены L2 (управление)" \
             0 "Назад"; then
             return 0
         fi

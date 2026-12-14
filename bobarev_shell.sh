@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.35 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.38 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.35"
+SCRIPT_VERSION="3.22.38"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15576,22 +15576,34 @@ start_l2() {
 
     local underlay_dev="tailscale0"
     local local_underlay_ip=""
-    local remote_underlay_ip=""
+    local -a peer_underlay_ips=()
 
     if [[ "$transport" == "wireguard" ]]; then
         underlay_dev="wg-l2"
         local_underlay_ip="${WG_LOCAL_IP:-10.78.0.1}"
-        remote_underlay_ip="${WG_PEER_IP:-10.78.0.2}"
         ip link del wg-l2 2>/dev/null || true
         ip link add wg-l2 type wireguard
-        wg set wg-l2 listen-port "${WG_PORT:-51822}" private-key /etc/bobarev-l2/wg.key \
-            peer "${WG_PEER_PUB}" allowed-ips "${remote_underlay_ip}/32" persistent-keepalive 25
-        ip addr replace "${local_underlay_ip}/30" dev wg-l2
+        wg set wg-l2 listen-port "${WG_PORT:-51822}" private-key /etc/bobarev-l2/wg.key
+        local -a wg_pubs=() wg_ips=()
+        IFS=',' read -ra wg_pubs <<< "${WG_PEER_PUB:-}"
+        IFS=',' read -ra wg_ips <<< "${WG_PEER_IP:-}"
+        local idx=0 pub="" p_ip=""
+        for pub in "${wg_pubs[@]}"; do
+            pub="${pub//[[:space:]]/}"
+            [[ -z "$pub" ]] && continue
+            p_ip="${wg_ips[$idx]:-}"
+            p_ip="${p_ip//[[:space:]]/}"
+            [[ -z "$p_ip" ]] && p_ip="10.78.0.$((idx + 2))"
+            wg set wg-l2 peer "$pub" allowed-ips "${p_ip}/32" persistent-keepalive 25
+            peer_underlay_ips+=("$p_ip")
+            idx=$((idx + 1))
+        done
+        [[ ${#peer_underlay_ips[@]} -gt 0 ]] || { echo "No WireGuard peers configured" >&2; exit 1; }
+        ip addr replace "${local_underlay_ip}/24" dev wg-l2
         ip link set dev wg-l2 mtu 1420 txqueuelen 500 up
     elif [[ "$transport" == "amneziawg" ]]; then
         underlay_dev="awg-l2"
         local_underlay_ip="${AWG_LOCAL_IP:-10.78.0.1}"
-        remote_underlay_ip="${AWG_PEER_IP:-10.78.0.2}"
         ip link del awg-l2 2>/dev/null || true
         pkill -f "amneziawg-go.*awg-l2" 2>/dev/null || true
         modprobe amneziawg 2>/dev/null || true
@@ -15621,28 +15633,60 @@ H1 = ${AWG_H1:-101234567}
 H2 = ${AWG_H2:-301234567}
 H3 = ${AWG_H3:-501234567}
 H4 = ${AWG_H4:-701234567}
+EOF_AWG_L2
+        local -a awg_pubs=() awg_ips=()
+        IFS=',' read -ra awg_pubs <<< "${AWG_PEER_PUB:-}"
+        IFS=',' read -ra awg_ips <<< "${AWG_PEER_IP:-}"
+        local idx=0 pub="" p_ip=""
+        for pub in "${awg_pubs[@]}"; do
+            pub="${pub//[[:space:]]/}"
+            [[ -z "$pub" ]] && continue
+            p_ip="${awg_ips[$idx]:-}"
+            p_ip="${p_ip//[[:space:]]/}"
+            [[ -z "$p_ip" ]] && p_ip="10.78.0.$((idx + 2))"
+            cat >> /etc/bobarev-l2/awg-l2.conf <<EOF_AWG_PEER
 
 [Peer]
-PublicKey = ${AWG_PEER_PUB}
-AllowedIPs = ${remote_underlay_ip}/32
+PublicKey = ${pub}
+AllowedIPs = ${p_ip}/32
 PersistentKeepalive = 25
-EOF_AWG_L2
+EOF_AWG_PEER
+            peer_underlay_ips+=("$p_ip")
+            idx=$((idx + 1))
+        done
+        [[ ${#peer_underlay_ips[@]} -gt 0 ]] || { echo "No AmneziaWG peers configured" >&2; exit 1; }
         chmod 600 /etc/bobarev-l2/awg-l2.conf
         awg setconf awg-l2 /etc/bobarev-l2/awg-l2.conf
-        ip addr replace "${local_underlay_ip}/30" dev awg-l2
+        ip addr replace "${local_underlay_ip}/24" dev awg-l2
         ip link set dev awg-l2 mtu 1420 txqueuelen 500 up
     else
         local_underlay_ip="${TS_LOCAL_IP:-}"
         local detected_ts_ip=""
         detected_ts_ip=$(wait_for_ts || true)
         [[ -n "$detected_ts_ip" ]] && local_underlay_ip="$detected_ts_ip"
-        remote_underlay_ip="${TS_PEER_IP:-}"
-        [[ -n "$local_underlay_ip" && -n "$remote_underlay_ip" ]] || { echo "Tailscale IPs not ready" >&2; exit 1; }
+        local -a ts_ips=()
+        IFS=',' read -ra ts_ips <<< "${TS_PEER_IP:-}"
+        local p_ip=""
+        for p_ip in "${ts_ips[@]}"; do
+            p_ip="${p_ip//[[:space:]]/}"
+            [[ -n "$p_ip" ]] && peer_underlay_ips+=("$p_ip")
+        done
+        [[ -n "$local_underlay_ip" && ${#peer_underlay_ips[@]} -gt 0 ]] || { echo "Tailscale IPs not ready" >&2; exit 1; }
     fi
 
     ip link del vxlan0 2>/dev/null || true
-    ip link add vxlan0 type vxlan id "$vni" local "$local_underlay_ip" remote "$remote_underlay_ip" dstport 4789 dev "$underlay_dev"
+    if (( ${#peer_underlay_ips[@]} == 1 )); then
+        ip link add vxlan0 type vxlan id "$vni" local "$local_underlay_ip" remote "${peer_underlay_ips[0]}" dstport 4789 dev "$underlay_dev"
+    else
+        ip link add vxlan0 type vxlan id "$vni" local "$local_underlay_ip" dstport 4789 dev "$underlay_dev"
+    fi
     ip link set dev vxlan0 mtu "$mtu" txqueuelen 500 up
+    if (( ${#peer_underlay_ips[@]} > 1 )); then
+        local p_ip=""
+        for p_ip in "${peer_underlay_ips[@]}"; do
+            bridge fdb append 00:00:00:00:00:00 dev vxlan0 dst "$p_ip"
+        done
+    fi
     ip addr replace "$gw_cidr" dev vxlan0
 
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
@@ -15769,7 +15813,7 @@ start_l2() {
         ip link add wg-l2 type wireguard
         wg set wg-l2 private-key /etc/bobarev-l2/wg.key \
             peer "${WG_PEER_PUB}" endpoint "${WG_ENDPOINT}" allowed-ips "${remote_underlay_ip}/32" persistent-keepalive 20
-        ip addr replace "${local_underlay_ip}/30" dev wg-l2
+        ip addr replace "${local_underlay_ip}/24" dev wg-l2
         ip link set dev wg-l2 mtu 1420 txqueuelen 500 up
     elif [[ "$transport" == "amneziawg" ]]; then
         underlay_dev="awg-l2"
@@ -15812,7 +15856,7 @@ PersistentKeepalive = 20
 EOF_AWG_L2
         chmod 600 /etc/bobarev-l2/awg-l2.conf
         awg setconf awg-l2 /etc/bobarev-l2/awg-l2.conf
-        ip addr replace "${local_underlay_ip}/30" dev awg-l2
+        ip addr replace "${local_underlay_ip}/24" dev awg-l2
         ip link set dev awg-l2 mtu 1420 txqueuelen 500 up
     else
         local_underlay_ip="${TS_LOCAL_IP:-}"
@@ -16042,7 +16086,7 @@ start_l2() {
         ip link add wg-l2 type wireguard
         wg set wg-l2 private-key /etc/bobarev-l2/wg.key \
             peer "${WG_PEER_PUB}" endpoint "${WG_ENDPOINT}" allowed-ips "${remote_underlay_ip}/32" persistent-keepalive 20
-        ip addr replace "${local_underlay_ip}/30" dev wg-l2
+        ip addr replace "${local_underlay_ip}/24" dev wg-l2
         ip link set dev wg-l2 mtu 1420 txqueuelen 500 up
     elif [[ "$transport" == "amneziawg" ]]; then
         underlay_dev="awg-l2"
@@ -16085,7 +16129,7 @@ PersistentKeepalive = 20
 EOF_AWG_L2
         chmod 600 /etc/bobarev-l2/awg-l2.conf
         awg setconf awg-l2 /etc/bobarev-l2/awg-l2.conf
-        ip addr replace "${local_underlay_ip}/30" dev awg-l2
+        ip addr replace "${local_underlay_ip}/24" dev awg-l2
         ip link set dev awg-l2 mtu 1420 txqueuelen 500 up
     else
         local_underlay_ip="${TS_LOCAL_IP:-}"
@@ -16140,6 +16184,38 @@ case "${1:-start}" in
 esac
 L2_RU_BIN
     chmod 755 /usr/local/sbin/bobarev-l2-ru
+
+    cat > /usr/local/sbin/bobarev-l2-ru-watchdog <<'L2_RU_WD'
+#!/usr/bin/env bash
+set -euo pipefail
+CONFIG="/etc/bobarev-l2/config"
+[[ -r "$CONFIG" ]] || exit 0
+# shellcheck source=/dev/null
+source "$CONFIG"
+[[ "${ROLE:-}" == "ru-relay" ]] || exit 0
+
+FAIL_FILE="/run/bobarev-l2-ru-wd.fails"
+fails=0
+[[ -r "$FAIL_FILE" ]] && fails=$(cat "$FAIL_FILE" 2>/dev/null || echo 0)
+[[ "$fails" =~ ^[0-9]+$ ]] || fails=0
+
+gw_ip="${L2_GW_IP:-10.77.0.1}"
+ru_ip="${L2_RU_IP:-10.77.0.2}"
+
+if ip link show dev vxlan0 >/dev/null 2>&1 && ping -c 2 -W 2 -I "$ru_ip" "$gw_ip" >/dev/null 2>&1; then
+    echo 0 > "$FAIL_FILE"
+    exit 0
+fi
+
+fails=$((fails + 1))
+echo "$fails" > "$FAIL_FILE"
+if (( fails >= 2 )); then
+    logger -t bobarev-l2-ru-watchdog "L2 cascade gateway $gw_ip unreachable (${fails}x); restarting bobarev-l2-ru.service"
+    echo 0 > "$FAIL_FILE"
+    systemctl restart bobarev-l2-ru.service || true
+fi
+L2_RU_WD
+    chmod 755 /usr/local/sbin/bobarev-l2-ru-watchdog
 }
 
 l2_vxlan_bind_xray() {
@@ -16180,8 +16256,8 @@ l2_vxlan_setup_ru_relay() {
         "amneziawg" "AmneziaWG (обфускация от ТСПУ/DPI, 1 UDP-порт, MTU 1370)" \
         "wireguard" "Ядерный WireGuard (макс. скорость, MTU 1370)" || return 0
 
-    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_endpoint=""
-    local awg_pub="" awg_peer_pub="" awg_endpoint="" awg_params=""
+    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_endpoint="" wg_local_ip="10.78.0.2"
+    local awg_pub="" awg_peer_pub="" awg_endpoint="" awg_params="" awg_local_ip="10.78.0.2"
     local awg_s1="45" awg_s2="90" awg_h1="101234567" awg_h2="301234567" awg_h3="501234567" awg_h4="701234567"
     local default_mtu="1220"
 
@@ -16201,6 +16277,9 @@ l2_vxlan_setup_ru_relay() {
         [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
         prompt_default "Endpoint Зарубежного VPS (IP:51822):" "" wg_endpoint
         [[ "$MODULE_CANCELED" == true || -z "$wg_endpoint" ]] && return 0
+        local wg_local_ip="10.78.0.2"
+        prompt_default "Туннельный IP этого узла (.2 для 1-го, .3 для 2-го и т.д.):" "10.78.0.2" wg_local_ip
+        [[ "$MODULE_CANCELED" == true ]] && return 0
     elif [[ "$t_choice" == "amneziawg" ]]; then
         default_mtu="1370"
         ensure_amneziawg_31_installed || return 1
@@ -16218,6 +16297,9 @@ l2_vxlan_setup_ru_relay() {
         prompt_default "Параметры обфускации Зарубежного VPS (S1:S2:H1:H2:H3:H4):" "" awg_params
         [[ "$MODULE_CANCELED" == true || -z "$awg_params" ]] && return 0
         IFS=':' read -r awg_s1 awg_s2 awg_h1 awg_h2 awg_h3 awg_h4 <<< "$awg_params"
+        local awg_local_ip="10.78.0.2"
+        prompt_default "Туннельный IP этого узла (.2 для 1-го, .3 для 2-го и т.д.):" "10.78.0.2" awg_local_ip
+        [[ "$MODULE_CANCELED" == true ]] && return 0
     else
         if ! command -v tailscale >/dev/null 2>&1; then
             echo -e "${C_RED}Tailscale не установлен. Сначала настройте пункт 3 (Tailscale).${C_RESET}"
@@ -16232,10 +16314,43 @@ l2_vxlan_setup_ru_relay() {
         l2_vxlan_pick_peer_ip "Tailscale IPv4 Зарубежного VPS (L2 Master)" "" peer_ip || return 0
     fi
 
-    local vni="42" mtu="$default_mtu" ru_ip="10.77.0.2" gw_ip="10.77.0.1"
+    local old_ru_ip=""
+    if [[ -r /etc/bobarev-l2/config ]]; then
+        old_ru_ip=$(grep -E '^L2_RU_IP=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    fi
+    local vni="42" mtu="$default_mtu" ru_ip="${old_ru_ip:-10.77.0.2}" gw_ip="10.77.0.1"
     prompt_default "VXLAN VNI (должен совпадать с Зарубежным VPS):" "42" vni
     [[ "$MODULE_CANCELED" == true ]] && return 0
-    prompt_default "Локальный L2-адрес этого VPS РФ (вне DHCP-пула .50-.150):" "10.77.0.2" ru_ip
+
+    if [[ -z "$old_ru_ip" && "$t_choice" == "tailscale" && -n "$ts_local" && -n "$peer_ip" ]]; then
+        echo -e "${C_BLUE}Сканирование занятых L2-адресов на Зарубежном VPS (10.77.0.2..15)...${C_RESET}"
+        if ip link add vxlan0-probe type vxlan id "$vni" local "$ts_local" remote "$peer_ip" dstport 4789 dev tailscale0 2>/dev/null; then
+            ip link set dev vxlan0-probe mtu "$default_mtu" up 2>/dev/null || true
+            ip addr replace 10.77.0.250/24 dev vxlan0-probe 2>/dev/null || true
+            if ping -c 1 -W 1 10.77.0.1 >/dev/null 2>&1; then
+                local _oct _busy_list="" _free_ip=""
+                for _oct in $(seq 2 15); do
+                    ping -c 1 -W 1 "10.77.0.${_oct}" >/dev/null 2>&1 &
+                done
+                wait
+                for _oct in $(seq 2 15); do
+                    if ip neigh show dev vxlan0-probe 2>/dev/null | grep -qE "^10\.77\.0\.${_oct}[[:space:]].*lladdr"; then
+                        _busy_list="${_busy_list} 10.77.0.${_oct}"
+                    elif [[ -z "$_free_ip" ]]; then
+                        _free_ip="10.77.0.${_oct}"
+                    fi
+                done
+                if [[ -n "$_free_ip" ]]; then
+                    ru_ip="$_free_ip"
+                    [[ -n "$_busy_list" ]] && echo -e "Заняты в L2:${C_YELLOW}${_busy_list}${C_RESET}"
+                    echo -e "Рекомендуемый свободный адрес: ${C_GREEN}${ru_ip}${C_RESET}"
+                fi
+            fi
+            ip link del vxlan0-probe 2>/dev/null || true
+        fi
+    fi
+
+    prompt_default "Локальный L2-адрес этого VPS РФ (вне DHCP-пула .50-.150):" "$ru_ip" ru_ip
     [[ "$MODULE_CANCELED" == true ]] && return 0
     prompt_default "Шлюз Зарубежного VPS (L2 Master):" "10.77.0.1" gw_ip
     [[ "$MODULE_CANCELED" == true ]] && return 0
@@ -16248,11 +16363,11 @@ ROLE="ru-relay"
 L2_TRANSPORT="${t_choice}"
 TS_LOCAL_IP="${ts_local}"
 TS_PEER_IP="${peer_ip}"
-WG_LOCAL_IP="10.78.0.2"
+WG_LOCAL_IP="${wg_local_ip}"
 WG_PEER_IP="10.78.0.1"
 WG_PEER_PUB="${wg_peer_pub}"
 WG_ENDPOINT="${wg_endpoint}"
-AWG_LOCAL_IP="10.78.0.2"
+AWG_LOCAL_IP="${awg_local_ip}"
 AWG_PEER_IP="10.78.0.1"
 AWG_PEER_PUB="${awg_peer_pub}"
 AWG_ENDPOINT="${awg_endpoint}"
@@ -16298,11 +16413,36 @@ ExecStop=/usr/local/sbin/bobarev-l2-ru stop
 WantedBy=multi-user.target
 UNIT_L2_RU
 
+    cat > /etc/systemd/system/bobarev-l2-ru-watchdog.service <<'UNIT_L2_RU_WD'
+[Unit]
+Description=Bobarev L2 VXLAN RU Relay Watchdog Check
+After=bobarev-l2-ru.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bobarev-l2-ru-watchdog
+UNIT_L2_RU_WD
+
+    cat > /etc/systemd/system/bobarev-l2-ru-watchdog.timer <<'TIMER_L2_RU_WD'
+[Unit]
+Description=Bobarev L2 VXLAN RU Relay Watchdog Timer (every 60s)
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=60s
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+TIMER_L2_RU_WD
+
     l2_vxlan_apply_optimizations "sbc" "" "0" "0" "0"
     systemctl daemon-reload
     systemctl unmask bobarev-l2-ru.service 2>/dev/null || true
     systemctl enable bobarev-l2-ru.service
     systemctl restart bobarev-l2-ru.service
+    systemctl enable bobarev-l2-ru-watchdog.timer
+    systemctl restart bobarev-l2-ru-watchdog.timer
 
     if [[ -f /etc/xray/config.json ]]; then
         l2_vxlan_bind_xray "$ru_ip"
@@ -16395,14 +16535,33 @@ UNIT_L2_DNS
 
 l2_vxlan_setup_vps() {
     echo -e "${C_CYAN}=== НАСТРОЙКА L2 VXLAN MASTER (VPS) ===${C_RESET}"
+    local old_ts_peers="" old_wg_peers="" old_awg_peers="" old_wg_port="51822" old_awg_port="51823"
+    local old_vni="42" old_mtu="" old_dns="1.1.1.1,8.8.8.8" old_bw_down="0" old_transport=""
+    if [[ -r /etc/bobarev-l2/config ]]; then
+        old_transport=$(grep -E '^L2_TRANSPORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_ts_peers=$(grep -E '^TS_PEER_IP=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_wg_peers=$(grep -E '^WG_PEER_PUB=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_awg_peers=$(grep -E '^AWG_PEER_PUB=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_wg_port=$(grep -E '^WG_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_awg_port=$(grep -E '^AWG_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_vni=$(grep -E '^L2_VNI=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_mtu=$(grep -E '^L2_MTU=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_dns=$(grep -E '^L2_DNS=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_bw_down=$(grep -E '^L2_BW_DOWN=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        local live_vxlan_ips=""
+        live_vxlan_ips=$(ip -4 neigh show dev vxlan0 2>/dev/null | awk '{print $1 " (" $NF ")"}' | tr '\n' ' ' || true)
+        [[ -n "$old_transport" ]] && echo -e "Текущий транспорт: ${C_YELLOW}${old_transport}${C_RESET}"
+        [[ -n "$live_vxlan_ips" ]] && echo -e "Активные L2-соседи (vxlan0): ${C_GREEN}${live_vxlan_ips}${C_RESET}"
+    fi
+
     local t_choice="tailscale"
     smart_menu "Транспорт под L2 VXLAN (VPS)" "Выберите нижний шифрованный транспорт:" 15 "${WT_WIDTH:-85}" 3 t_choice \
         "tailscale" "Tailscale P2P (простой, NAT traversal, MTU 1220)" \
         "amneziawg" "AmneziaWG (обфускация от ТСПУ/DPI, 1 UDP-порт, MTU 1370)" \
         "wireguard" "Ядерный WireGuard (макс. скорость на ARM, MTU 1370)" || return 0
 
-    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_port="51822"
-    local awg_pub="" awg_peer_pub="" awg_port="51823"
+    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_port="${old_wg_port:-51822}"
+    local awg_pub="" awg_peer_pub="" awg_port="${old_awg_port:-51823}"
     local awg_s1="" awg_s2="" awg_h1="" awg_h2="" awg_h3="" awg_h4=""
     local default_mtu="1220"
 
@@ -16418,10 +16577,29 @@ l2_vxlan_setup_vps() {
         fi
         wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
         echo -e "Публичный ключ WireGuard этого VPS: ${C_GREEN}${wg_pub}${C_RESET}"
-        prompt_default "Порт UDP для WireGuard L2:" "51822" wg_port
+        prompt_default "Порт UDP для WireGuard L2:" "${wg_port:-51822}" wg_port
         [[ "$MODULE_CANCELED" == true ]] && return 0
-        prompt_default "Публичный ключ WireGuard второго узла (SBC/РФ):" "" wg_peer_pub
-        [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
+        if [[ -n "$old_wg_peers" ]]; then
+            local -a _warr=()
+            IFS=',' read -ra _warr <<< "$old_wg_peers"
+            local _wn=${#_warr[@]}
+            echo -e "Уже настроено WG-пиров: ${C_CYAN}${_wn}${C_RESET} (заняты 10.78.0.2..10.78.0.$((_wn + 1))). Следующий свободный: ${C_GREEN}10.78.0.$((_wn + 2))${C_RESET}"
+            if prompt_yn "Добавить новый ключ WireGuard к существующим (не удаляя старых)?" "true"; then
+                local new_wg_pub=""
+                prompt_default "Новый публичный ключ WG (получит 10.78.0.$((_wn + 2))):" "" new_wg_pub
+                [[ "$MODULE_CANCELED" == true ]] && return 0
+                new_wg_pub="${new_wg_pub//[[:space:]]/}"
+                if [[ -n "$new_wg_pub" ]]; then
+                    wg_peer_pub="${old_wg_peers},${new_wg_pub}"
+                else
+                    wg_peer_pub="$old_wg_peers"
+                fi
+            fi
+        fi
+        if [[ -z "$wg_peer_pub" ]]; then
+            prompt_default "Публичный ключ(и) WireGuard узлов (1 или несколько через запятую -> 10.78.0.2, .3...):" "" wg_peer_pub
+            [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
+        fi
     elif [[ "$t_choice" == "amneziawg" ]]; then
         default_mtu="1370"
         ensure_amneziawg_31_installed || return 1
@@ -16432,7 +16610,6 @@ l2_vxlan_setup_vps() {
         fi
         awg_pub=$(awg pubkey < /etc/bobarev-l2/awg.key)
         if [[ -r /etc/bobarev-l2/config ]]; then
-            # Preserve existing obfuscation params if already configured
             awg_s1=$(grep -E '^AWG_S1=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
             awg_s2=$(grep -E '^AWG_S2=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
             awg_h1=$(grep -E '^AWG_H1=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
@@ -16451,10 +16628,29 @@ l2_vxlan_setup_vps() {
         fi
         echo -e "Публичный ключ AmneziaWG этого VPS: ${C_GREEN}${awg_pub}${C_RESET}"
         echo -e "Параметры обфускации (S1:S2:H1:H2:H3:H4): ${C_CYAN}${awg_s1}:${awg_s2}:${awg_h1}:${awg_h2}:${awg_h3}:${awg_h4}${C_RESET}"
-        prompt_default "Порт UDP для AmneziaWG L2:" "51823" awg_port
+        prompt_default "Порт UDP для AmneziaWG L2:" "${awg_port:-51823}" awg_port
         [[ "$MODULE_CANCELED" == true ]] && return 0
-        prompt_default "Публичный ключ AmneziaWG второго узла (SBC/РФ):" "" awg_peer_pub
-        [[ "$MODULE_CANCELED" == true || -z "$awg_peer_pub" ]] && return 0
+        if [[ -n "$old_awg_peers" ]]; then
+            local -a _aarr=()
+            IFS=',' read -ra _aarr <<< "$old_awg_peers"
+            local _an=${#_aarr[@]}
+            echo -e "Уже настроено AWG-пиров: ${C_CYAN}${_an}${C_RESET} (заняты 10.78.0.2..10.78.0.$((_an + 1))). Следующий свободный: ${C_GREEN}10.78.0.$((_an + 2))${C_RESET}"
+            if prompt_yn "Добавить новый ключ AmneziaWG к существующим (не удаляя старых)?" "true"; then
+                local new_awg_pub=""
+                prompt_default "Новый публичный ключ AWG (получит 10.78.0.$((_an + 2))):" "" new_awg_pub
+                [[ "$MODULE_CANCELED" == true ]] && return 0
+                new_awg_pub="${new_awg_pub//[[:space:]]/}"
+                if [[ -n "$new_awg_pub" ]]; then
+                    awg_peer_pub="${old_awg_peers},${new_awg_pub}"
+                else
+                    awg_peer_pub="$old_awg_peers"
+                fi
+            fi
+        fi
+        if [[ -z "$awg_peer_pub" ]]; then
+            prompt_default "Публичный ключ(и) AmneziaWG узлов (1 или несколько через запятую -> 10.78.0.2, .3...):" "" awg_peer_pub
+            [[ "$MODULE_CANCELED" == true || -z "$awg_peer_pub" ]] && return 0
+        fi
     else
         if ! command -v tailscale >/dev/null 2>&1; then
             echo -e "${C_RED}Tailscale не установлен. Сначала настройте пункт 3 (Tailscale).${C_RESET}"
@@ -16466,17 +16662,37 @@ l2_vxlan_setup_vps() {
             return 1
         fi
         echo -e "Локальный Tailscale IPv4 VPS: ${C_GREEN}${ts_local}${C_RESET}"
-        l2_vxlan_pick_peer_ip "Tailscale IPv4 домашнего шлюза (NanoPi/SBC)" "" peer_ip || return 0
+        if [[ -n "$old_ts_peers" ]]; then
+            echo -e "Текущие пиры Tailscale на L2 Master: ${C_CYAN}${old_ts_peers}${C_RESET}"
+            if prompt_yn "Добавить ещё одного Tailscale-пира к существующим?" "true"; then
+                local add_ts_peer=""
+                l2_vxlan_pick_peer_ip "Выберите нового Tailscale-пира для добавления" "" add_ts_peer || return 0
+                if [[ ",${old_ts_peers}," == *",${add_ts_peer},"* ]]; then
+                    peer_ip="$old_ts_peers"
+                else
+                    peer_ip="${old_ts_peers},${add_ts_peer}"
+                fi
+            fi
+        fi
+        if [[ -z "$peer_ip" ]]; then
+            l2_vxlan_pick_peer_ip "Tailscale IPv4 основного пира (NanoPi/SBC или VPS РФ)" "" peer_ip || return 0
+            local extra_ts_peers=""
+            prompt_default "Доп. Tailscale IPv4 других пиров через запятую (Enter = только один):" "" extra_ts_peers
+            [[ "$MODULE_CANCELED" == true ]] && return 0
+            extra_ts_peers="${extra_ts_peers//[[:space:]]/}"
+            [[ -n "$extra_ts_peers" ]] && peer_ip="${peer_ip},${extra_ts_peers}"
+        fi
     fi
 
-    local vni="42" mtu="$default_mtu" gw_cidr="10.77.0.1/24" dhcp_start="10.77.0.50" dhcp_end="10.77.0.150" dns_list="1.1.1.1,8.8.8.8" bw_down="0"
-    prompt_default "VXLAN VNI (идентификатор туннеля):" "42" vni
+    [[ -n "$old_mtu" && "$old_transport" == "$t_choice" ]] && default_mtu="$old_mtu"
+    local vni="${old_vni:-42}" mtu="$default_mtu" gw_cidr="10.77.0.1/24" dhcp_start="10.77.0.50" dhcp_end="10.77.0.150" dns_list="${old_dns:-1.1.1.1,8.8.8.8}" bw_down="${old_bw_down:-0}"
+    prompt_default "VXLAN VNI (идентификатор туннеля):" "${vni}" vni
     [[ "$MODULE_CANCELED" == true ]] && return 0
     prompt_default "MTU для vxlan0 (${default_mtu} оптимально):" "$default_mtu" mtu
     [[ "$MODULE_CANCELED" == true ]] && return 0
-    prompt_default "DNS для клиентов (1.1.1.1,8.8.8.8 или 10.77.0.1 для фильтра):" "1.1.1.1,8.8.8.8" dns_list
+    prompt_default "DNS для клиентов (1.1.1.1,8.8.8.8 или 10.77.0.1 для фильтра):" "${dns_list}" dns_list
     [[ "$MODULE_CANCELED" == true ]] && return 0
-    prompt_default "Ограничение исходящего канала CAKE к дому (Мбит/с, 0 = без лимита):" "0" bw_down
+    prompt_default "Ограничение исходящего канала CAKE к дому (Мбит/с, 0 = без лимита):" "${bw_down}" bw_down
     [[ "$MODULE_CANCELED" == true ]] && return 0
 
     local mss=$((mtu - 40))
@@ -16581,8 +16797,8 @@ l2_vxlan_setup_sbc() {
         "amneziawg" "AmneziaWG (обфускация от ТСПУ/DPI, 1 UDP-порт, MTU 1370)" \
         "wireguard" "Ядерный WireGuard (макс. скорость на ARM, MTU 1370)" || return 0
 
-    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_endpoint=""
-    local awg_pub="" awg_peer_pub="" awg_endpoint="" awg_params=""
+    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_endpoint="" wg_local_ip="10.78.0.2"
+    local awg_pub="" awg_peer_pub="" awg_endpoint="" awg_params="" awg_local_ip="10.78.0.2"
     local awg_s1="45" awg_s2="90" awg_h1="101234567" awg_h2="301234567" awg_h3="501234567" awg_h4="701234567"
     local default_mtu="1220"
 
@@ -16602,6 +16818,9 @@ l2_vxlan_setup_sbc() {
         [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
         prompt_default "Endpoint VPS (IP:51822):" "" wg_endpoint
         [[ "$MODULE_CANCELED" == true || -z "$wg_endpoint" ]] && return 0
+        local wg_local_ip="10.78.0.2"
+        prompt_default "Туннельный IP этого узла (.2 для 1-го, .3 для 2-го и т.д.):" "10.78.0.2" wg_local_ip
+        [[ "$MODULE_CANCELED" == true ]] && return 0
     elif [[ "$t_choice" == "amneziawg" ]]; then
         default_mtu="1370"
         ensure_amneziawg_31_installed || return 1
@@ -16616,9 +16835,12 @@ l2_vxlan_setup_sbc() {
         [[ "$MODULE_CANCELED" == true || -z "$awg_peer_pub" ]] && return 0
         prompt_default "Endpoint VPS (IP:51823):" "" awg_endpoint
         [[ "$MODULE_CANCELED" == true || -z "$awg_endpoint" ]] && return 0
-        prompt_default "Параметры обфускации VPS (S1:S2:H1:H2:H3:H4):" "" awg_params
+        prompt_default "Параметры обфускации (S1:S2:H1:H2:H3:H4):" "" awg_params
         [[ "$MODULE_CANCELED" == true || -z "$awg_params" ]] && return 0
         IFS=':' read -r awg_s1 awg_s2 awg_h1 awg_h2 awg_h3 awg_h4 <<< "$awg_params"
+        local awg_local_ip="10.78.0.2"
+        prompt_default "Туннельный IP этого узла (.2 для 1-го, .3 для 2-го и т.д.):" "10.78.0.2" awg_local_ip
+        [[ "$MODULE_CANCELED" == true ]] && return 0
     else
         if ! command -v tailscale >/dev/null 2>&1; then
             echo -e "${C_RED}Tailscale не установлен. Сначала настройте пункт 3 (Tailscale).${C_RESET}"
@@ -16686,11 +16908,11 @@ ROLE="sbc"
 L2_TRANSPORT="${t_choice}"
 TS_LOCAL_IP="${ts_local}"
 TS_PEER_IP="${peer_ip}"
-WG_LOCAL_IP="10.78.0.2"
+WG_LOCAL_IP="${wg_local_ip}"
 WG_PEER_IP="10.78.0.1"
 WG_PEER_PUB="${wg_peer_pub}"
 WG_ENDPOINT="${wg_endpoint}"
-AWG_LOCAL_IP="10.78.0.2"
+AWG_LOCAL_IP="${awg_local_ip}"
 AWG_PEER_IP="10.78.0.1"
 AWG_PEER_PUB="${awg_peer_pub}"
 AWG_ENDPOINT="${awg_endpoint}"
@@ -16783,7 +17005,7 @@ l2_vxlan_status_diag() {
     fi
     echo "--- Службы ---"
     local u st
-    for u in bobarev-l2-vps.service bobarev-l2-dns.service bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-watchdog.timer; do
+    for u in bobarev-l2-vps.service bobarev-l2-dns.service bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-watchdog.timer bobarev-l2-ru-watchdog.timer; do
         st=$(systemctl is-active "$u" 2>/dev/null) || [[ -n "$st" ]] || st="inactive"
         printf "%-30s %s\n" "$u" "$st"
     done
@@ -16819,9 +17041,16 @@ l2_vxlan_status_diag() {
         fi
         if [[ -n "$peer_ip" ]]; then
             local df_size=$((mtu_val - 28))
-            echo "--- Тест пира ($peer_ip) и Path MTU (${mtu_val}B) ---"
-            ping -c 3 -W 2 "$peer_ip" 2>/dev/null || true
-            ping -M do -s "$df_size" -c 2 -W 2 "$peer_ip" 2>/dev/null || true
+            local -a p_list=()
+            IFS=',' read -ra p_list <<< "$peer_ip"
+            local p_one=""
+            for p_one in "${p_list[@]}"; do
+                p_one="${p_one//[[:space:]]/}"
+                [[ -z "$p_one" ]] && continue
+                echo "--- Тест пира ($p_one) и Path MTU (${mtu_val}B) ---"
+                ping -c 3 -W 2 "$p_one" 2>/dev/null || true
+                ping -M do -s "$df_size" -c 2 -W 2 "$p_one" 2>/dev/null || true
+            done
         fi
     fi
 }
@@ -16830,7 +17059,7 @@ l2_vxlan_switch_to_l3() {
     if ! prompt_yn "Остановить L2 VXLAN мост и (если настроен) вернуть штатный L3-маршрутизатор?" "false"; then
         return 0
     fi
-    systemctl disable --now bobarev-l2-watchdog.timer bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-dns.service bobarev-l2-vps.service 2>/dev/null || true
+    systemctl disable --now bobarev-l2-watchdog.timer bobarev-l2-ru-watchdog.timer bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-dns.service bobarev-l2-vps.service 2>/dev/null || true
     [[ -f /etc/xray/config.json ]] && l2_vxlan_bind_xray "" 2>/dev/null || true
     rm -f /run/bobarev-l2-failover.active /run/bobarev-l2-watchdog.fails
     if [[ -r /etc/bobarev-l2/config ]]; then
@@ -16850,16 +17079,125 @@ l2_vxlan_switch_to_l3() {
     fi
 }
 
+l2_vxlan_toggle_exit() {
+    if [[ ! -r /etc/bobarev-l2/config ]]; then
+        echo -e "${C_YELLOW}Конфигурация /etc/bobarev-l2/config не найдена.${C_RESET}"
+        return 1
+    fi
+    local role="" cur_out="" wan_if=""
+    role=$(grep -E '^ROLE=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    if [[ "$role" != "vps" ]]; then
+        echo -e "${C_YELLOW}Переключение выхода доступно только на выходном VPS (L2 Master).${C_RESET}"
+        return 1
+    fi
+    cur_out=$(grep -E '^L2_OUT_IF=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    wan_if=$(grep -E '^L2_WAN_IF=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    [[ -n "$wan_if" ]] || wan_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+
+    if ! ip link show dev usque0 >/dev/null 2>&1 && [[ ! -s /etc/usque/config.json ]]; then
+        echo -e "${C_YELLOW}Интерфейс usque0 (Cloudflare MASQUE) не найден на этом VPS.${C_RESET}"
+        return 1
+    fi
+
+    local out_choice="wan"
+    smart_menu "Выход L2 Master (текущий: ${cur_out:-$wan_if})" "Выберите интерфейс выхода в интернет для клиентов vxlan0:" 14 "${WT_WIDTH:-85}" 2 out_choice \
+        "wan" "Прямой IP сервера (${wan_if:-WAN})" \
+        "usque0" "Cloudflare WARP / MASQUE L3 (usque0)" || return 0
+
+    local new_out="${wan_if:-eth0}"
+    [[ "$out_choice" == "usque0" ]] && new_out="usque0"
+    python3 - /etc/bobarev-l2/config "$new_out" <<'PY_OUT'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+val = sys.argv[2]
+txt = p.read_text(encoding="utf-8")
+if re.search(r'^L2_OUT_IF=', txt, re.M):
+    txt = re.sub(r'^L2_OUT_IF=.*$', f'L2_OUT_IF="{val}"', txt, flags=re.M)
+else:
+    txt += f'\nL2_OUT_IF="{val}"\n'
+p.write_text(txt, encoding="utf-8")
+PY_OUT
+    systemctl restart bobarev-l2-vps.service
+    echo -e "${C_GREEN}Выход L2 Master переключён на '${new_out}' и применён!${C_RESET}"
+}
+
+l2_vxlan_remove_peer() {
+    if [[ ! -r /etc/bobarev-l2/config ]]; then
+        echo -e "${C_YELLOW}Конфигурация /etc/bobarev-l2/config не найдена.${C_RESET}"
+        return 1
+    fi
+    local role="" transport="" field="" raw=""
+    role=$(grep -E '^ROLE=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    if [[ "$role" != "vps" ]]; then
+        echo -e "${C_YELLOW}Управление пирами доступно только на выходном VPS (L2 Master).${C_RESET}"
+        return 1
+    fi
+    transport=$(grep -E '^L2_TRANSPORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    transport="${transport:-tailscale}"
+    case "$transport" in
+        wireguard) field="WG_PEER_PUB" ;;
+        amneziawg) field="AWG_PEER_PUB" ;;
+        *) field="TS_PEER_IP" ;;
+    esac
+    raw=$(grep -E "^${field}=" /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    local -a items=() menu_args=()
+    IFS=',' read -ra items <<< "$raw"
+    local -a clean_items=()
+    local it=""
+    for it in "${items[@]}"; do
+        it="${it//[[:space:]]/}"
+        [[ -n "$it" ]] && clean_items+=("$it")
+    done
+    if (( ${#clean_items[@]} <= 1 )); then
+        echo -e "${C_YELLOW}В списке всего ${#clean_items[@]} пир (${clean_items[0]:-нет}). Для полного отключения используйте «Остановить L2 мост».${C_RESET}"
+        return 0
+    fi
+    local i=0 label=""
+    for it in "${clean_items[@]}"; do
+        if [[ "$transport" == "tailscale" ]]; then
+            label="Tailscale IP: $it"
+        else
+            label="10.78.0.$((i + 2)) (${it:0:14}...)"
+        fi
+        menu_args+=("$i" "$label")
+        i=$((i + 1))
+    done
+    local pick=""
+    smart_menu "Удалить пира с L2 Master (${transport})" "Выберите пира для удаления:" 16 "${WT_WIDTH:-85}" "${#clean_items[@]}" pick "${menu_args[@]}" || return 0
+    if ! prompt_yn "Удалить выбранного пира и перезапустить L2 Master?" "false"; then
+        return 0
+    fi
+    local -a updated=()
+    i=0
+    for it in "${clean_items[@]}"; do
+        [[ "$i" == "$pick" ]] || updated+=("$it")
+        i=$((i + 1))
+    done
+    local new_val=""
+    new_val=$(IFS=','; echo "${updated[*]}")
+    python3 - /etc/bobarev-l2/config "$field" "$new_val" <<'PY_REM'
+import pathlib, re, sys
+p, fld, val = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+txt = p.read_text(encoding="utf-8")
+txt = re.sub(rf'^{fld}=.*$', f'{fld}="{val}"', txt, flags=re.M)
+p.write_text(txt, encoding="utf-8")
+PY_REM
+    systemctl restart bobarev-l2-vps.service
+    echo -e "${C_GREEN}Пир удалён, bobarev-l2-vps.service перезапущен.${C_RESET}"
+}
+
 manage_l2_vxlan_bridge_menu() {
     local l2_choice=""
     while true; do
-        if ! smart_menu "L2 VXLAN мост (VPS <-> SBC)" "Прозрачный Ethernet-мост для LAN/SBC (Tailscale/AWG/WG + CAKE + IRQ + Failover):" 18 "${WT_WIDTH:-85}" 7 l2_choice \
+        if ! smart_menu "L2 VXLAN мост (VPS <-> SBC)" "Прозрачный Ethernet-мост для LAN/SBC (Tailscale/AWG/WG + CAKE + IRQ + Failover):" 20 "${WT_WIDTH:-85}" 9 l2_choice \
             1 "Настроить VPS-сервер (L2 Master: VXLAN + DHCP + NAT + QoS)" \
             2 "Настроить SBC/NanoPi (L2 Bridge: VXLAN + br0 + Watchdog + IRQ)" \
             3 "Статус, пинг, FDB/DHCP и диагностика MTU" \
             4 "Переприменить оптимизации (BBR + CAKE + IRQ + ethtool)" \
             5 "Настроить фильтрующий DNS на 10.77.0.1 (VPS Adblock)" \
             6 "Остановить L2 мост / Вернуться на L3 маршрутизатор" \
+            7 "Переключить выход L2 Master (Прямой WAN <-> usque0)" \
+            8 "Удалить пира с L2 Master" \
             0 "Назад"; then
             return 0
         fi
@@ -16881,6 +17219,8 @@ manage_l2_vxlan_bridge_menu() {
                 ;;
             5) l2_vxlan_setup_adblock_dns_vps || true; pause_enter ;;
             6) l2_vxlan_switch_to_l3 || true; pause_enter ;;
+            7) l2_vxlan_toggle_exit || true; pause_enter ;;
+            8) l2_vxlan_remove_peer || true; pause_enter ;;
         esac
     done
 }
@@ -16888,11 +17228,13 @@ manage_l2_vxlan_bridge_menu() {
 manage_l2_vxlan_cascade_menu() {
     local c_choice=""
     while true; do
-        if ! smart_menu "Каскад: VLESS-XHTTP + L2 VXLAN (TS/AWG/WG)" "Цепочка: Клиент -> VLESS (VPS РФ) -> L2 VXLAN -> Зарубежный VPS:" 16 "${WT_WIDTH:-85}" 5 c_choice \
+        if ! smart_menu "Каскад: VLESS-XHTTP + L2 VXLAN (TS/AWG/WG)" "Цепочка: Клиент -> VLESS (VPS РФ) -> L2 VXLAN -> Зарубежный VPS:" 18 "${WT_WIDTH:-85}" 7 c_choice \
             1 "Настроить Зарубежный VPS (L2 Master: VXLAN + NAT + QoS)" \
             2 "Настроить VPS РФ (Каскад: VLESS-Xray -> L2 VXLAN -> Зарубеж)" \
-            3 "Статус, пинг, FDB и диагностика MTU" \
-            4 "Отвязать Xray / Остановить L2-каскад" \
+            3 "Переключить выход L2 Master (Прямой WAN <-> usque0)" \
+            4 "Удалить пира с L2 Master" \
+            5 "Статус, пинг, FDB и диагностика MTU" \
+            6 "Отвязать Xray / Остановить L2-каскад" \
             0 "Назад"; then
             return 0
         fi
@@ -16900,8 +17242,10 @@ manage_l2_vxlan_cascade_menu() {
             0) return 0 ;;
             1) l2_vxlan_setup_vps || true; pause_enter ;;
             2) l2_vxlan_setup_ru_relay || true; pause_enter ;;
-            3) l2_vxlan_status_diag || true; pause_enter ;;
-            4) l2_vxlan_switch_to_l3 || true; pause_enter ;;
+            3) l2_vxlan_toggle_exit || true; pause_enter ;;
+            4) l2_vxlan_remove_peer || true; pause_enter ;;
+            5) l2_vxlan_status_diag || true; pause_enter ;;
+            6) l2_vxlan_switch_to_l3 || true; pause_enter ;;
         esac
     done
 }

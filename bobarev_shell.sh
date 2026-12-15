@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.44 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.45 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.44"
+SCRIPT_VERSION="3.22.45"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16363,11 +16363,11 @@ ensure_wstunnel_installed() {
     esac
     echo -e "${C_BLUE}Загрузка актуального релиза wstunnel (${arch})...${C_RESET}"
     local ver="" tmp_dir=""
-    ver=$(curl -fsSL --max-time 15 "https://api.github.com/repos/erebe/wstunnel/releases/latest" 2>/dev/null | grep -oP '"tag_name": "\K[^"]+' | head -n1 || true)
-    [[ -n "$ver" ]] || ver="v10.1.7"
+    ver=$(curl -4 -fsSL --max-time 15 "https://api.github.com/repos/erebe/wstunnel/releases/latest" 2>/dev/null | grep -oP '"tag_name": "\K[^"]+' | head -n1 || true)
+    [[ -n "$ver" ]] || ver="v11.1.0"
     tmp_dir=$(mktemp -d)
     local url="https://github.com/erebe/wstunnel/releases/download/${ver}/wstunnel_${ver#v}_linux_${arch}.tar.gz"
-    if ! curl -fsSL --max-time 60 "$url" -o "${tmp_dir}/wstunnel.tar.gz" 2>/dev/null; then
+    if ! curl -4 -fsSL --max-time 90 "$url" -o "${tmp_dir}/wstunnel.tar.gz" 2>/dev/null; then
         rm -rf "$tmp_dir"
         echo -e "${C_RED}Не удалось скачать wstunnel (${url}).${C_RESET}"
         return 1
@@ -17703,16 +17703,16 @@ PY_TOK
 manage_l2_vxlan_bridge_menu() {
     local l2_choice=""
     while true; do
-        if ! smart_menu "L2 VXLAN мост (VPS <-> SBC)" "Прозрачный Ethernet-мост для LAN/SBC (Tailscale/AWG/WG + CAKE + IRQ + Failover):" 21 "${WT_WIDTH:-85}" 10 l2_choice \
-            1 "Зарубежный VPS (L2 Master + DHCP)" \
-            2 "SBC / NanoPi (L2 Bridge br0)" \
-            3 "Статус, пинг, FDB/DHCP и диагностика MTU" \
-            4 "Переприменить оптимизации (BBR + CAKE + IRQ + ethtool)" \
-            5 "Настроить фильтрующий DNS на 10.77.0.1 (VPS Adblock)" \
-            6 "Остановить L2 мост / Вернуться на L3 маршрутизатор" \
-            7 "Выход L2 Master (WAN <-> usque0)" \
-            8 "Удалить клиента (peer) с L2 Master" \
-            9 "Ключи и токены L2 (управление)" \
+        if ! smart_menu "L2 VXLAN мост (VPS <-> SBC)" "Мост LAN/SBC <-> VPS (TS / AWG / WG / WSS):" 21 "${WT_WIDTH:-85}" 10 l2_choice \
+            1 "Зарубежный VPS (L2 Master)" \
+            2 "SBC / NanoPi (L2 мост br0)" \
+            3 "Выход Master (WAN <-> usque0)" \
+            4 "Удалить клиента с L2 Master" \
+            5 "Статус, пинг, FDB и MTU" \
+            6 "Остановить L2 / вернуть L3" \
+            7 "Ключи и токены L2" \
+            8 "Тюнинг L2 (BBR, CAKE, IRQ)" \
+            9 "Adblock DNS на 10.77.0.1" \
             0 "Назад"; then
             return 0
         fi
@@ -17720,8 +17720,12 @@ manage_l2_vxlan_bridge_menu() {
             0) return 0 ;;
             1) l2_vxlan_setup_vps || true; pause_enter ;;
             2) l2_vxlan_setup_sbc || true; pause_enter ;;
-            3) l2_vxlan_status_diag || true; pause_enter ;;
-            4)
+            3) l2_vxlan_toggle_exit || true; pause_enter ;;
+            4) l2_vxlan_remove_peer || true; pause_enter ;;
+            5) l2_vxlan_status_diag || true; pause_enter ;;
+            6) l2_vxlan_switch_to_l3 || true; pause_enter ;;
+            7) l2_vxlan_manage_keys || true ;;
+            8)
                 if [[ -r /etc/bobarev-l2/config ]]; then
                     # shellcheck source=/dev/null
                     source /etc/bobarev-l2/config || true
@@ -17732,11 +17736,7 @@ manage_l2_vxlan_bridge_menu() {
                 echo -e "${C_GREEN}Оптимизации (BBR, CAKE/nat, IRQ, ethtool, sysctl) применены.${C_RESET}"
                 pause_enter
                 ;;
-            5) l2_vxlan_setup_adblock_dns_vps || true; pause_enter ;;
-            6) l2_vxlan_switch_to_l3 || true; pause_enter ;;
-            7) l2_vxlan_toggle_exit || true; pause_enter ;;
-            8) l2_vxlan_remove_peer || true; pause_enter ;;
-            9) l2_vxlan_manage_keys || true ;;
+            9) l2_vxlan_setup_adblock_dns_vps || true; pause_enter ;;
         esac
     done
 }
@@ -17744,14 +17744,14 @@ manage_l2_vxlan_bridge_menu() {
 manage_l2_vxlan_cascade_menu() {
     local c_choice=""
     while true; do
-        if ! smart_menu "Каскад: VLESS + L2 VXLAN" "Цепочка: Клиент -> VLESS (VPS РФ) -> L2 VXLAN -> Зарубежный VPS:" 19 "${WT_WIDTH:-85}" 8 c_choice \
+        if ! smart_menu "Каскад: VLESS + L2 VXLAN" "Цепочка: Клиент -> VPS РФ -> L2 -> Зарубежный VPS:" 19 "${WT_WIDTH:-85}" 8 c_choice \
             1 "Зарубежный VPS (L2 Master)" \
             2 "VPS РФ (Каскад VLESS -> L2)" \
-            3 "Выход L2 Master (WAN <-> usque0)" \
-            4 "Удалить клиента (peer) с L2 Master" \
-            5 "Статус, пинг, FDB и диагностика MTU" \
-            6 "Отвязать Xray / Остановить L2-каскад" \
-            7 "Ключи и токены L2 (управление)" \
+            3 "Выход Master (WAN <-> usque0)" \
+            4 "Удалить клиента с L2 Master" \
+            5 "Статус, пинг, FDB и MTU" \
+            6 "Остановить L2 / отвязать Xray" \
+            7 "Ключи и токены L2" \
             0 "Назад"; then
             return 0
         fi
@@ -17771,7 +17771,7 @@ manage_l2_vxlan_cascade_menu() {
 mod_router_sbc() {
  local choice=''
  while true; do
-  smart_menu 'Режим локального маршрутизатора' 'Выберите режим L3 или L2 VXLAN мост.' 15 "${WT_WIDTH:-85}" 4 choice 1 'Статус L3 маршрутизатора' 2 'Настроить L3 маршрутизатор' 3 'L2 VXLAN мост (VPS <-> SBC поверх Tailscale/AWG/WG)' 0 'Назад' || return 0
+  smart_menu 'Режим локального маршрутизатора' 'Выберите режим L3 или L2 VXLAN мост.' 15 "${WT_WIDTH:-85}" 4 choice 1 'Статус L3 маршрутизатора' 2 'Настроить L3 маршрутизатор' 3 'L2 VXLAN мост (VPS <-> SBC)' 0 'Назад' || return 0
   case "$choice" in
    0) return 0 ;;
    1) if [[ -f /etc/bobarev-router-v2/config ]]; then

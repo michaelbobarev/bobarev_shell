@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.58 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.59 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.58"
+SCRIPT_VERSION="3.22.59"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -17619,7 +17619,7 @@ l2_vxlan_toggle_exit() {
 
     local -a exit_opts=()
     exit_opts+=("wan" "Прямой WAN IP сервера (${wan_if:-WAN})")
-    if ip link show dev usque0 >/dev/null 2>&1 || [[ -s /etc/usque/config.json ]]; then
+    if ip link show dev usque0 >/dev/null 2>&1; then
         exit_opts+=("usque0" "Cloudflare WARP / MASQUE (usque0)")
     fi
     if command -v tailscale >/dev/null 2>&1 && [[ "$cur_tr" != "tailscale" ]]; then
@@ -17696,6 +17696,10 @@ PY_OUT
         check_ip=$(curl -4 --interface tailscale0 -sS --max-time 6 https://ip.gs 2>/dev/null || true)
         [[ -n "$check_ip" ]] && echo -e "Выходной IP L2-каскада (tailscale0): ${C_CYAN}${check_ip}${C_RESET}"
         echo -e "${C_YELLOW}Сам сервер продолжает выходить в сеть через свой WAN, чтобы не терять связь.${C_RESET}"
+    elif [[ "$new_out" == "usque0" ]]; then
+        check_ip=$(curl -4 --interface usque0 -sS --max-time 6 https://ip.gs 2>/dev/null || true)
+        [[ -n "$check_ip" ]] && echo -e "Выходной IP L2-каскада (usque0): ${C_CYAN}${check_ip}${C_RESET}"
+        echo -e "${C_YELLOW}Сам сервер продолжает выходить в сеть через свой WAN.${C_RESET}"
     else
         check_ip=$(curl -4 -sS --max-time 6 https://ip.gs 2>/dev/null || true)
         [[ -n "$check_ip" ]] && echo -e "Текущий внешний IP сервера: ${C_CYAN}${check_ip}${C_RESET}"

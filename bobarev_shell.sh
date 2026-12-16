@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.46 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.47 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.46"
+SCRIPT_VERSION="3.22.47"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15728,13 +15728,57 @@ EOF_AWG_PEER
     sysctl -p /etc/sysctl.d/99-bobarev-l2.conf >/dev/null 2>&1 || true
 
     local out_if="${L2_OUT_IF:-$wan_if}"
-    if [[ "$out_if" == "usque0" ]] && ip link show dev usque0 >/dev/null 2>&1; then
+    if [[ "$out_if" == "tailscale0" && "$transport" != "tailscale" && -n "${L2_TS_EXIT_NODE:-}" ]] && command -v tailscale >/dev/null 2>&1; then
+        ip -4 rule del iif vxlan0 lookup 178 priority 178 2>/dev/null || true
+        ip -4 route flush table 178 2>/dev/null || true
+        if [[ -n "$wan_if" ]]; then
+            local wan_ip=""
+            wan_ip=$(ip -4 addr show dev "$wan_if" 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1)
+            if [[ -n "$wan_ip" ]]; then
+                ip -4 rule del from "$wan_ip" lookup main priority 100 2>/dev/null || true
+                ip -4 rule add from "$wan_ip" lookup main priority 100 2>/dev/null || true
+            fi
+        fi
+        if [[ ! -f /run/bobarev-l2-ts-exit.active ]] && tailscale debug prefs 2>/dev/null | grep -qE '"0\.0\.0\.0/0"'; then
+            touch /run/bobarev-l2-ts-adv.active
+        fi
+        tailscale set --advertise-exit-node=false --exit-node="${L2_TS_EXIT_NODE}" --exit-node-allow-lan-access --accept-dns=false >/dev/null 2>&1 || true
+        touch /run/bobarev-l2-ts-exit.active
+        iptables -t nat -C POSTROUTING -s "$subnet" -o tailscale0 -j MASQUERADE 2>/dev/null || \
+            iptables -t nat -A POSTROUTING -s "$subnet" -o tailscale0 -j MASQUERADE
+        iptables -C FORWARD -i vxlan0 -o tailscale0 -j ACCEPT 2>/dev/null || \
+            iptables -I FORWARD 1 -i vxlan0 -o tailscale0 -j ACCEPT
+        iptables -C FORWARD -i tailscale0 -o vxlan0 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+            iptables -I FORWARD 1 -i tailscale0 -o vxlan0 -m state --state RELATED,ESTABLISHED -j ACCEPT
+        iptables -t mangle -C FORWARD -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1240 2>/dev/null || \
+            iptables -t mangle -A FORWARD -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1240
+    elif [[ "$out_if" == "usque0" ]] && ip link show dev usque0 >/dev/null 2>&1; then
+        if [[ -f /run/bobarev-l2-ts-exit.active ]]; then
+            if [[ -f /run/bobarev-l2-ts-adv.active ]]; then
+                tailscale set --exit-node= --advertise-exit-node --accept-dns=true >/dev/null 2>&1 || true
+                rm -f /run/bobarev-l2-ts-adv.active
+            else
+                tailscale set --exit-node= --accept-dns=true >/dev/null 2>&1 || true
+            fi
+            rm -f /run/bobarev-l2-ts-exit.active
+            iptables -t nat -D POSTROUTING -s "$subnet" -o tailscale0 -j MASQUERADE 2>/dev/null || true
+        fi
         ip -4 route replace default dev usque0 table 178
         ip -4 rule del iif vxlan0 lookup 178 priority 178 2>/dev/null || true
         ip -4 rule add iif vxlan0 lookup 178 priority 178
         iptables -t nat -C POSTROUTING -s "$subnet" -o usque0 -j MASQUERADE 2>/dev/null || \
             iptables -t nat -A POSTROUTING -s "$subnet" -o usque0 -j MASQUERADE
     else
+        if [[ -f /run/bobarev-l2-ts-exit.active ]]; then
+            if [[ -f /run/bobarev-l2-ts-adv.active ]]; then
+                tailscale set --exit-node= --advertise-exit-node --accept-dns=true >/dev/null 2>&1 || true
+                rm -f /run/bobarev-l2-ts-adv.active
+            else
+                tailscale set --exit-node= --accept-dns=true >/dev/null 2>&1 || true
+            fi
+            rm -f /run/bobarev-l2-ts-exit.active
+            iptables -t nat -D POSTROUTING -s "$subnet" -o tailscale0 -j MASQUERADE 2>/dev/null || true
+        fi
         ip -4 rule del iif vxlan0 lookup 178 priority 178 2>/dev/null || true
         ip -4 route flush table 178 2>/dev/null || true
         if [[ -n "$wan_if" ]]; then
@@ -15786,6 +15830,16 @@ EOF_AWG_PEER
 
 stop_l2() {
     pkill -f "dnsmasq.*bobarev-l2-dnsmasq.pid" 2>/dev/null || true
+    if [[ -f /run/bobarev-l2-ts-exit.active ]]; then
+        if [[ -f /run/bobarev-l2-ts-adv.active ]]; then
+            tailscale set --exit-node= --advertise-exit-node --accept-dns=true >/dev/null 2>&1 || true
+            rm -f /run/bobarev-l2-ts-adv.active
+        else
+            tailscale set --exit-node= --accept-dns=true >/dev/null 2>&1 || true
+        fi
+        rm -f /run/bobarev-l2-ts-exit.active
+        iptables -t nat -D POSTROUTING -s "${L2_SUBNET:-10.77.0.0/24}" -o tailscale0 -j MASQUERADE 2>/dev/null || true
+    fi
     ip -4 rule del iif vxlan0 lookup 178 priority 178 2>/dev/null || true
     ip -4 route flush table 178 2>/dev/null || true
     ip link del vxlan0 2>/dev/null || true
@@ -16797,6 +16851,7 @@ l2_vxlan_setup_vps() {
         old_mtu=$(grep -E '^L2_MTU=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         old_dns=$(grep -E '^L2_DNS=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         old_bw_down=$(grep -E '^L2_BW_DOWN=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_ts_exit_node=$(grep -E '^L2_TS_EXIT_NODE=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         local live_vxlan_ips=""
         live_vxlan_ips=$(ip -4 neigh show dev vxlan0 2>/dev/null | awk '{print $1 " (" $NF ")"}' | tr '\n' ' ' || true)
         [[ -n "$old_transport" ]] && echo -e "Текущий транспорт: ${C_YELLOW}${old_transport}${C_RESET}"
@@ -17056,6 +17111,7 @@ L2_DHCP_END="${dhcp_end}"
 L2_DNS="${dns_list}"
 L2_WAN_IF="${wan_if}"
 L2_OUT_IF="${out_if}"
+L2_TS_EXIT_NODE="${old_ts_exit_node:-}"
 L2_BW_DOWN="${bw_down}"
 L2_BW_UP="0"
 CONF_L2_VPS
@@ -17470,41 +17526,93 @@ l2_vxlan_toggle_exit() {
         echo -e "${C_YELLOW}Конфигурация /etc/bobarev-l2/config не найдена.${C_RESET}"
         return 1
     fi
-    local role="" cur_out="" wan_if=""
+    local role="" cur_out="" wan_if="" cur_tr="" cur_ts_node=""
     role=$(grep -E '^ROLE=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
     if [[ "$role" != "vps" ]]; then
-        echo -e "${C_YELLOW}Переключение выхода доступно только на выходном VPS (L2 Master).${C_RESET}"
+        echo -e "${C_YELLOW}Переключение выхода доступно только на выходном сервере (L2 Master).${C_RESET}"
         return 1
     fi
     cur_out=$(grep -E '^L2_OUT_IF=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    cur_tr=$(grep -E '^L2_TRANSPORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    cur_ts_node=$(grep -E '^L2_TS_EXIT_NODE=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
     wan_if=$(grep -E '^L2_WAN_IF=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
     [[ -n "$wan_if" ]] || wan_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
 
-    if ! ip link show dev usque0 >/dev/null 2>&1 && [[ ! -s /etc/usque/config.json ]]; then
-        echo -e "${C_YELLOW}Интерфейс usque0 (Cloudflare MASQUE) не найден на этом VPS.${C_RESET}"
+    local -a exit_opts=()
+    exit_opts+=("wan" "Прямой WAN IP сервера (${wan_if:-WAN})")
+    if ip link show dev usque0 >/dev/null 2>&1 || [[ -s /etc/usque/config.json ]]; then
+        exit_opts+=("usque0" "Cloudflare WARP / MASQUE (usque0)")
+    fi
+    if command -v tailscale >/dev/null 2>&1 && [[ "$cur_tr" != "tailscale" ]]; then
+        exit_opts+=("tailscale0" "Tailscale Exit Node (свои / Mullvad)")
+    fi
+
+    if (( ${#exit_opts[@]} <= 2 )); then
+        echo -e "${C_YELLOW}Доступен только прямой выход WAN (usque0 не установлен, а для Tailscale Exit Node нужен транспорт wg-wstunnel/wg/awg).${C_RESET}"
         return 1
     fi
 
+    local cur_label="${cur_out:-$wan_if}"
+    [[ "$cur_out" == "tailscale0" && -n "$cur_ts_node" ]] && cur_label="tailscale0 -> ${cur_ts_node}"
+
     local out_choice="wan"
-    smart_menu "Выход L2 Master (текущий: ${cur_out:-$wan_if})" "Выберите интерфейс выхода в интернет для клиентов vxlan0:" 14 "${WT_WIDTH:-85}" 2 out_choice \
-        "wan" "Прямой IP сервера (${wan_if:-WAN})" \
-        "usque0" "Cloudflare WARP / MASQUE L3 (usque0)" || return 0
+    smart_menu "Выход Master (сейчас: ${cur_label})" "Выберите выход в интернет для всего L2-каскада:" 16 "${WT_WIDTH:-85}" 3 out_choice "${exit_opts[@]}" || return 0
 
     local new_out="${wan_if:-eth0}"
-    [[ "$out_choice" == "usque0" ]] && new_out="usque0"
-    python3 - /etc/bobarev-l2/config "$new_out" <<'PY_OUT'
+    local new_ts_node=""
+    if [[ "$out_choice" == "usque0" ]]; then
+        new_out="usque0"
+    elif [[ "$out_choice" == "tailscale0" ]]; then
+        new_out="tailscale0"
+        local ts_filter=""
+        prompt_default "Фильтр страны для Mullvad (напр. Germany, Sweden) или Enter — все узлы:" "" ts_filter
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+        local raw_list=""
+        if [[ -n "$ts_filter" ]]; then
+            raw_list=$(tailscale exit-node list --filter="$ts_filter" 2>/dev/null || true)
+        else
+            raw_list=$(tailscale exit-node list 2>/dev/null || true)
+        fi
+        local -a ts_items=()
+        while IFS= read -r line; do
+            local t_ip="" t_host="" t_country="" t_city=""
+            read -r t_ip t_host t_country t_city _ <<< "$line"
+            [[ "$t_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+            local t_desc="${t_host}"
+            [[ -n "$t_country" && "$t_country" != "-" ]] && t_desc="${t_country} ${t_city} (${t_host})"
+            ts_items+=("$t_ip" "$t_desc")
+        done <<< "$raw_list"
+        if (( ${#ts_items[@]} > 0 )); then
+            ts_items+=("CUSTOM" "Ввести IP или имя узла вручную")
+            smart_menu "Выбор Tailscale Exit Node" "Выберите выходной узел (свой или Mullvad):" 20 "${WT_WIDTH:-85}" 8 new_ts_node "${ts_items[@]}" || return 0
+            if [[ "$new_ts_node" == "CUSTOM" ]]; then
+                new_ts_node=""
+                prompt_default "IP или hostname Tailscale Exit Node:" "${cur_ts_node}" new_ts_node
+                [[ "$MODULE_CANCELED" == true || -z "$new_ts_node" ]] && return 0
+            fi
+        else
+            prompt_default "Список пуст — введите IP или hostname Exit Node вручную:" "${cur_ts_node}" new_ts_node
+            [[ "$MODULE_CANCELED" == true || -z "$new_ts_node" ]] && return 0
+        fi
+    fi
+
+    python3 - /etc/bobarev-l2/config "$new_out" "$new_ts_node" <<'PY_OUT'
 import pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
-val = sys.argv[2]
+out_val, ts_val = sys.argv[2], sys.argv[3]
 txt = p.read_text(encoding="utf-8")
-if re.search(r'^L2_OUT_IF=', txt, re.M):
-    txt = re.sub(r'^L2_OUT_IF=.*$', f'L2_OUT_IF="{val}"', txt, flags=re.M)
-else:
-    txt += f'\nL2_OUT_IF="{val}"\n'
+for key, val in [("L2_OUT_IF", out_val), ("L2_TS_EXIT_NODE", ts_val)]:
+    if re.search(rf'^{key}=', txt, re.M):
+        txt = re.sub(rf'^{key}=.*$', f'{key}="{val}"', txt, flags=re.M)
+    else:
+        txt += f'\n{key}="{val}"\n'
 p.write_text(txt, encoding="utf-8")
 PY_OUT
     systemctl restart bobarev-l2-vps.service
-    echo -e "${C_GREEN}Выход L2 Master переключён на '${new_out}' и применён!${C_RESET}"
+    echo -e "${C_GREEN}Выход L2 Master переключён на '${new_out}'${new_ts_node:+ (${new_ts_node})} и применён!${C_RESET}"
+    local check_ip=""
+    check_ip=$(curl -4 -sS --max-time 6 https://ip.gs 2>/dev/null || true)
+    [[ -n "$check_ip" ]] && echo -e "Текущий внешний IP сервера: ${C_CYAN}${check_ip}${C_RESET}"
 }
 
 l2_vxlan_remove_peer() {
@@ -17706,7 +17814,7 @@ manage_l2_vxlan_bridge_menu() {
         if ! smart_menu "L2 VXLAN мост (Master <-> SBC)" "Мост LAN/SBC <-> Выходной сервер (TS / AWG / WG / WSS):" 21 "${WT_WIDTH:-85}" 10 l2_choice \
             1 "Выходной сервер (L2 Master)" \
             2 "Входной SBC (L2 Client br0)" \
-            3 "Выход Master (WAN <-> usque0)" \
+            3 "Выход Master (WAN/WARP/TS)" \
             4 "Удалить клиента с L2 Master" \
             5 "Статус, пинг, FDB и MTU" \
             6 "Остановить L2 / вернуть L3" \
@@ -17747,7 +17855,7 @@ manage_l2_vxlan_cascade_menu() {
         if ! smart_menu "Каскад: VLESS + L2 VXLAN" "Цепочка: Входной (VLESS) -> L2 -> Выходной (L2 Master):" 19 "${WT_WIDTH:-85}" 8 c_choice \
             1 "Выходной сервер (L2 Master)" \
             2 "Входной сервер (VLESS -> L2)" \
-            3 "Выход Master (WAN <-> usque0)" \
+            3 "Выход Master (WAN/WARP/TS)" \
             4 "Удалить клиента с L2 Master" \
             5 "Статус, пинг, FDB и MTU" \
             6 "Остановить L2 / отвязать Xray" \

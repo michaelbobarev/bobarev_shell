@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.50 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.51 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.50"
+SCRIPT_VERSION="3.22.51"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16107,9 +16107,26 @@ EOF_AWG_L2
     ip link set dev "$lan_if" down 2>/dev/null || true
     sleep 2
     ip link set dev "$lan_if" up
+
+    if [[ "${L2_SBC_XRAY:-0}" == "1" ]]; then
+        local sbc_xray_ip="${L2_SBC_XRAY_IP:-10.77.0.250}"
+        local gw_ip="${L2_GW_IP:-10.77.0.1}"
+        ip addr replace "${sbc_xray_ip}/24" dev br0
+        ip -4 route replace default via "$gw_ip" dev br0 table 177
+        ip -4 rule del from "$sbc_xray_ip" lookup 177 priority 177 2>/dev/null || true
+        ip -4 rule add from "$sbc_xray_ip" lookup 177 priority 177
+    else
+        ip -4 rule del priority 177 2>/dev/null || true
+        ip -4 route flush table 177 2>/dev/null || true
+        if [[ -n "${L2_SBC_XRAY_IP:-}" ]]; then
+            ip addr del "${L2_SBC_XRAY_IP}/24" dev br0 2>/dev/null || true
+        fi
+    fi
 }
 
 stop_l2() {
+    ip -4 rule del priority 177 2>/dev/null || true
+    ip -4 route flush table 177 2>/dev/null || true
     ip link del br0 2>/dev/null || true
     ip link del vxlan0 2>/dev/null || true
     ip link del wg-l2 2>/dev/null || true
@@ -17404,6 +17421,8 @@ L2_BW_DOWN="0"
 L2_BW_UP="${bw_up}"
 L2_CPU_PERF="1"
 L2_AUTO_FAILOVER="${auto_failover}"
+L2_SBC_XRAY="${old_sbc_xray:-0}"
+L2_SBC_XRAY_IP="${old_sbc_xray_ip:-10.77.0.250}"
 CONF_L2_SBC
     chmod 600 /etc/bobarev-l2/config
 
@@ -17656,6 +17675,109 @@ PY_OUT
     fi
 }
 
+l2_vxlan_toggle_sbc_xray() {
+    if [[ ! -r /etc/bobarev-l2/config ]]; then
+        echo -e "${C_YELLOW}Конфигурация /etc/bobarev-l2/config не найдена. Сначала настройте SBC (пункт 2).${C_RESET}"
+        return 1
+    fi
+    local role="" cur_en="0" cur_ip="10.77.0.250" gw_ip="10.77.0.1"
+    role=$(grep -E '^ROLE=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    if [[ "$role" != "sbc" ]]; then
+        echo -e "${C_YELLOW}Эта функция предназначена для входного SBC (L2 Client br0).${C_RESET}"
+        return 1
+    fi
+    local xray_cfg="/etc/xray/config.json"
+    [[ -r "$xray_cfg" ]] || xray_cfg="/usr/local/etc/xray/config.json"
+    if [[ ! -r "$xray_cfg" ]]; then
+        echo -e "${C_YELLOW}Конфиг Xray не найден (/etc/xray/config.json). Сначала установите Xray в разделе 2 -> 1.${C_RESET}"
+        return 1
+    fi
+    cur_en=$(grep -E '^L2_SBC_XRAY=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    cur_ip=$(grep -E '^L2_SBC_XRAY_IP=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    gw_ip=$(grep -E '^L2_GW_IP=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    [[ -n "$cur_ip" ]] || cur_ip="10.77.0.250"
+    [[ -n "$gw_ip" ]] || gw_ip="10.77.0.1"
+
+    local mode_choice="on"
+    smart_menu "Xray на SBC -> L2 br0 (сейчас: $([[ "$cur_en" == "1" ]] && echo "ВКЛ ${cur_ip}" || echo "ВЫКЛ"))"         "Заворачивать весь исходящий трафик локального Xray прямо в L2-мост br0 (${gw_ip}):" 14 "${WT_WIDTH:-85}" 2 mode_choice         "on" "Включить: Xray -> br0 (${cur_ip}) -> L2 Master"         "off" "Выключить: вернуть Xray на прямой WAN" || return 0
+
+    local new_en="0" new_ip="$cur_ip"
+    if [[ "$mode_choice" == "on" ]]; then
+        new_en="1"
+        prompt_default "Свободный L2-IP для br0 (вне DHCP-пула, напр. 10.77.0.250):" "$cur_ip" new_ip
+        [[ "$MODULE_CANCELED" == true || -z "$new_ip" ]] && return 0
+    fi
+
+    python3 - /etc/bobarev-l2/config "$new_en" "$new_ip" <<'PY_SBC_X'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+en_val, ip_val = sys.argv[2], sys.argv[3]
+txt = p.read_text(encoding="utf-8")
+for key, val in [("L2_SBC_XRAY", en_val), ("L2_SBC_XRAY_IP", ip_val)]:
+    if re.search(rf'^{key}=', txt, re.M):
+        txt = re.sub(rf'^{key}=.*$', f'{key}="{val}"', txt, flags=re.M)
+    else:
+        txt += f'\n{key}="{val}"\n'
+p.write_text(txt, encoding="utf-8")
+PY_SBC_X
+
+    l2_vxlan_write_runtime_sbc
+    if [[ "$new_en" == "1" ]]; then
+        if ip link show dev br0 >/dev/null 2>&1; then
+            ip addr replace "${new_ip}/24" dev br0
+            ip -4 route replace default via "$gw_ip" dev br0 table 177
+            ip -4 rule del from "$new_ip" lookup 177 priority 177 2>/dev/null || true
+            ip -4 rule add from "$new_ip" lookup 177 priority 177
+        fi
+        [[ -f "${xray_cfg}.bak" ]] || cp -a "$xray_cfg" "${xray_cfg}.bak"
+        python3 - "$xray_cfg" "$new_ip" <<'PY_XR_ON'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+bind_ip = sys.argv[2]
+c = json.loads(p.read_text(encoding="utf-8"))
+for ob in c.get("outbounds", []):
+    if ob.get("protocol") == "freedom":
+        ob["sendThrough"] = bind_ip
+        if isinstance(ob.get("settings"), dict) and "domainStrategy" in ob["settings"]:
+            del ob["settings"]["domainStrategy"]
+        ob.setdefault("streamSettings", {}).setdefault("sockopt", {})["domainStrategy"] = "UseIPv4"
+c["dns"] = {"servers": ["1.1.1.1", "8.8.8.8"], "queryStrategy": "UseIPv4"}
+p.write_text(json.dumps(c, indent=2, ensure_ascii=False) + "
+", encoding="utf-8")
+PY_XR_ON
+    else
+        ip -4 rule del priority 177 2>/dev/null || true
+        ip -4 route flush table 177 2>/dev/null || true
+        ip addr del "${cur_ip}/24" dev br0 2>/dev/null || true
+        python3 - "$xray_cfg" <<'PY_XR_OFF'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+c = json.loads(p.read_text(encoding="utf-8"))
+for ob in c.get("outbounds", []):
+    if ob.get("protocol") == "freedom" and "sendThrough" in ob:
+        del ob["sendThrough"]
+p.write_text(json.dumps(c, indent=2, ensure_ascii=False) + "
+", encoding="utf-8")
+PY_XR_OFF
+    fi
+
+    if command -v xray >/dev/null 2>&1; then
+        xray run -test -c "$xray_cfg" >/dev/null
+    fi
+    local xray_unit=""
+    xray_unit=$(systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk '/xray/{print $1; exit}')
+    [[ -n "$xray_unit" ]] && systemctl restart "$xray_unit"
+
+    if [[ "$new_en" == "1" ]]; then
+        echo -e "${C_GREEN}Локальный Xray переключён на L2 br0 (${new_ip} -> ${gw_ip})!${C_RESET}"
+        local check_ip=""
+        check_ip=$(curl -4 --interface "$new_ip" -sS --max-time 6 https://ip.gs 2>/dev/null || true)
+        [[ -n "$check_ip" ]] && echo -e "Выходной IP через L2-мост: ${C_CYAN}${check_ip}${C_RESET}"
+    else
+        echo -e "${C_GREEN}Локальный Xray возвращён на прямой WAN.${C_RESET}"
+    fi
+}
+
 l2_vxlan_remove_peer() {
     if [[ ! -r /etc/bobarev-l2/config ]]; then
         echo -e "${C_YELLOW}Конфигурация /etc/bobarev-l2/config не найдена.${C_RESET}"
@@ -17852,7 +17974,7 @@ PY_TOK
 manage_l2_vxlan_bridge_menu() {
     local l2_choice=""
     while true; do
-        if ! smart_menu "L2 VXLAN мост (Master <-> SBC)" "Мост LAN/SBC <-> Выходной сервер (TS / AWG / WG / WSS):" 21 "${WT_WIDTH:-85}" 10 l2_choice \
+        if ! smart_menu "L2 VXLAN мост (Master <-> SBC)" "Мост LAN/SBC <-> Выходной сервер (TS / AWG / WG / WSS):" 22 "${WT_WIDTH:-85}" 11 l2_choice \
             1 "Выходной сервер (L2 Master)" \
             2 "Входной SBC (L2 Client br0)" \
             3 "Выход Master (WAN/WARP/TS)" \
@@ -17862,6 +17984,7 @@ manage_l2_vxlan_bridge_menu() {
             7 "Ключи и токены L2" \
             8 "Тюнинг L2 (BBR, CAKE, IRQ)" \
             9 "Adblock DNS на 10.77.0.1" \
+            10 "Xray на SBC -> L2 br0" \
             0 "Назад"; then
             return 0
         fi
@@ -17886,6 +18009,7 @@ manage_l2_vxlan_bridge_menu() {
                 pause_enter
                 ;;
             9) l2_vxlan_setup_adblock_dns_vps || true; pause_enter ;;
+            10) l2_vxlan_toggle_sbc_xray || true; pause_enter ;;
         esac
     done
 }
@@ -17893,7 +18017,7 @@ manage_l2_vxlan_bridge_menu() {
 manage_l2_vxlan_cascade_menu() {
     local c_choice=""
     while true; do
-        if ! smart_menu "Каскад: VLESS + L2 VXLAN" "Цепочка: Входной (VLESS) -> L2 -> Выходной (L2 Master):" 19 "${WT_WIDTH:-85}" 8 c_choice \
+        if ! smart_menu "Каскад: VLESS + L2 VXLAN" "Цепочка: Входной (VLESS) -> L2 -> Выходной (L2 Master):" 20 "${WT_WIDTH:-85}" 9 c_choice \
             1 "Выходной сервер (L2 Master)" \
             2 "Входной сервер (VLESS -> L2)" \
             3 "Выход Master (WAN/WARP/TS)" \
@@ -17901,6 +18025,7 @@ manage_l2_vxlan_cascade_menu() {
             5 "Статус, пинг, FDB и MTU" \
             6 "Остановить L2 / отвязать Xray" \
             7 "Ключи и токены L2" \
+            8 "Xray на SBC -> L2 br0" \
             0 "Назад"; then
             return 0
         fi
@@ -17913,6 +18038,7 @@ manage_l2_vxlan_cascade_menu() {
             5) l2_vxlan_status_diag || true; pause_enter ;;
             6) l2_vxlan_switch_to_l3 || true; pause_enter ;;
             7) l2_vxlan_manage_keys || true ;;
+            8) l2_vxlan_toggle_sbc_xray || true; pause_enter ;;
         esac
     done
 }

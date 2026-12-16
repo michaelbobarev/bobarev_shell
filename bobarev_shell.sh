@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.47 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.48 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.47"
+SCRIPT_VERSION="3.22.48"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -17608,7 +17608,9 @@ for key, val in [("L2_OUT_IF", out_val), ("L2_TS_EXIT_NODE", ts_val)]:
         txt += f'\n{key}="{val}"\n'
 p.write_text(txt, encoding="utf-8")
 PY_OUT
+    l2_vxlan_write_runtime_vps
     systemctl restart bobarev-l2-vps.service
+    [[ "$new_out" == "tailscale0" ]] && sleep 1
     echo -e "${C_GREEN}Выход L2 Master переключён на '${new_out}'${new_ts_node:+ (${new_ts_node})} и применён!${C_RESET}"
     local check_ip=""
     check_ip=$(curl -4 -sS --max-time 6 https://ip.gs 2>/dev/null || true)

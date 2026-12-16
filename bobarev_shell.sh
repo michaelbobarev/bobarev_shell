@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.48 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.49 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.48"
+SCRIPT_VERSION="3.22.49"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15744,6 +15744,21 @@ EOF_AWG_PEER
         fi
         tailscale set --advertise-exit-node=false --exit-node="${L2_TS_EXIT_NODE}" --exit-node-allow-lan-access --accept-dns=false >/dev/null 2>&1 || true
         touch /run/bobarev-l2-ts-exit.active
+        local ts_self_ip=""
+        ts_self_ip=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+        if [[ -n "$ts_self_ip" ]]; then
+            ip -4 rule del from "$ts_self_ip" lookup 52 priority 5195 2>/dev/null || true
+            ip -4 rule add from "$ts_self_ip" lookup 52 priority 5195 2>/dev/null || true
+        fi
+        ip -4 rule del to 100.64.0.0/10 lookup 52 priority 5200 2>/dev/null || true
+        ip -4 rule add to 100.64.0.0/10 lookup 52 priority 5200 2>/dev/null || true
+        ip -4 rule del iif lo lookup main priority 5205 2>/dev/null || true
+        ip -4 rule add iif lo lookup main priority 5205 2>/dev/null || true
+        ip -6 rule del to fd7a:115c:a1e0::/48 lookup 52 priority 5200 2>/dev/null || true
+        ip -6 rule add to fd7a:115c:a1e0::/48 lookup 52 priority 5200 2>/dev/null || true
+        ip -6 rule del iif lo lookup main priority 5205 2>/dev/null || true
+        ip -6 rule add iif lo lookup main priority 5205 2>/dev/null || true
+        ip -4 route flush cache 2>/dev/null || true
         iptables -t nat -C POSTROUTING -s "$subnet" -o tailscale0 -j MASQUERADE 2>/dev/null || \
             iptables -t nat -A POSTROUTING -s "$subnet" -o tailscale0 -j MASQUERADE
         iptables -C FORWARD -i vxlan0 -o tailscale0 -j ACCEPT 2>/dev/null || \
@@ -15761,6 +15776,12 @@ EOF_AWG_PEER
                 tailscale set --exit-node= --accept-dns=true >/dev/null 2>&1 || true
             fi
             rm -f /run/bobarev-l2-ts-exit.active
+            ip -4 rule del priority 5195 2>/dev/null || true
+            ip -4 rule del priority 5200 2>/dev/null || true
+            ip -4 rule del priority 5205 2>/dev/null || true
+            ip -6 rule del priority 5200 2>/dev/null || true
+            ip -6 rule del priority 5205 2>/dev/null || true
+            ip -4 route flush cache 2>/dev/null || true
             iptables -t nat -D POSTROUTING -s "$subnet" -o tailscale0 -j MASQUERADE 2>/dev/null || true
         fi
         ip -4 route replace default dev usque0 table 178
@@ -15777,6 +15798,12 @@ EOF_AWG_PEER
                 tailscale set --exit-node= --accept-dns=true >/dev/null 2>&1 || true
             fi
             rm -f /run/bobarev-l2-ts-exit.active
+            ip -4 rule del priority 5195 2>/dev/null || true
+            ip -4 rule del priority 5200 2>/dev/null || true
+            ip -4 rule del priority 5205 2>/dev/null || true
+            ip -6 rule del priority 5200 2>/dev/null || true
+            ip -6 rule del priority 5205 2>/dev/null || true
+            ip -4 route flush cache 2>/dev/null || true
             iptables -t nat -D POSTROUTING -s "$subnet" -o tailscale0 -j MASQUERADE 2>/dev/null || true
         fi
         ip -4 rule del iif vxlan0 lookup 178 priority 178 2>/dev/null || true
@@ -15838,6 +15865,12 @@ stop_l2() {
             tailscale set --exit-node= --accept-dns=true >/dev/null 2>&1 || true
         fi
         rm -f /run/bobarev-l2-ts-exit.active
+        ip -4 rule del priority 5195 2>/dev/null || true
+        ip -4 rule del priority 5200 2>/dev/null || true
+        ip -4 rule del priority 5205 2>/dev/null || true
+        ip -6 rule del priority 5200 2>/dev/null || true
+        ip -6 rule del priority 5205 2>/dev/null || true
+        ip -4 route flush cache 2>/dev/null || true
         iptables -t nat -D POSTROUTING -s "${L2_SUBNET:-10.77.0.0/24}" -o tailscale0 -j MASQUERADE 2>/dev/null || true
     fi
     ip -4 rule del iif vxlan0 lookup 178 priority 178 2>/dev/null || true
@@ -17613,8 +17646,14 @@ PY_OUT
     [[ "$new_out" == "tailscale0" ]] && sleep 1
     echo -e "${C_GREEN}Выход L2 Master переключён на '${new_out}'${new_ts_node:+ (${new_ts_node})} и применён!${C_RESET}"
     local check_ip=""
-    check_ip=$(curl -4 -sS --max-time 6 https://ip.gs 2>/dev/null || true)
-    [[ -n "$check_ip" ]] && echo -e "Текущий внешний IP сервера: ${C_CYAN}${check_ip}${C_RESET}"
+    if [[ "$new_out" == "tailscale0" ]]; then
+        check_ip=$(curl -4 --interface tailscale0 -sS --max-time 6 https://ip.gs 2>/dev/null || true)
+        [[ -n "$check_ip" ]] && echo -e "Выходной IP L2-каскада (tailscale0): ${C_CYAN}${check_ip}${C_RESET}"
+        echo -e "${C_DIM}Сам сервер продолжает выходить в сеть через свой WAN, чтобы не терять связь.${C_RESET}"
+    else
+        check_ip=$(curl -4 -sS --max-time 6 https://ip.gs 2>/dev/null || true)
+        [[ -n "$check_ip" ]] && echo -e "Текущий внешний IP сервера: ${C_CYAN}${check_ip}${C_RESET}"
+    fi
 }
 
 l2_vxlan_remove_peer() {

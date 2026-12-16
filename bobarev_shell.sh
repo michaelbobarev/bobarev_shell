@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.49 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.50 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.49"
+SCRIPT_VERSION="3.22.50"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -17649,7 +17649,7 @@ PY_OUT
     if [[ "$new_out" == "tailscale0" ]]; then
         check_ip=$(curl -4 --interface tailscale0 -sS --max-time 6 https://ip.gs 2>/dev/null || true)
         [[ -n "$check_ip" ]] && echo -e "Выходной IP L2-каскада (tailscale0): ${C_CYAN}${check_ip}${C_RESET}"
-        echo -e "${C_DIM}Сам сервер продолжает выходить в сеть через свой WAN, чтобы не терять связь.${C_RESET}"
+        echo -e "${C_YELLOW}Сам сервер продолжает выходить в сеть через свой WAN, чтобы не терять связь.${C_RESET}"
     else
         check_ip=$(curl -4 -sS --max-time 6 https://ip.gs 2>/dev/null || true)
         [[ -n "$check_ip" ]] && echo -e "Текущий внешний IP сервера: ${C_CYAN}${check_ip}${C_RESET}"

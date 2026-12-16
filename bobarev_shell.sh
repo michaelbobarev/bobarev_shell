@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.55 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.56 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.55"
+SCRIPT_VERSION="3.22.56"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -17745,7 +17745,7 @@ for ob in c.get("outbounds", []):
         so = ss.setdefault("sockopt", {})
         so.pop("interface", None)
         so["domainStrategy"] = "UseIPv4"
-c["dns"] = {"servers": ["localhost", gw_ip], "queryStrategy": "UseIPv4"}
+c["dns"] = {"servers": [gw_ip], "queryStrategy": "UseIPv4"}
 p.write_text(json.dumps(c, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 PY_XR_ON
     else

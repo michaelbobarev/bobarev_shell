@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.57 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.58 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.57"
+SCRIPT_VERSION="3.22.58"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16434,20 +16434,47 @@ import json, sys
 cfg_path, bind_ip = sys.argv[1], sys.argv[2]
 with open(cfg_path, "r", encoding="utf-8") as f:
     data = json.load(f)
-changed = False
-for ob in data.get("outbounds", []):
-    if ob.get("protocol") == "freedom":
-        if bind_ip:
-            if ob.get("sendThrough") != bind_ip:
-                ob["sendThrough"] = bind_ip
-                changed = True
-        else:
-            if "sendThrough" in ob:
-                del ob["sendThrough"]
-                changed = True
-if changed:
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+if bind_ip:
+    for ob in data.get("outbounds", []):
+        if ob.get("protocol") == "freedom":
+            ob["sendThrough"] = bind_ip
+            if isinstance(ob.get("settings"), dict) and "domainStrategy" in ob["settings"]:
+                del ob["settings"]["domainStrategy"]
+            ss = ob.setdefault("streamSettings", {})
+            ss.pop("finalmask", None)
+            so = ss.setdefault("sockopt", {})
+            so.pop("interface", None)
+            so["domainStrategy"] = "UseIPv4"
+    data["dns"] = {
+        "tag": "dns-out",
+        "servers": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
+        "queryStrategy": "UseIPv4",
+    }
+    rules = data.setdefault("routing", {}).setdefault("rules", [])
+    matched_dns_rule = False
+    for r in rules:
+        if r.get("outboundTag") == "direct" and isinstance(r.get("inboundTag"), list):
+            if "dns-out" not in r["inboundTag"]:
+                r["inboundTag"].append("dns-out")
+            matched_dns_rule = True
+            break
+    if not matched_dns_rule:
+        rules.insert(0, {"type": "field", "inboundTag": ["dns-out"], "outboundTag": "direct"})
+else:
+    for ob in data.get("outbounds", []):
+        if ob.get("protocol") == "freedom" and "sendThrough" in ob:
+            del ob["sendThrough"]
+    if isinstance(data.get("dns"), dict) and data["dns"].get("tag") == "dns-out":
+        del data["dns"]
+    rules = data.get("routing", {}).get("rules", [])
+    for r in list(rules):
+        if isinstance(r.get("inboundTag"), list) and "dns-out" in r["inboundTag"]:
+            r["inboundTag"] = [t for t in r["inboundTag"] if t != "dns-out"]
+            if not r["inboundTag"]:
+                rules.remove(r)
+with open(cfg_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2, ensure_ascii=False)
+    f.write("\n")
 PY_XRAY_L2
     if systemctl is-active --quiet bobarev-xray.service 2>/dev/null || systemctl is-enabled --quiet bobarev-xray.service 2>/dev/null; then
         systemctl restart bobarev-xray.service 2>/dev/null || true

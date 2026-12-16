@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.51 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.53 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.51"
+SCRIPT_VERSION="3.22.53"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -17730,10 +17730,10 @@ PY_SBC_X
             ip -4 rule add from "$new_ip" lookup 177 priority 177
         fi
         [[ -f "${xray_cfg}.bak" ]] || cp -a "$xray_cfg" "${xray_cfg}.bak"
-        python3 - "$xray_cfg" "$new_ip" <<'PY_XR_ON'
+        python3 - "$xray_cfg" "$new_ip" "$gw_ip" <<'PY_XR_ON'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
-bind_ip = sys.argv[2]
+bind_ip, gw_ip = sys.argv[2], sys.argv[3]
 c = json.loads(p.read_text(encoding="utf-8"))
 for ob in c.get("outbounds", []):
     if ob.get("protocol") == "freedom":
@@ -17741,9 +17741,8 @@ for ob in c.get("outbounds", []):
         if isinstance(ob.get("settings"), dict) and "domainStrategy" in ob["settings"]:
             del ob["settings"]["domainStrategy"]
         ob.setdefault("streamSettings", {}).setdefault("sockopt", {})["domainStrategy"] = "UseIPv4"
-c["dns"] = {"servers": ["1.1.1.1", "8.8.8.8"], "queryStrategy": "UseIPv4"}
-p.write_text(json.dumps(c, indent=2, ensure_ascii=False) + "
-", encoding="utf-8")
+c["dns"] = {"servers": [gw_ip], "queryStrategy": "UseIPv4"}
+p.write_text(json.dumps(c, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 PY_XR_ON
     else
         ip -4 rule del priority 177 2>/dev/null || true

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Bobarev Shell v3.22.59 — комбайн для VPS и SBC-шлюзов: безопасность,
+# Bobarev Shell v3.22.60 — комбайн для VPS и SBC-шлюзов: безопасность,
 # Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
 # Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
 # Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.59"
+SCRIPT_VERSION="3.22.60"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16537,17 +16537,65 @@ l2_vxlan_prepare_clean_slate() {
     ip -4 route flush table 177 2>/dev/null || true
 }
 
+l2_vxlan_cfg_set() {
+    local key="$1" val="$2" cfg="/etc/bobarev-l2/config"
+    [[ -f "$cfg" ]] || { mkdir -p /etc/bobarev-l2; touch "$cfg"; }
+    python3 - "$cfg" "$key" "$val" <<'PY_CFG_SET'
+import pathlib, re, sys
+p, k, v = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+txt = p.read_text(encoding="utf-8") if p.exists() else ""
+line = f'{k}="{v}"'
+if re.search(rf'^{re.escape(k)}=', txt, re.M):
+    txt = re.sub(rf'^{re.escape(k)}=.*$', line, txt, flags=re.M)
+else:
+    if txt and not txt.endswith("\n"):
+        txt += "\n"
+    txt += line + "\n"
+p.write_text(txt, encoding="utf-8")
+PY_CFG_SET
+}
+
 l2_vxlan_setup_wstunnel_service() {
     local role="$1" wg_port="$2" ws_port="$3" ws_token="$4" ws_remote_host="${5:-}"
+    local ws_proto="" ws_enable_wt="" ws_tls_cert="" ws_tls_key="" ws_mtls_ca="" ws_sni=""
+    if [[ -r /etc/bobarev-l2/config ]]; then
+        ws_proto=$(grep -E '^WS_PROTO=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        ws_enable_wt=$(grep -E '^WS_ENABLE_WT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        ws_tls_cert=$(grep -E '^WS_TLS_CERT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        ws_tls_key=$(grep -E '^WS_TLS_KEY=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        ws_mtls_ca=$(grep -E '^WS_MTLS_CA=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        ws_sni=$(grep -E '^WS_SNI=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    fi
+    [[ -z "$ws_proto" ]] && ws_proto="wss"
+
+    local tls_args=""
+    if [[ -n "$ws_tls_cert" && -n "$ws_tls_key" && -s "$ws_tls_cert" && -s "$ws_tls_key" ]]; then
+        tls_args+=" --tls-certificate ${ws_tls_cert} --tls-private-key ${ws_tls_key}"
+    fi
+
     local exec_cmd=""
     if [[ "$role" == "vps" ]]; then
-        exec_cmd="/usr/local/bin/wstunnel server --restrict-to 127.0.0.1:${wg_port} --restrict-http-upgrade-path-prefix ${ws_token} wss://0.0.0.0:${ws_port}"
+        local srv_scheme="wss"
+        local wt_arg=""
+        if [[ "$ws_enable_wt" == "1" || "$ws_proto" == "wts" ]]; then
+            wt_arg=" --enable-webtransport"
+            if command -v ufw >/dev/null 2>&1; then
+                ufw allow "${ws_port}/udp" comment 'Bobarev wstunnel WebTransport' >/dev/null 2>&1 || true
+            fi
+        fi
+        local mtls_arg=""
+        if [[ -n "$ws_mtls_ca" && -s "$ws_mtls_ca" ]]; then
+            mtls_arg=" --tls-client-ca-certs ${ws_mtls_ca}"
+        fi
+        exec_cmd="/usr/local/bin/wstunnel server${wt_arg}${tls_args}${mtls_arg} --restrict-to 127.0.0.1:${wg_port} --restrict-http-upgrade-path-prefix ${ws_token} ${srv_scheme}://0.0.0.0:${ws_port}"
     else
-        exec_cmd="/usr/local/bin/wstunnel client --http-upgrade-path-prefix ${ws_token} -L udp://${wg_port}:127.0.0.1:${wg_port}?timeout_sec=0 wss://${ws_remote_host}:${ws_port}"
+        local sni_arg=""
+        [[ -n "$ws_sni" ]] && sni_arg=" --tls-sni-override ${ws_sni}"
+        exec_cmd="/usr/local/bin/wstunnel client${tls_args}${sni_arg} --http-upgrade-path-prefix ${ws_token} -L udp://${wg_port}:127.0.0.1:${wg_port}?timeout_sec=0 ${ws_proto}://${ws_remote_host}:${ws_port}"
     fi
     cat > /etc/systemd/system/bobarev-wstunnel.service <<UNIT_WS
 [Unit]
-Description=Bobarev wstunnel TCP/WSS transport for L2 (${role})
+Description=Bobarev wstunnel (${ws_proto^^}) transport for L2 (${role})
 After=network-online.target
 Wants=network-online.target
 
@@ -16564,6 +16612,213 @@ UNIT_WS
     systemctl unmask bobarev-wstunnel.service 2>/dev/null || true
     systemctl enable bobarev-wstunnel.service
     systemctl restart bobarev-wstunnel.service
+}
+
+l2_vxlan_wstunnel_settings_menu() {
+    if [[ ! -r /etc/bobarev-l2/config ]]; then
+        echo -e "${C_YELLOW}Конфигурация /etc/bobarev-l2/config не найдена. Сначала настройте L2 с wg-wstunnel.${C_RESET}"
+        return 0
+    fi
+    local _role="" _wgp="" _wsp="" _wst="" _wsr=""
+    _role=$(grep -E '^ROLE=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    _wgp=$(grep -E '^WG_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    _wsp=$(grep -E '^WS_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    _wst=$(grep -E '^WS_TOKEN=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    _wsr=$(grep -E '^WS_REMOTE_HOST=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    [[ -z "$_role" ]] && _role="vps"
+    [[ -z "$_wgp" ]] && _wgp="51822"
+    [[ -z "$_wsp" ]] && _wsp="8443"
+
+    local ws_choice=""
+    while true; do
+        local cur_proto="" cur_wt="" cur_cert="" cur_key="" cur_ca="" cur_sni=""
+        cur_proto=$(grep -E '^WS_PROTO=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        cur_wt=$(grep -E '^WS_ENABLE_WT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        cur_cert=$(grep -E '^WS_TLS_CERT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        cur_key=$(grep -E '^WS_TLS_KEY=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        cur_ca=$(grep -E '^WS_MTLS_CA=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        cur_sni=$(grep -E '^WS_SNI=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        [[ -z "$cur_proto" ]] && cur_proto="wss"
+
+        if ! smart_menu "wstunnel: TLS / mTLS / wts" "Роль: ${_role} | Порт: ${_wsp} | Протокол: ${cur_proto} | WT: ${cur_wt:-0}" 20 "${WT_WIDTH:-85}" 7 ws_choice             1 "Протокол: wss / wts / https"             2 "Подключить свой TLS-сертификат"             3 "Выпустить Let's Encrypt (80/tcp)"             4 "Настроить mTLS (CA + клиентские)"             5 "Показать флаги и статус сервиса"             6 "Сбросить к базовому wss://"             0 "Назад"; then
+            return 0
+        fi
+        case "$ws_choice" in
+            0) return 0 ;;
+            1)
+                if [[ "$_role" == "vps" ]]; then
+                    local wt_sel=""
+                    if smart_menu "WebTransport на L2 Master" "Включить HTTP/3 QUIC (UDP ${_wsp}) параллельно с wss://?" 14 "${WT_WIDTH:-85}" 2 wt_sel                         "1" "Включить wts:// + wss:// (TCP+UDP ${_wsp})"                         "0" "Только wss:// (TCP ${_wsp})"; then
+                        l2_vxlan_cfg_set "WS_ENABLE_WT" "$wt_sel"
+                        l2_vxlan_setup_wstunnel_service "$_role" "$_wgp" "$_wsp" "$_wst" "$_wsr"
+                        echo -e "${C_GREEN}bobarev-wstunnel.service перезапущен (WS_ENABLE_WT=${wt_sel}).${C_RESET}"
+                    fi
+                else
+                    local p_sel=""
+                    if smart_menu "Протокол клиента wstunnel" "Выберите транспорт к ${_wsr:-Master}:${_wsp}:" 16 "${WT_WIDTH:-85}" 3 p_sel                         "wss" "wss:// WebSocket (TCP, по умолчанию)"                         "wts" "wts:// WebTransport (HTTP/3 QUIC UDP)"                         "https" "https:// HTTP/2 (резерв, если режут WS)"; then
+                        l2_vxlan_cfg_set "WS_PROTO" "$p_sel"
+                        local new_sni=""
+                        prompt_default "SNI override (Enter — без переопределения):" "$cur_sni" new_sni
+                        if [[ "$MODULE_CANCELED" != true ]]; then
+                            l2_vxlan_cfg_set "WS_SNI" "$new_sni"
+                        fi
+                        l2_vxlan_setup_wstunnel_service "$_role" "$_wgp" "$_wsp" "$_wst" "$_wsr"
+                        echo -e "${C_GREEN}bobarev-wstunnel.service перезапущен (${p_sel}://).${C_RESET}"
+                    fi
+                fi
+                pause_enter
+                ;;
+            2)
+                local def_cert="$cur_cert" def_key="$cur_key"
+                if [[ -z "$def_cert" && -d /etc/letsencrypt/live ]]; then
+                    local found_le=""
+                    found_le=$(find /etc/letsencrypt/live -mindepth 2 -maxdepth 2 -name fullchain.pem 2>/dev/null | head -n1 || true)
+                    if [[ -n "$found_le" ]]; then
+                        def_cert="$found_le"
+                        def_key="${found_le%fullchain.pem}privkey.pem"
+                        echo -e "${C_GREEN}Найден сертификат Let's Encrypt: ${found_le}${C_RESET}"
+                    fi
+                fi
+                local in_cert="" in_key=""
+                prompt_default "Путь к сертификату (fullchain.pem / client.cert.pem):" "$def_cert" in_cert
+                [[ "$MODULE_CANCELED" == true || -z "$in_cert" ]] && { pause_enter; continue; }
+                prompt_default "Путь к приватному ключу (privkey.pem / client.key.pem):" "$def_key" in_key
+                [[ "$MODULE_CANCELED" == true || -z "$in_key" ]] && { pause_enter; continue; }
+                if [[ ! -s "$in_cert" || ! -s "$in_key" ]]; then
+                    echo -e "${C_RED}Файлы не найдены или пусты. Проверьте пути.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                l2_vxlan_cfg_set "WS_TLS_CERT" "$in_cert"
+                l2_vxlan_cfg_set "WS_TLS_KEY" "$in_key"
+                l2_vxlan_setup_wstunnel_service "$_role" "$_wgp" "$_wsp" "$_wst" "$_wsr"
+                echo -e "${C_GREEN}TLS-сертификат подключён (автоперезагрузка поддерживается wstunnel).${C_RESET}"
+                pause_enter
+                ;;
+            3)
+                local le_dom="" le_mail=""
+                prompt_default "Домен для Let's Encrypt (A-запись на этот сервер):" "" le_dom
+                [[ "$MODULE_CANCELED" == true || -z "$le_dom" ]] && { pause_enter; continue; }
+                prompt_default "Email для Let's Encrypt (уведомления):" "" le_mail
+                [[ "$MODULE_CANCELED" == true || -z "$le_mail" ]] && { pause_enter; continue; }
+                if ss -tlnH '( sport = :80 )' 2>/dev/null | grep -q .; then
+                    echo -e "${C_YELLOW}Порт 80/tcp сейчас занят — certbot standalone может не пройти проверку.${C_RESET}"
+                fi
+                if ! command -v certbot >/dev/null 2>&1; then
+                    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq certbot >/dev/null
+                fi
+                if command -v ufw >/dev/null 2>&1; then
+                    ufw allow 80/tcp comment 'ACME certbot HTTP-01' >/dev/null 2>&1 || true
+                fi
+                if certbot certonly --standalone -d "$le_dom" --non-interactive --agree-tos -m "$le_mail"; then
+                    local le_c="/etc/letsencrypt/live/${le_dom}/fullchain.pem"
+                    local le_k="/etc/letsencrypt/live/${le_dom}/privkey.pem"
+                    l2_vxlan_cfg_set "WS_TLS_CERT" "$le_c"
+                    l2_vxlan_cfg_set "WS_TLS_KEY" "$le_k"
+                    l2_vxlan_setup_wstunnel_service "$_role" "$_wgp" "$_wsp" "$_wst" "$_wsr"
+                    echo -e "${C_GREEN}Let's Encrypt выпущен и подключён: ${le_c}${C_RESET}"
+                else
+                    echo -e "${C_RED}Не удалось выпустить сертификат Let's Encrypt.${C_RESET}"
+                fi
+                pause_enter
+                ;;
+            4)
+                if [[ "$_role" != "vps" ]]; then
+                    echo -e "${C_CYAN}Для клиента укажите путь к клиентскому сертификату и ключу, выпущенным на L2 Master (пункт 2).${C_RESET}"
+                    echo -e "${C_CYAN}Файлы копируются в /etc/bobarev-l2/mtls/ на клиенте и указываются в WS_TLS_CERT / WS_TLS_KEY.${C_RESET}"
+                    pause_enter
+                    continue
+                fi
+                local mtls_sub=""
+                if ! smart_menu "mTLS на L2 Master" "Каталог: /etc/bobarev-l2/mtls" 16 "${WT_WIDTH:-85}" 3 mtls_sub                     "1" "Создать CA + серверный cert и включить mTLS"                     "2" "Выпустить клиентский cert (для узла)"                     "3" "Отключить проверку mTLS на сервере"; then
+                    continue
+                fi
+                mkdir -p /etc/bobarev-l2/mtls
+                chmod 700 /etc/bobarev-l2/mtls
+                if [[ "$mtls_sub" == "1" ]]; then
+                    if ! command -v openssl >/dev/null 2>&1; then
+                        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssl >/dev/null
+                    fi
+                    if [[ ! -s /etc/bobarev-l2/mtls/ca.key.pem ]]; then
+                        openssl genrsa -out /etc/bobarev-l2/mtls/ca.key.pem 4096 2>/dev/null
+                        chmod 600 /etc/bobarev-l2/mtls/ca.key.pem
+                        openssl req -x509 -new -nodes -key /etc/bobarev-l2/mtls/ca.key.pem -sha256 -days 3650                             -subj "/CN=bobarev-l2-ca" -out /etc/bobarev-l2/mtls/ca.cert.pem 2>/dev/null
+                    fi
+                    if [[ -z "$cur_cert" || ! -s "$cur_cert" ]]; then
+                        local srv_cn="l2-master"
+                        prompt_default "CN/домен для серверного сертификата:" "$srv_cn" srv_cn
+                        [[ "$MODULE_CANCELED" == true ]] && continue
+                        openssl genrsa -out /etc/bobarev-l2/mtls/server.key.pem 2048 2>/dev/null
+                        chmod 600 /etc/bobarev-l2/mtls/server.key.pem
+                        openssl req -new -key /etc/bobarev-l2/mtls/server.key.pem -subj "/CN=${srv_cn}"                             -out /etc/bobarev-l2/mtls/server.csr 2>/dev/null
+                        openssl x509 -req -in /etc/bobarev-l2/mtls/server.csr                             -CA /etc/bobarev-l2/mtls/ca.cert.pem -CAkey /etc/bobarev-l2/mtls/ca.key.pem -CAcreateserial                             -out /etc/bobarev-l2/mtls/server.cert.pem -days 1825 -sha256 2>/dev/null
+                        rm -f /etc/bobarev-l2/mtls/server.csr
+                        l2_vxlan_cfg_set "WS_TLS_CERT" "/etc/bobarev-l2/mtls/server.cert.pem"
+                        l2_vxlan_cfg_set "WS_TLS_KEY" "/etc/bobarev-l2/mtls/server.key.pem"
+                    fi
+                    l2_vxlan_cfg_set "WS_MTLS_CA" "/etc/bobarev-l2/mtls/ca.cert.pem"
+                    l2_vxlan_setup_wstunnel_service "$_role" "$_wgp" "$_wsp" "$_wst" "$_wsr"
+                    echo -e "${C_GREEN}mTLS включён! CA: /etc/bobarev-l2/mtls/ca.cert.pem${C_RESET}"
+                    echo -e "${C_YELLOW}Теперь выпустите клиентские сертификаты (подпункт 2) и перенесите их на клиенты ДО отключения старых сессий.${C_RESET}"
+                elif [[ "$mtls_sub" == "2" ]]; then
+                    if [[ ! -s /etc/bobarev-l2/mtls/ca.key.pem || ! -s /etc/bobarev-l2/mtls/ca.cert.pem ]]; then
+                        echo -e "${C_RED}Сначала создайте CA (подпункт 1).${C_RESET}"
+                        pause_enter
+                        continue
+                    fi
+                    local cname="client1"
+                    prompt_default "Имя клиентского узла (латиницей, без пробелов):" "client1" cname
+                    [[ "$MODULE_CANCELED" == true || -z "$cname" ]] && continue
+                    cname="${cname//[^a-zA-Z0-9._-]/_}"
+                    local ck="/etc/bobarev-l2/mtls/client-${cname}.key.pem"
+                    local cc="/etc/bobarev-l2/mtls/client-${cname}.cert.pem"
+                    local cr="/etc/bobarev-l2/mtls/client-${cname}.csr"
+                    openssl genrsa -out "$ck" 2048 2>/dev/null
+                    chmod 600 "$ck"
+                    openssl req -new -key "$ck" -subj "/CN=${cname}" -out "$cr" 2>/dev/null
+                    printf "basicConstraints=CA:FALSE
+extendedKeyUsage=clientAuth
+" > /etc/bobarev-l2/mtls/client_ext.cnf
+                    openssl x509 -req -in "$cr" -CA /etc/bobarev-l2/mtls/ca.cert.pem -CAkey /etc/bobarev-l2/mtls/ca.key.pem                         -CAcreateserial -extfile /etc/bobarev-l2/mtls/client_ext.cnf -out "$cc" -days 1825 -sha256 2>/dev/null
+                    rm -f "$cr" /etc/bobarev-l2/mtls/client_ext.cnf
+                    echo -e "${C_GREEN}Клиентский сертификат создан:${C_RESET}"
+                    echo -e "  Сертификат: ${C_CYAN}${cc}${C_RESET}"
+                    echo -e "  Ключ:       ${C_CYAN}${ck}${C_RESET}"
+                    echo -e "${C_YELLOW}Скопируйте оба файла на клиент и укажите их в «TLS / mTLS / wts -> Подключить свой TLS-сертификат».${C_RESET}"
+                elif [[ "$mtls_sub" == "3" ]]; then
+                    l2_vxlan_cfg_set "WS_MTLS_CA" ""
+                    l2_vxlan_setup_wstunnel_service "$_role" "$_wgp" "$_wsp" "$_wst" "$_wsr"
+                    echo -e "${C_GREEN}Проверка mTLS на сервере отключена.${C_RESET}"
+                fi
+                pause_enter
+                ;;
+            5)
+                echo -e "${C_CYAN}=== ТЕКУЩИЙ РЕЖИМ WSTUNNEL ===${C_RESET}"
+                echo -e "WS_PROTO:     ${C_GREEN}${cur_proto}${C_RESET}"
+                echo -e "WS_ENABLE_WT: ${C_GREEN}${cur_wt:-0}${C_RESET}"
+                echo -e "WS_TLS_CERT:  ${C_GREEN}${cur_cert:-<встроенный>}${C_RESET}"
+                echo -e "WS_TLS_KEY:   ${C_GREEN}${cur_key:-<встроенный>}${C_RESET}"
+                echo -e "WS_MTLS_CA:   ${C_GREEN}${cur_ca:-<выключен>}${C_RESET}"
+                echo -e "WS_SNI:       ${C_GREEN}${cur_sni:-<по умолчанию>}${C_RESET}"
+                grep -E '^ExecStart=' /etc/systemd/system/bobarev-wstunnel.service 2>/dev/null || true
+                systemctl is-active bobarev-wstunnel.service 2>/dev/null || true
+                pause_enter
+                ;;
+            6)
+                if prompt_yn "Сбросить TLS/mTLS/протокол wstunnel к базовому wss://?" "false"; then
+                    l2_vxlan_cfg_set "WS_PROTO" "wss"
+                    l2_vxlan_cfg_set "WS_ENABLE_WT" "0"
+                    l2_vxlan_cfg_set "WS_TLS_CERT" ""
+                    l2_vxlan_cfg_set "WS_TLS_KEY" ""
+                    l2_vxlan_cfg_set "WS_MTLS_CA" ""
+                    l2_vxlan_cfg_set "WS_SNI" ""
+                    l2_vxlan_setup_wstunnel_service "$_role" "$_wgp" "$_wsp" "$_wst" "$_wsr"
+                    echo -e "${C_GREEN}Сброшено к базовому wss:// и перезапущено.${C_RESET}"
+                fi
+                pause_enter
+                ;;
+        esac
+    done
 }
 
 l2_vxlan_setup_ru_relay() {
@@ -17890,7 +18145,7 @@ PY_REM
 l2_vxlan_manage_keys() {
     local k_choice=""
     while true; do
-        if ! smart_menu "Ключи и токены L2 (WG / AWG / wstunnel)" "Просмотр, перегенерация и сброс ключей:" 17 "${WT_WIDTH:-85}" 6 k_choice             1 "Показать текущие ключи, WS_TOKEN и активность пиров"             2 "Перегенерировать ключ WireGuard (wg.key)"             3 "Перегенерировать ключ AmneziaWG (awg.key)"             4 "Перегенерировать секретный WS_TOKEN (wstunnel)"             5 "Удалить все ключи и конфиг L2 (сброс до чистого листа)"             0 "Назад"; then
+        if ! smart_menu "Ключи и токены L2 (WG / AWG / wstunnel)" "Просмотр, перегенерация и сброс ключей:" 18 "${WT_WIDTH:-85}" 7 k_choice             1 "Показать текущие ключи, WS_TOKEN и активность пиров"             2 "Перегенерировать ключ WireGuard (wg.key)"             3 "Перегенерировать ключ AmneziaWG (awg.key)"             4 "Перегенерировать секретный WS_TOKEN (wstunnel)"             5 "TLS / mTLS / wts (wstunnel)"             6 "Удалить все ключи и конфиг L2 (сброс до чистого листа)"             0 "Назад"; then
             return 0
         fi
         case "$k_choice" in
@@ -18003,6 +18258,9 @@ PY_TOK
                 pause_enter
                 ;;
             5)
+                l2_vxlan_wstunnel_settings_menu || true
+                ;;
+            6)
                 if prompt_yn "Полностью остановить L2/wstunnel и удалить /etc/bobarev-l2 (ключи + конфиг)?" "false"; then
                     l2_vxlan_prepare_clean_slate 0
                     systemctl disable bobarev-l2-watchdog.timer bobarev-l2-ru-watchdog.timer bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-dns.service bobarev-l2-vps.service bobarev-wstunnel.service 2>/dev/null || true

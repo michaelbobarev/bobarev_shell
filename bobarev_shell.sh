@@ -1,9 +1,9 @@
 #!/bin/bash
-# Bobarev Shell v3.22.61 — очищенный монолитный скрипт для VPS и SBC-шлюзов с исправленным автоподбором mTLS-сертификата клиента wstunnel, актуальным User-Agent и корректным CIDR Cloudflare.
+# Bobarev Shell v3.22.62 — очищенный монолитный скрипт для VPS и SBC-шлюзов с исправленным конфликтом mTLS и path-prefix в wstunnel и автосинхронизацией WS_TOKEN по CN сертификата.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.61"
+SCRIPT_VERSION="3.22.62"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15913,11 +15913,13 @@ l2_vxlan_setup_wstunnel_service() {
                 ufw allow "${ws_port}/udp" comment 'Bobarev wstunnel WebTransport' >/dev/null 2>&1 || true
             fi
         fi
-        local mtls_arg=""
+        local mtls_arg="" prefix_arg=""
         if [[ -n "$ws_mtls_ca" && -s "$ws_mtls_ca" ]]; then
             mtls_arg=" --tls-client-ca-certs ${ws_mtls_ca}"
+        elif [[ -n "$ws_token" ]]; then
+            prefix_arg=" --restrict-http-upgrade-path-prefix ${ws_token}"
         fi
-        exec_cmd="/usr/local/bin/wstunnel server${wt_arg}${tls_args}${mtls_arg} --restrict-to 127.0.0.1:${wg_port} --restrict-http-upgrade-path-prefix ${ws_token} ${srv_scheme}://0.0.0.0:${ws_port}"
+        exec_cmd="/usr/local/bin/wstunnel server${wt_arg}${tls_args}${mtls_arg} --restrict-to 127.0.0.1:${wg_port}${prefix_arg} ${srv_scheme}://0.0.0.0:${ws_port}"
     else
         local sni_arg=""
         [[ -n "$ws_sni" ]] && sni_arg=" --tls-sni-override ${ws_sni}"
@@ -16036,6 +16038,15 @@ l2_vxlan_wstunnel_settings_menu() {
                 fi
                 l2_vxlan_cfg_set "WS_TLS_CERT" "$in_cert"
                 l2_vxlan_cfg_set "WS_TLS_KEY" "$in_key"
+                if [[ "$_role" != "vps" ]] && command -v openssl >/dev/null 2>&1; then
+                    local cert_cn=""
+                    cert_cn=$(openssl x509 -in "$in_cert" -noout -subject -nameopt sep_multiline 2>/dev/null | sed -n 's/^ *CN=//p' | head -n1 || true)
+                    if [[ -n "$cert_cn" && "$cert_cn" != "$_wst" ]]; then
+                        l2_vxlan_cfg_set "WS_TOKEN" "$cert_cn"
+                        _wst="$cert_cn"
+                        echo -e "${C_GREEN}WS_TOKEN синхронизирован с CN сертификата: ${cert_cn}${C_RESET}"
+                    fi
+                fi
                 l2_vxlan_setup_wstunnel_service "$_role" "$_wgp" "$_wsp" "$_wst" "$_wsr"
                 echo -e "${C_GREEN}TLS-сертификат подключён (автоперезагрузка поддерживается wstunnel).${C_RESET}"
                 pause_enter
@@ -20264,7 +20275,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.61"}
+        headers={"User-Agent": "BobarevShell/3.22.62"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

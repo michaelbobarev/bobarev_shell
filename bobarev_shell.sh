@@ -1,9 +1,9 @@
 #!/bin/bash
-# Bobarev Shell v3.22.60 (clean) — монолитный скрипт для VPS и SBC-шлюзов: Tailscale, Yggdrasil, VLESS-XHTTP/REALITY, Cloudflare CDN, MASQUE, Hysteria 2, AWG, Headscale+DERP и аудит сети.
+# Bobarev Shell v3.22.61 — очищенный монолитный скрипт для VPS и SBC-шлюзов с исправленным автоподбором mTLS-сертификата клиента wstunnel, актуальным User-Agent и корректным CIDR Cloudflare.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.60"
+SCRIPT_VERSION="3.22.61"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16000,13 +16000,28 @@ l2_vxlan_wstunnel_settings_menu() {
                 ;;
             2)
                 local def_cert="$cur_cert" def_key="$cur_key"
-                if [[ -z "$def_cert" && -d /etc/letsencrypt/live ]]; then
-                    local found_le=""
-                    found_le=$(find /etc/letsencrypt/live -mindepth 2 -maxdepth 2 -name fullchain.pem 2>/dev/null | head -n1 || true)
-                    if [[ -n "$found_le" ]]; then
-                        def_cert="$found_le"
-                        def_key="${found_le%fullchain.pem}privkey.pem"
-                        echo -e "${C_GREEN}Найден сертификат Let's Encrypt: ${found_le}${C_RESET}"
+                if [[ -z "$def_cert" ]]; then
+                    if [[ "$_role" == "vps" && -d /etc/letsencrypt/live ]]; then
+                        local found_le=""
+                        found_le=$(find /etc/letsencrypt/live -mindepth 2 -maxdepth 2 -name fullchain.pem 2>/dev/null | head -n1 || true)
+                        if [[ -n "$found_le" ]]; then
+                            def_cert="$found_le"
+                            def_key="${found_le%fullchain.pem}privkey.pem"
+                            echo -e "${C_GREEN}Найден сертификат Let's Encrypt: ${found_le}${C_RESET}"
+                        fi
+                    elif [[ "$_role" != "vps" && -d /etc/bobarev-l2/mtls ]]; then
+                        local -a mtls_certs=()
+                        local mc="" mk=""
+                        while IFS= read -r mc; do
+                            [[ -n "$mc" ]] || continue
+                            mk="${mc%.cert.pem}.key.pem"
+                            [[ -s "$mc" && -s "$mk" ]] && mtls_certs+=("$mc")
+                        done < <(find /etc/bobarev-l2/mtls -maxdepth 1 -type f -name 'client*.cert.pem' 2>/dev/null | sort)
+                        if [[ "${#mtls_certs[@]}" -eq 1 ]]; then
+                            def_cert="${mtls_certs[0]}"
+                            def_key="${def_cert%.cert.pem}.key.pem"
+                            echo -e "${C_GREEN}Найден клиентский mTLS-сертификат: ${def_cert}${C_RESET}"
+                        fi
                     fi
                 fi
                 local in_cert="" in_key=""
@@ -20249,7 +20264,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.60"}
+        headers={"User-Agent": "BobarevShell/3.22.61"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

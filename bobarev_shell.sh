@@ -1,8 +1,5 @@
 #!/bin/bash
-# Bobarev Shell v3.22.60 — комбайн для VPS и SBC-шлюзов: безопасность,
-# Tailscale, Yggdrasil (ygg0), VLESS-XHTTP (REALITY / Direct TLS),
-# Cloudflare CDN (Nginx mTLS) и MASQUE (usque0 TUN), Hysteria 2, AWG.
-# Включает RealiTLScanner, UFW CF-Only, Headscale+DERP, LAN-роутер и аудит сети.
+# Bobarev Shell v3.22.60 (clean) — монолитный скрипт для VPS и SBC-шлюзов: Tailscale, Yggdrasil, VLESS-XHTTP/REALITY, Cloudflare CDN, MASQUE, Hysteria 2, AWG, Headscale+DERP и аудит сети.
 
 set -euo pipefail
 
@@ -24,13 +21,10 @@ export PATH="/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 export TERM_COLS=$(tput cols 2>/dev/null || echo 85)
 export TERM_LINES=$(tput lines 2>/dev/null || echo 27)
 export WT_WIDTH=$((TERM_COLS < 85 ? TERM_COLS : 85))
-export WT_HEIGHT=$((TERM_LINES < 27 ? TERM_LINES : 27))
 
 # Конфигурационные пути стека VLESS-REALITY (XTLS Vision + Finalmask) и
 # Hysteria 2
 XRAY_BIN="/usr/local/bin/xray"
-XRAY_CFG="/etc/xray/config.json"
-XRAY_SERVICE="/etc/systemd/system/bobarev-xray.service"
 
 SYSTEM_TYPE="Cloud_VPS"
 if [ -f /etc/armbian-release ] || [ -f /etc/default/armbian-zram ] || grep -q -i "armbian\|nanopi\|raspberry" /etc/os-release 2>/dev/null; then
@@ -882,15 +876,11 @@ load_global_vless_credentials() {
                 XRAY_SEC_MODE="reality"
             fi
         fi
-        GEN_X_PORT="$XRAY_PORT"
         GEN_X_UUID="$XRAY_UUID"
         GEN_X_PRIV="$XRAY_PRIV"
         GEN_X_PUB="$XRAY_PUB"
         GEN_X_SHORT_ID="$XRAY_SHORT_ID"
-        GEN_X_SNI="$XRAY_SNI"
-        GEN_X_DEST="$XRAY_REALITY_DEST"
         GEN_X_PATH="$XRAY_XHTTP_PATH"
-        GEN_X_SEC_MODE="$XRAY_SEC_MODE"
         if [ ! -f "$GLOBAL_VLESS_ENV" ]; then
             save_global_vless_credentials "$XRAY_PORT" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$XRAY_SNI" "$XRAY_REALITY_DEST" "$XRAY_XHTTP_PATH" "$XRAY_SEC_MODE"
         fi
@@ -945,15 +935,11 @@ EOF
     XRAY_REALITY_DEST="$p_dest"
     XRAY_XHTTP_PATH="$p_path"
     XRAY_SEC_MODE="$p_sec"
-    GEN_X_PORT="$p_port"
     GEN_X_UUID="$p_uuid"
     GEN_X_PRIV="$p_priv"
     GEN_X_PUB="$p_pub"
     GEN_X_SHORT_ID="$p_sid"
-    GEN_X_SNI="$p_sni"
-    GEN_X_DEST="$p_dest"
     GEN_X_PATH="$p_path"
-    GEN_X_SEC_MODE="$p_sec"
 
     if [ -f /etc/default/bobarev-cascade ]; then
         sed -i '/^XRAY_PORT=/d;/^XRAY_UUID=/d;/^XRAY_PRIV=/d;/^XRAY_PUB=/d;/^XRAY_SHORT_ID=/d;/^XRAY_SNI=/d;/^XRAY_REALITY_DEST=/d;/^XRAY_XHTTP_PATH=/d;/^XRAY_SEC_MODE=/d;/^XRAY_VLESS_DEC=/d;/^XRAY_VLESS_ENC=/d;/^MULLVAD_VLESS_PORT=/d' /etc/default/bobarev-cascade 2>/dev/null || true
@@ -1566,10 +1552,6 @@ print_vless_shadowrocket_links() {
     echo -e "   2) Если этот VPS находится в РФ (Шлюз -> Tailscale / Mullvad), используйте ссылку №2 (${hname}-XHTTP-FastDirect без Fragment) для мгновенного отклика и максимального Upload."
     echo -e "   3) Для зарубежного VPS напрямую используйте ссылку №1 (${hname}-XHTTP-StreamOne с Fragment ${flen} / ${fint} / tlshello) или №3 (mode=packet-up) в жестких мобильных сетях."
     echo -e "   4) Ваше приоритетное соединение Tailscale на сервере полностью сохранено."
-}
-
-print_naive_shadowrocket_links() {
-    print_vless_shadowrocket_links
 }
 
 write_bobarev_cascade_ru_script() {
@@ -4499,22 +4481,6 @@ setup_standalone_vless_unified() {
     done
 }
 
-setup_standalone_vless_wg() {
-    setup_standalone_vless_unified "$@"
-}
-
-setup_standalone_vless_masque() {
-    setup_standalone_vless_unified "$@"
-}
-
-setup_standalone_naive() {
-    setup_standalone_vless_unified "$@"
-}
-
-setup_standalone_naive_masque() {
-    setup_standalone_vless_unified "$@"
-}
-
 # ==============================================================================
 # СЦЕНАРИЙ 2 -> 5: ЗАРУБЕЖНЫЙ VPS ЗА CLOUDFLARE CDN (ОРАНЖЕВОЕ ОБЛАКО)
 # VLESS-XHTTP + NGINX SELF-STEAL (TLS 1.3 / H2 / grpc_pass) -> DIRECT /
@@ -4523,21 +4489,6 @@ setup_standalone_naive_masque() {
 CF_ACTIVE_SSL_CERT=""
 CF_ACTIVE_SSL_KEY=""
 CF_ACTIVE_CERT_MODE="origin_ca"
-
-open_cloudflare_cdn_ufw_ports() {
-    local extra_port="${1:-8443}"
-    if command -v ufw >/dev/null 2>&1; then
-        echo -e "${C_BLUE} Открытие портов Cloudflare CDN (80/tcp, 443/tcp, 2053/tcp, ${extra_port}/tcp) в UFW...${C_RESET}"
-        ufw allow 80/tcp comment 'Cloudflare ACME HTTP-01' >/dev/null 2>&1 || true
-        ufw allow 443/tcp comment 'Cloudflare HTTPS VLESS-XHTTP' >/dev/null 2>&1 || true
-        ufw allow 2053/tcp comment 'Cloudflare Alt HTTPS' >/dev/null 2>&1 || true
-        if [ -n "$extra_port" ] && [ "$extra_port" != "443" ] && [ "$extra_port" != "2053" ]; then
-            ufw allow "${extra_port}/tcp" comment 'VLESS Direct REALITY' >/dev/null 2>&1 || true
-        fi
-        ufw reload >/dev/null 2>&1 || true
-        echo -e "${C_GREEN} ✔ Порты 80/tcp, 443/tcp, 2053/tcp и ${extra_port}/tcp открыты в UFW.${C_RESET}"
-    fi
-}
 
 apply_cloudflare_only_ufw_port() {
     local cf_port="${1:-443}"
@@ -4578,77 +4529,6 @@ apply_cloudflare_only_ufw_port() {
     done
     ufw reload >/dev/null 2>&1 || true
     echo -e "${C_GREEN} ✔ Порт ${cf_port}/tcp в UFW ограничен только IP-подсетями Cloudflare (прямой пробинг отбит).${C_RESET}"
-}
-
-verify_cloudflare_cdn_edge() {
-    local cf_domain="$1"
-    local cf_port="${2:-443}"
-    local pub_ip4="${3:-}"
-    local pub_ip6="${4:-}"
-    local cf_transport="${5:-dual}"
-
-    echo -e "
-${C_CYAN} === АВТОПРОВЕРКА DNS И EDGE CLOUDFLARE ===${C_RESET}"
-    local resolved_v4="" resolved_v6=""
-    if command -v dig >/dev/null 2>&1; then
-        resolved_v4=$(dig +short A "$cf_domain" 2>/dev/null | grep -E '^[0-9]+\.' | tr '
-' ' ' || true)
-        resolved_v6=$(dig +short AAAA "$cf_domain" 2>/dev/null | grep -E ':' | tr '
-' ' ' || true)
-    fi
-    if [ -z "$resolved_v4" ]; then
-        resolved_v4=$(getent ahostsv4 "$cf_domain" 2>/dev/null | awk '{print $1}' | sort -u | tr '
-' ' ' || true)
-    fi
-
-    local is_direct_origin=false
-    if [ -n "$pub_ip4" ] && [[ " $resolved_v4 " == *" $pub_ip4 "* ]]; then
-        is_direct_origin=true
-    fi
-    if [ -n "$pub_ip6" ] && [[ " $resolved_v6 " == *" $pub_ip6 "* ]]; then
-        is_direct_origin=true
-    fi
-
-    if [ -z "$resolved_v4" ] && [ -z "$resolved_v6" ]; then
-        echo -e "   ${C_YELLOW}⚠ DNS:${C_RESET} запись для ${C_BOLD}${cf_domain}${C_RESET} еще не резолвится. Проверьте A-запись в Cloudflare."
-    elif [ "$is_direct_origin" = true ]; then
-        echo -e "   ${C_RED}✖ DNS (ВНИМАНИЕ!):${C_RESET} ${C_BOLD}${cf_domain}${C_RESET} сейчас отдает IP самого VPS (${pub_ip4}), а не Cloudflare!"
-        echo -e "     Включите в DNS Cloudflare ${C_YELLOW}Proxy status = Proxied (Оранжевое облачко)${C_RESET}, иначе будет ошибка SSL."
-    else
-        echo -e "   ${C_GREEN}✔ DNS:${C_RESET} ${cf_domain} -> ${resolved_v4:-$resolved_v6} (проксируется через Edge)."
-    fi
-
-    if [ "$cf_transport" = "ws" ] || [ "$cf_transport" = "dual" ]; then
-        local local_code=""
-        local_code=$(curl -sko /dev/null -w '%{http_code}' --max-time 4 --resolve "${cf_domain}:${cf_port}:127.0.0.1" "https://${cf_domain}:${cf_port}/" 2>/dev/null || echo "000")
-        if [ "$local_code" = "200" ]; then
-            echo -e "   ${C_GREEN}✔ Локальный Nginx:${C_RESET} заглушка отдала HTTP ${local_code} OK."
-        else
-            echo -e "   ${C_YELLOW}⚠ Локальный Nginx:${C_RESET} вернул HTTP ${local_code} (ожидалось 200)."
-        fi
-    fi
-
-    if [ "$is_direct_origin" = false ] && { [ -n "$resolved_v4" ] || [ -n "$resolved_v6" ]; }; then
-        local edge_code=""
-        edge_code=$(curl -sIo /dev/null -w '%{http_code}' --max-time 8 "https://${cf_domain}/" 2>/dev/null || echo "000")
-        case "$edge_code" in
-            200|204|301|302)
-                echo -e "   ${C_GREEN}✔ Cloudflare Edge:${C_RESET} https://${cf_domain}/ доступен через CDN (HTTP ${edge_code})."
-                ;;
-            403)
-                echo -e "   ${C_YELLOW}⚠ Cloudflare Edge:${C_RESET} HTTP 403 — отключите Bot Fight Mode и Block AI Bots в Security -> Bots."
-                ;;
-            521|522|525|526)
-                echo -e "   ${C_RED}✖ Cloudflare Edge:${C_RESET} ошибка ${edge_code} (проверьте SSL/TLS = Full Strict и открытый порт ${cf_port})."
-                ;;
-            000)
-                echo -e "   ${C_YELLOW}⚠ Cloudflare Edge:${C_RESET} таймаут проверки https://${cf_domain}/ (если меняли DNS только что — подождите 1 мин)."
-                ;;
-            *)
-                echo -e "   ${C_CYAN}ℹ Cloudflare Edge:${C_RESET} ответ HTTP ${edge_code}."
-                ;;
-        esac
-    fi
 }
 
 read_pem_block_noncanonical() {
@@ -4980,117 +4860,6 @@ ${existing_desc}
     CF_ACTIVE_CERT_MODE="origin_selfsigned"
     echo -e "${C_GREEN} ✔ Самоподписанный сертификат создан (в панели Cloudflare выберите SSL/TLS = Full, иначе с Full Strict будет ошибка 526).${C_RESET}"
     return 0
-}
-
-setup_nginx_cloudflare_xhttp_frontend() {
-    local domain="$1"
-    local x_path="${2:-/xhttp-stream}"
-    local local_xray_port="${3:-10085}"
-    local front_mode="${4:-hybrid}"
-    local https_port="${5:-443}"
-    local prompt_cert="${6:-false}"
-    [[ "$x_path" != /* ]] && x_path="/${x_path}"
-    x_path="${x_path%/}"
-
-    ensure_cloudflare_tls_cert "$domain" "$prompt_cert" || return 1
-
-    # Освобождаем порты 80 и 443 от старого caddy (если он остался от прежних
-    # сборок)
-    if systemctl is-active --quiet caddy.service 2>/dev/null || ss -tulpn 2>/dev/null | grep -qE ':(80|443)\b.*"caddy"'; then
-        echo -e "${C_BLUE} Остановка фонового сервиса caddy для освобождения порта 443 под Nginx...${C_RESET}"
-        silent_run systemctl stop caddy.service 2>/dev/null || true
-        silent_run systemctl disable caddy.service 2>/dev/null || true
-    fi
-
-    mkdir -p /var/www/selfsteal/.well-known/acme-challenge
-    setup_selfsteal_decoy_content "$domain" "/var/www/selfsteal"
-
-    sed -i -E 's/^[[:space:]]*listen[[:space:]]+(\[::\]:)?443/# listen 443/g' /etc/nginx/sites-enabled/* 2>/dev/null || true
-    sed -i -E 's/^[[:space:]]*listen[[:space:]]+(\[::\]:)?80/# listen 80/g' /etc/nginx/sites-enabled/* 2>/dev/null || true
-
-    # Nginx всегда слушает напрямую 443 и 2053 (чтобы Cloudflare работал и на
-    # стандартном 443 без Origin Rules, и с Origin Rule 2053!),
-    # а проксирование в Xray XHTTP выполняется через grpc_pass (HTTP/2 h2c)
-    # согласно официальной документации Xray-core (#4113, #7180).
-    cat > /etc/nginx/conf.d/xray-selfsteal.conf <<NGINX
-server {
-    listen 0.0.0.0:80;
-    listen [::]:80;
-    server_name ${domain};
-
-    root /var/www/selfsteal;
-    index index.html;
-
-    location ^~ /.well-known/acme-challenge/ {
-        default_type "text/plain";
-        root /var/www/selfsteal;
-    }
-
-    location / {
-        return 301 https://\$host\$request_uri;
-    }
-}
-
-server {
-    listen 0.0.0.0:${https_port} ssl http2;
-    listen [::]:${https_port} ssl http2;
-    listen 0.0.0.0:2053 ssl http2;
-    listen [::]:2053 ssl http2;
-    server_name ${domain};
-
-    ssl_certificate ${CF_ACTIVE_SSL_CERT};
-    ssl_certificate_key ${CF_ACTIVE_SSL_KEY};
-    ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_prefer_server_ciphers off;
-    ssl_session_tickets off;
-    ssl_session_cache shared:SSL:10m;
-    ssl_session_timeout 1d;
-
-    root /var/www/selfsteal;
-    index index.html;
-
-    location ^~ ${x_path} {
-        grpc_pass grpc://127.0.0.1:${local_xray_port};
-        grpc_set_header Host \$host;
-        grpc_set_header X-Real-IP \$remote_addr;
-        grpc_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        grpc_read_timeout 3600s;
-        grpc_send_timeout 3600s;
-        grpc_buffer_size 16k;
-        grpc_socket_keepalive on;
-        client_max_body_size 0;
-        client_body_timeout 3600s;
-    }
-
-    location ^~ /.well-known/acme-challenge/ {
-        default_type "text/plain";
-        root /var/www/selfsteal;
-    }
-
-    location / {
-        try_files \$uri \$uri/ =404;
-    }
-}
-NGINX
-
-    mkdir -p /etc/systemd/system/nginx.service.d
-    cat > /etc/systemd/system/nginx.service.d/99-bobarev-nofile.conf <<NGINX_LIM
-[Service]
-LimitNOFILE=512000
-NGINX_LIM
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    if nginx -t >/dev/null 2>&1; then
-        systemctl enable --now nginx >/dev/null 2>&1 || true
-        systemctl restart nginx >/dev/null 2>&1 || systemctl reload nginx >/dev/null 2>&1 || true
-        if systemctl is-active --quiet nginx.service; then
-            echo -e "${C_GREEN} ✔ Nginx Self-Steal + XHTTP (grpc_pass h2c) запущен на портах 443 и 2053 для ${C_BOLD}${domain}${C_RESET}${C_GREEN} (Path: ${x_path} -> 127.0.0.1:${local_xray_port}).${C_RESET}"
-            return 0
-        fi
-    fi
-    echo -e "${C_RED} Ошибка запуска или проверки конфигурации nginx (/etc/nginx/conf.d/xray-selfsteal.conf):${C_RESET}"
-    nginx -t || true
-    systemctl status nginx --no-pager -n 10 || true
-    return 1
 }
 
 render_xray_cloudflare_cdn_config() {
@@ -5604,7 +5373,7 @@ static_ips = [
 ]
 
 fallback_cidrs = [
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.1400.0/22", "103.31.4.0/22",
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"
@@ -5917,411 +5686,6 @@ switch_cloudflare_cdn_exit_mode_interactive() {
     chmod 600 /etc/default/bobarev-cascade
 
     echo -e "${C_GREEN} ✔ Выход зарубежного VPS за Cloudflare CDN переключен на: ${C_BOLD}${target_out}${C_RESET}"
-}
-
-cleanup_cloudflare_nginx_ws_front() {
-    rm -f /etc/nginx/bobarev-cf-stream.conf /etc/nginx/conf.d/bobarev-cf-ws.conf /etc/nginx/conf.d/xray-selfsteal.conf /etc/nginx/conf.d/kit.conf /etc/nginx/kit-stream.conf 2>/dev/null || true
-    if [ -f /etc/nginx/nginx.conf ]; then
-        sed -i '/bobarev-cf-stream\.conf/d; /kit-stream\.conf/d' /etc/nginx/nginx.conf 2>/dev/null || true
-    fi
-    if systemctl is-active --quiet nginx.service 2>/dev/null; then
-        silent_run systemctl stop nginx.service 2>/dev/null || true
-    fi
-    silent_run systemctl disable nginx.service 2>/dev/null || true
-}
-
-setup_cloudflare_nginx_ws_front() {
-    local cf_listen_port="${1:-443}"
-    local x_path="${2:-/xhttp-stream}"
-    local ssl_cert="$3"
-    local ssl_key="$4"
-    local ws_local_port="${5:-10451}"
-    local cf_domain="${6:-vpn.example.com}"
-    local cf_transport="${7:-dual}"
-
-    [[ "$x_path" != /* ]] && x_path="/${x_path}"
-    x_path="${x_path%/}"
-
-    if ! command -v nginx >/dev/null 2>&1 || [ ! -f /usr/lib/nginx/modules/ngx_stream_module.so ]; then
-        echo -e "${C_BLUE} Установка nginx и libnginx-mod-stream для SNI-фронта (ssl_preread)...${C_RESET}"
-        silent_run systemctl stop caddy.service 2>/dev/null || true
-        silent_run systemctl stop nginx.service 2>/dev/null || true
-        rm -f /etc/nginx/sites-enabled/default 2>/dev/null || true
-        local _ngx_log="/tmp/bobarev_apt_nginx.log"
-        if ! {
-            DEBIAN_FRONTEND=noninteractive dpkg --configure -a &&
-            apt-get update -qq &&
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" nginx libnginx-mod-stream
-        } >"$_ngx_log" 2>&1; then
-            rm -f /etc/nginx/sites-enabled/default 2>/dev/null || true
-            DEBIAN_FRONTEND=noninteractive dpkg --configure -a >>"$_ngx_log" 2>&1 || true
-        fi
-        if ! command -v nginx >/dev/null 2>&1; then
-            echo -e "${C_RED} Ошибка: не удалось установить nginx. Детали apt:${C_RESET}"
-            tail -n 15 "$_ngx_log" 2>/dev/null || true
-            rm -f "$_ngx_log"
-            return 1
-        fi
-        rm -f "$_ngx_log"
-    fi
-
-    rm -f /etc/nginx/sites-enabled/default /etc/nginx/conf.d/xray-selfsteal.conf /etc/nginx/conf.d/kit.conf /etc/nginx/kit-stream.conf 2>/dev/null || true
-    if [ -f /etc/nginx/nginx.conf ]; then
-        sed -i '/kit-stream\.conf/d; /bobarev-cf-stream\.conf/d' /etc/nginx/nginx.conf 2>/dev/null || true
-    fi
-
-    local stream_mod_so=""
-    stream_mod_so=$(find /usr/lib/nginx/modules /etc/nginx/modules -name 'ngx_stream_module.so' 2>/dev/null | head -n 1 || true)
-    if [ -z "$stream_mod_so" ] && ! nginx -V 2>&1 | grep -qE -- '--with-stream(\s|$)'; then
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libnginx-mod-stream >/dev/null 2>&1 ||         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx-module-stream >/dev/null 2>&1 ||         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx-full >/dev/null 2>&1 || true
-        stream_mod_so=$(find /usr/lib/nginx/modules /etc/nginx/modules -name 'ngx_stream_module.so' 2>/dev/null | head -n 1 || true)
-    fi
-    if [ -n "$stream_mod_so" ] && [ -f /etc/nginx/nginx.conf ]; then
-        local stream_loaded=false
-        if grep -q 'ngx_stream_module\.so' /etc/nginx/nginx.conf 2>/dev/null; then
-            stream_loaded=true
-        elif grep -q 'modules-enabled' /etc/nginx/nginx.conf 2>/dev/null && ls /etc/nginx/modules-enabled/*stream* >/dev/null 2>&1; then
-            stream_loaded=true
-        fi
-        if [ "$stream_loaded" = false ]; then
-            sed -i "1i load_module ${stream_mod_so};" /etc/nginx/nginx.conf
-        fi
-    fi
-    systemctl stop caddy.service 2>/dev/null || true
-    systemctl disable caddy.service 2>/dev/null || true
-
-    local ngx_ver h2="http2" h2on=""
-    ngx_ver=$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9][0-9.]*\).*|\1|p')
-    if [ -n "$ngx_ver" ] && [ "$(printf '%s\n1.25.1\n' "$ngx_ver" | sort -V | head -1)" = "1.25.1" ]; then
-        h2=""
-        h2on=$'\n    http2 on;'
-    fi
-
-    mkdir -p /var/www/bobarev-cf-stub
-    cat << 'EOF_STUB' > /var/www/bobarev-cf-stub/index.html
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Northbridge Cloud Notes</title>
-<style>
-body{margin:0;font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f7f9;color:#1f2328;line-height:1.6}
-main{max-width:680px;margin:64px auto;padding:0 20px}
-h1{font-size:28px;margin:0 0 8px}
-p{color:#57606a}
-.card{background:#fff;border:1px solid #d0d7de;border-radius:8px;padding:18px;margin-top:16px}
-</style>
-</head>
-<body>
-<main>
-<h1>Northbridge Cloud Notes</h1>
-<p>Static engineering notes and infrastructure checklists.</p>
-<div class="card"><strong>Service status:</strong> Operational &middot; Static edge cache enabled.</div>
-</main>
-</body>
-</html>
-EOF_STUB
-    chmod 644 /var/www/bobarev-cf-stub/index.html
-
-    cat << EOF_STREAM > /etc/nginx/bobarev-cf-stream.conf
-# Bobarev Shell Cloudflare CDN stream SNI router
-stream {
-    map_hash_bucket_size 512;
-    map \$ssl_preread_server_name \$bobarev_cf_upstream {
-        default 127.0.0.1:10446;
-    }
-    server {
-        listen ${cf_listen_port};
-        listen [::]:${cf_listen_port};
-        ssl_preread on;
-        proxy_pass \$bobarev_cf_upstream;
-        proxy_protocol on;
-        proxy_connect_timeout 10s;
-        proxy_timeout 1h;
-    }
-}
-EOF_STREAM
-
-    cat << EOF_HTTP > /etc/nginx/conf.d/bobarev-cf-ws.conf
-# Bobarev Shell Cloudflare VLESS-WS + 200 OK Stub
-server {
-    listen 127.0.0.1:10446 ssl${h2:+ $h2} proxy_protocol;
-    server_name ${cf_domain} _;${h2on}
-    ssl_certificate ${ssl_cert};
-    ssl_certificate_key ${ssl_key};
-    ssl_protocols TLSv1.2 TLSv1.3;
-    set_real_ip_from 127.0.0.1;
-    real_ip_header proxy_protocol;
-    server_tokens off;
-    access_log off;
-
-    location = ${x_path} {
-        proxy_pass http://127.0.0.1:${ws_local_port};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_set_header X-Forwarded-For \$proxy_protocol_addr;
-        proxy_read_timeout 1h;
-        proxy_send_timeout 1h;
-    }
-EOF_HTTP
-
-    if [ "$cf_transport" = "dual" ]; then
-        cat << EOF_HTTP_XH >> /etc/nginx/conf.d/bobarev-cf-ws.conf
-
-    location ${x_path}-xh/ {
-        proxy_pass http://127.0.0.1:10452;
-        proxy_http_version 1.1;
-        proxy_buffering off;
-        proxy_request_buffering off;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Forwarded-For \$proxy_protocol_addr;
-        proxy_read_timeout 1h;
-        proxy_send_timeout 1h;
-    }
-EOF_HTTP_XH
-    fi
-
-    cat << EOF_HTTP_END >> /etc/nginx/conf.d/bobarev-cf-ws.conf
-
-    location / {
-        root /var/www/bobarev-cf-stub;
-        index index.html;
-    }
-}
-EOF_HTTP_END
-
-    if ! grep -q 'bobarev-cf-stream.conf' /etc/nginx/nginx.conf 2>/dev/null; then
-        echo 'include /etc/nginx/bobarev-cf-stream.conf;' >> /etc/nginx/nginx.conf
-    fi
-
-    if ! nginx -t >/dev/null 2>&1; then
-        echo -e "${C_RED} Ошибка конфигурации Nginx:${C_RESET}"
-        nginx -t || true
-        cleanup_cloudflare_nginx_ws_front
-        return 1
-    fi
-
-    systemctl enable nginx.service >/dev/null 2>&1 || true
-    safe_restart_systemd_service nginx.service
-    if [ "$cf_transport" = "dual" ]; then
-        echo -e "${C_GREEN} ✔ Nginx ssl_preread (:${cf_listen_port}) + заглушка 200 OK + WS (:10451) + XHTTP (:10452) запущены.${C_RESET}"
-    else
-        echo -e "${C_GREEN} ✔ Nginx ssl_preread (:${cf_listen_port}) + заглушка 200 OK + VLESS-WS (:10451) запущены.${C_RESET}"
-    fi
-    return 0
-}
-
-setup_cloudflare_cdn_vless_wizard() {
-    echo -e "${C_CYAN} === НАСТРОЙКА ЗАРУБЕЖНОГО VPS ЗА CLOUDFLARE CDN: XRAY + NGINX SSL_PREREAD ===${C_RESET}"
-    echo -e "${C_BLUE} Для WebSocket (Shadowrocket): Nginx ssl_preread (:443) + заглушка 200 OK + локальный VLESS-WS (:10451).${C_RESET}"
-    echo -e "${C_BLUE} Для XHTTP (Podkop/v2rayN): прямой Xray TLS с сертификатом Cloudflare Origin CA.${C_RESET}\n"
-    audit_and_clean_stale_tunnel_processes "Cloudflare CDN (Раздел 2 -> Пункт 5)" "/etc/xray/config\\.json|/usr/local/bin/usque" || return 0
-
-    local saved_domain="" saved_clean_ip="104.16.132.229" saved_fmode="hybrid" saved_cf_port="443" saved_cf_trans="ws"
-    if [ -f /etc/default/bobarev-cascade ]; then
-        # shellcheck disable=SC1091
-        source /etc/default/bobarev-cascade
-        saved_domain="${CF_CDN_DOMAIN:-}"
-        saved_clean_ip="${CF_CLEAN_IP:-104.16.132.229}"
-        saved_fmode="${CF_FRONT_MODE:-hybrid}"
-        saved_cf_port="${CF_LISTEN_PORT:-443}"
-        saved_cf_trans="${CF_TRANSPORT:-ws}"
-    fi
-    load_global_vless_credentials || true
-    if [ -z "$saved_domain" ] && [ -n "${XRAY_SNI:-}" ] && [ "${XRAY_SNI}" != "www.microsoft.com" ] && [ "${XRAY_SNI}" != "itunes.apple.com" ] && [ "${XRAY_SNI}" != "www.amd.com" ]; then
-        saved_domain="$XRAY_SNI"
-    fi
-
-    local cf_domain=""
-    prompt_default "1/5. Введите ваш домен или поддомен в Cloudflare (например, vpn.example.com):" "$saved_domain" cf_domain
-    if [ "$MODULE_CANCELED" = true ] || [ -z "$cf_domain" ]; then
-        echo -e "${C_YELLOW} Настройка отменена: домен не указан.${C_RESET}"
-        return 0
-    fi
-    cf_domain=$(printf '%s' "$cf_domain" | sed -E 's#^https?://##; s#/.*$##; s#:[0-9]+$##' | tr -d '[:space:]"'"'"'')
-    if [ -z "$cf_domain" ]; then
-        echo -e "${C_RED} Ошибка: некорректное имя домена.${C_RESET}"
-        return 1
-    fi
-
-    local tr_choice=""
-    if ! smart_menu "2/5. Протокол транспорта через Cloudflare CDN" "
-Выберите транспорт для прохождения через оранжевое облачко Cloudflare:" 19 "$WT_WIDTH" 4 "tr_choice" \
-        "1" " Dual: WS + XHTTP за Nginx (Shadowrocket + Podkop/v2rayN одновременно)" \
-        "2" " Только VLESS + WebSocket + TLS (Shadowrocket)" \
-        "3" " Только VLESS + XHTTP + TLS (Прямой Xray TLS для Podkop, v2rayN, v2rayNG)" \
-        "4" " VLESS + XHTTP за Nginx (mTLS + Заглушка -> Xray 127.0.0.1:10000)"; then
-        return 0
-    fi
-    if [ "$tr_choice" = "4" ]; then
-        setup_cloudflare_cdn_nginx_mtls_wizard "$cf_domain"
-        return $?
-    fi
-    local cf_transport="dual"
-    [ "$tr_choice" = "2" ] && cf_transport="ws"
-    [ "$tr_choice" = "3" ] && cf_transport="xhttp"
-
-    local port_choice=""
-    if ! smart_menu "3/5. Входящий TLS-порт на сервере для Cloudflare CDN" "
-На каком порту этого сервера Xray должен принимать трафик от Cloudflare CDN?" 17 "$WT_WIDTH" 3 "port_choice" \
-        "1" " Порт 443/tcp (По умолчанию — Origin Rules в Cloudflare НЕ нужны)" \
-        "2" " Порт 2083/tcp (Скрытый порт — нужно Origin Rule 443 -> 2083 в Cloudflare)" \
-        "3" " Порт 2053/tcp (Скрытый порт — нужно Origin Rule 443 -> 2053 в Cloudflare)"; then
-        return 0
-    fi
-    local cf_listen_port="443"
-    [ "$port_choice" = "2" ] && cf_listen_port="2083"
-    [ "$port_choice" = "3" ] && cf_listen_port="2053"
-
-    local fmode_choice=""
-    if ! smart_menu "4/5. Архитектура приема трафика" "
-Xray принимает Cloudflare CDN (${cf_transport^^} + TLS) на порту ${cf_listen_port}/tcp:" 17 "$WT_WIDTH" 2 "fmode_choice" \
-        "1" " Гибридный (Рекомендуется): Cloudflare CDN (:${cf_listen_port}) + Прямой REALITY (:8443)" \
-        "2" " Чистый Cloudflare CDN: Только Cloudflare (:${cf_listen_port})"; then
-        return 0
-    fi
-    local front_mode="hybrid"
-    [ "$fmode_choice" = "2" ] && front_mode="cdn_only"
-
-    local out_choice=""
-    if ! smart_menu "5/5. Выход в интернет с этого зарубежного VPS" "
-Как выпускать трафик с этого сервера в интернет после приема из Cloudflare CDN?" 18 "$WT_WIDTH" 3 "out_choice" \
-        "1" " Чистый IP самого VPS: Напрямую, макс. скорость" \
-        "2" " Через Cloudflare MASQUE: Usque 127.0.0.1:1080" \
-        "3" " Через внешний туннель WireGuard: wg0"; then
-        return 0
-    fi
-
-    local lock_cf_only="false"
-    if prompt_yn "Закрыть порт Cloudflare (${cf_listen_port}/tcp) в UFW для всех, кроме официальных IP-подсетей Cloudflare? (Защита от прямого сканирования VPS; прямой REALITY :8443 не затрагивается)" "false"; then
-        lock_cf_only="true"
-    fi
-    open_cloudflare_cdn_ufw_ports "8443"
-    if command -v ufw &>/dev/null; then
-        silent_run ufw allow 2083/tcp comment 'Cloudflare Origin HTTPS 2083'
-    fi
-    apply_cloudflare_only_ufw_port "$cf_listen_port" "$lock_cf_only"
-
-    ensure_xray_installed || return 1
-    ensure_ipv4_precedence_and_host_dns
-    enable_routing_optimizations || true
-    apply_naive_tcp_tuning_profile "balanced"
-    install_universal_dns_boot_guard >/dev/null 2>&1 || true
-
-    if ! load_global_vless_credentials; then
-        generate_xray_reality_credentials || return 1
-        save_global_vless_credentials "$cf_listen_port" "$GEN_X_UUID" "$GEN_X_PRIV" "$GEN_X_PUB" "$GEN_X_SHORT_ID" "$cf_domain" "www.microsoft.com:443" "$GEN_X_PATH"
-    else
-        save_global_vless_credentials "$cf_listen_port" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$cf_domain" "www.microsoft.com:443" "${XRAY_XHTTP_PATH:-/xhttp-stream}"
-    fi
-    load_global_vless_credentials || true
-
-    local target_out_mode="direct"
-    local target_foreign_mode="direct"
-    local target_usque_mode="l4-socks"
-
-    if [ "$out_choice" = "2" ]; then
-        if systemctl is-active --quiet wg-quick@wg0 2>/dev/null; then
-            disable_hybrid_wg_routing
-        fi
-        if ! install_and_setup_usque "$target_usque_mode" "false"; then
-            echo -e "${C_RED} Не удалось подготовить службу Usque (Cloudflare MASQUE).${C_RESET}"
-            return 1
-        fi
-        target_out_mode="masque"
-        target_foreign_mode="warp"
-    elif [ "$out_choice" = "3" ]; then
-        silent_run systemctl stop usque.service 2>/dev/null || true
-        silent_run systemctl disable usque.service 2>/dev/null || true
-        if ! setup_hybrid_wg_routing; then
-            return 1
-        fi
-        target_out_mode="wg0"
-        target_foreign_mode="direct"
-    else
-        if systemctl is-active --quiet wg-quick@wg0 2>/dev/null; then
-            disable_hybrid_wg_routing
-        fi
-        silent_run systemctl stop usque.service 2>/dev/null || true
-        silent_run systemctl disable usque.service 2>/dev/null || true
-        target_out_mode="direct"
-        target_foreign_mode="direct"
-    fi
-
-    ensure_cloudflare_tls_cert "$cf_domain" "true" || return 1
-
-    if [ "$cf_transport" = "ws" ] || [ "$cf_transport" = "dual" ]; then
-        setup_cloudflare_nginx_ws_front "$cf_listen_port" "$XRAY_XHTTP_PATH" "$CF_ACTIVE_SSL_CERT" "$CF_ACTIVE_SSL_KEY" "10451" "$cf_domain" "$cf_transport" || return 1
-    else
-        cleanup_cloudflare_nginx_ws_front
-        if systemctl is-active --quiet caddy.service 2>/dev/null; then
-            silent_run systemctl stop caddy.service 2>/dev/null || true
-            silent_run systemctl disable caddy.service 2>/dev/null || true
-        fi
-    fi
-
-    local direct_reality_port="8443"
-    render_xray_cloudflare_cdn_config "$direct_reality_port" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_SHORT_ID" "$cf_domain" "$target_out_mode" "$XRAY_XHTTP_PATH" "$front_mode" "$cf_listen_port" "$CF_ACTIVE_SSL_CERT" "$CF_ACTIVE_SSL_KEY" "$cf_transport"
-    if [ -s /etc/xray/vless_users.list ]; then
-        rebuild_xray_inbound_clients
-    fi
-    write_xray_service
-
-    if ! /usr/local/bin/xray run -test -c /etc/xray/config.json >/dev/null 2>&1; then
-        echo -e "${C_RED} Ошибка проверки синтаксиса /etc/xray/config.json:${C_RESET}"
-        /usr/local/bin/xray run -test -c /etc/xray/config.json || true
-        return 1
-    fi
-
-    systemctl enable bobarev-xray.service >/dev/null 2>&1 || true
-    safe_restart_systemd_service bobarev-xray.service
-    sleep 1
-
-    if ! systemctl is-active --quiet bobarev-xray.service; then
-        echo -e "${C_RED} Служба bobarev-xray не запустилась! Подробный лог ошибки:${C_RESET}"
-        journalctl -u bobarev-xray.service -n 20 --no-pager -l || true
-        return 1
-    fi
-
-    local wan_dev pub_ip pub_ip6
-    wan_dev=$(get_wan_if)
-    pub_ip=$(ip -4 -o addr show dev "${wan_dev:-eth0}" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
-    pub_ip6=$(get_wan_global_ipv6)
-
-    mkdir -p /etc/default
-    cat << EOF > /etc/default/bobarev-cascade
-CASCADE_ROLE="cloudflare_cdn_vless"
-VLESS_OUT_MODE="${target_out_mode}"
-FOREIGN_EXIT_MODE="${target_foreign_mode}"
-USQUE_MODE="${target_usque_mode}"
-CF_CDN_DOMAIN="${cf_domain}"
-CF_CLEAN_IP="${saved_clean_ip}"
-CF_FRONT_MODE="${front_mode}"
-CF_LISTEN_PORT="${cf_listen_port}"
-CF_TRANSPORT="${cf_transport}"
-CF_DIRECT_REALITY_PORT="${direct_reality_port}"
-CF_CERT_MODE="${CF_ACTIVE_CERT_MODE:-origin_ca}"
-XRAY_PORT="${cf_listen_port}"
-XRAY_UUID="${XRAY_UUID}"
-XRAY_PRIV="${XRAY_PRIV}"
-XRAY_PUB="${XRAY_PUB}"
-XRAY_SHORT_ID="${XRAY_SHORT_ID}"
-XRAY_SNI="${cf_domain}"
-XRAY_REALITY_DEST="www.microsoft.com:443"
-XRAY_XHTTP_PATH="${XRAY_XHTTP_PATH}"
-SERVER_PUB_IP="${pub_ip}"
-SERVER_PUB_IPV6="${pub_ip6}"
-EOF
-    chmod 600 /etc/default/bobarev-cascade
-    save_global_vless_credentials "$cf_listen_port" "$XRAY_UUID" "$XRAY_PRIV" "$XRAY_PUB" "$XRAY_SHORT_ID" "$cf_domain" "www.microsoft.com:443" "$XRAY_XHTTP_PATH"
-
-    echo ""
-    echo -e "${C_GREEN} === ЗАРУБЕЖНЫЙ СЕРВЕР VLESS (${cf_transport^^} + TLS) ЗА CLOUDFLARE CDN ЗАПУЩЕН! ===${C_RESET}"
-    print_cloudflare_cdn_vless_links
-    verify_cloudflare_cdn_edge "$cf_domain" "$cf_listen_port" "$pub_ip" "$pub_ip6" "$cf_transport"
 }
 
 render_xray_cloudflare_nginx_mtls_config() {
@@ -8076,12 +7440,6 @@ manage_cascade_naive_ts_warp() {
     done
 }
 
-check_required_ports_free() {
-    local role="$1"
-    shift
-    scan_and_warn_occupied_ports_interactive "выбранный пункт меню" "" "$@"
-}
-
 ensure_hysteria_installed() {
     if [ -x "/usr/local/bin/hysteria" ]; then
         return 0
@@ -8101,20 +7459,6 @@ ensure_hysteria_installed() {
     chmod +x /usr/local/bin/hysteria
     echo -e "${C_GREEN} Hysteria 2 успешно установлена.${C_RESET}"
     return 0
-}
-
-clean_duplicate_cascade_iptables() {
-    local wan_dev=$(get_wan_if)
-    while iptables -t nat -D PREROUTING -i tailscale0 -p tcp ! -d 100.64.0.0/10 -j REDIRECT --to-ports 10809 2>/dev/null; do :; done
-    for mss_val in 1360 1300 1260 1240 1220 1200 1160 1140 1120 1080; do
-        while iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_val" 2>/dev/null; do :; done
-        while iptables -t mangle -D FORWARD -i tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_val" 2>/dev/null; do :; done
-        while iptables -t mangle -D FORWARD -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_val" 2>/dev/null; do :; done
-        while iptables -t mangle -D POSTROUTING -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_val" 2>/dev/null; do :; done
-    done
-    while iptables -t mangle -D FORWARD -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-    while iptables -t mangle -D OUTPUT -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-    [ -n "$wan_dev" ] && while iptables -t nat -D POSTROUTING -o "$wan_dev" -j MASQUERADE 2>/dev/null; do :; done
 }
 
 apply_foreign_exit_mode() {
@@ -9760,20 +9104,6 @@ $(render_xhttp_extra_json "          ")
 }
 EOF
     chmod 600 /etc/xray/config.json
-}
-
-render_xray_client_config() {
-    local s2_ip="$1"
-    local s2_port="$2"
-    local s2_uuid="$3"
-    local s2_pub="$4"
-    local s2_short_id="$5"
-    local s2_sni="${6:-www.microsoft.com}"
-    local s1_port="${7:-443}"
-    local s1_sni="${8:-www.microsoft.com}"
-    local s2_path="${9:-/xhttp-stream}"
-    generate_xray_reality_credentials || return 1
-    render_xray_cascade_s1_config "$s1_port" "$GEN_X_UUID" "$GEN_X_PRIV" "$GEN_X_SHORT_ID" "$s1_sni" "$s2_ip" "$s2_port" "$s2_uuid" "$s2_pub" "$s2_short_id" "$s2_sni" "$GEN_X_PATH" "$s2_path"
 }
 
 setup_cascade_xray_server2_foreign() {
@@ -19049,18 +18379,6 @@ br_snapshot() {
 }
 
 # Унифицированные обертки шлюза / каскада VLESS-XHTTP + Tailscale / Mullvad
-install_bobarev_mullvad_runtime() {
-    write_bobarev_cascade_ru_script
-}
-
-setup_vless_reality_mullvad_inbound() {
-    setup_cascade_server1_ru "$@"
-}
-
-manage_naive_mullvad_menu() {
-    manage_cascade_naive_ts_warp "$@"
-}
-
 mod_network_reset() {
  local selected='' item='' unit='' ts_exit='' ts_adv=''
  local -a items=()
@@ -20223,10 +19541,6 @@ run_full_auto_setup() {
     MODULE_CANCELED=false
 }
 
-nm_bound() {
-    return 1
-}
-
 nm_yes() {
     prompt_yn "$1" "${2:-false}"
 }
@@ -20935,7 +20249,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.20.77"}
+        headers={"User-Agent": "BobarevShell/3.22.60"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%
@@ -22371,7 +21685,6 @@ while true; do
     export TERM_COLS=$(tput cols 2>/dev/null || echo 85)
     export TERM_LINES=$(tput lines 2>/dev/null || echo 27)
     export WT_WIDTH=$((TERM_COLS < 85 ? TERM_COLS : 85))
-    export WT_HEIGHT=$((TERM_LINES < 27 ? TERM_LINES : 27))
 
     ts_main_status="Отсутствует"
     if command -v tailscale &>/dev/null; then

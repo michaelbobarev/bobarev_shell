@@ -1,9 +1,9 @@
 #!/bin/bash
-# Bobarev Shell v3.22.62 — очищенный монолитный скрипт для VPS и SBC-шлюзов с исправленным конфликтом mTLS и path-prefix в wstunnel и автосинхронизацией WS_TOKEN по CN сертификата.
+# Bobarev Shell v3.22.63 — монолитный скрипт для VPS и SBC-шлюзов с защитой автоотката L2_AUTO_FAILOVER от несуществующего usque0 в bobarev-l2-watchdog и мастере SBC.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.62"
+SCRIPT_VERSION="3.22.63"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15530,15 +15530,27 @@ if (( fails == 3 || fails == 6 )); then
     [[ "${L2_TRANSPORT:-}" == "wg-wstunnel" ]] && systemctl restart bobarev-wstunnel.service 2>/dev/null || true
     systemctl restart bobarev-l2-bridge.service || true
 elif (( fails >= 10 )) && [[ "${L2_AUTO_FAILOVER:-0}" == "1" ]] && [[ -f /etc/bobarev-router-v2/config ]]; then
-    logger -t bobarev-l2-watchdog "VPS unreachable for $fails checks (~10m); activating temporary L3 failover (bobarev-router-v2)"
-    systemctl stop bobarev-l2-bridge.service 2>/dev/null || true
-    if [[ -n "${L2_LAN_IF:-}" && -f "/etc/bobarev-l2/backup/05-bobarev-lan-${L2_LAN_IF}.network.bak" ]]; then
-        mv "/etc/bobarev-l2/backup/05-bobarev-lan-${L2_LAN_IF}.network.bak" "/etc/systemd/network/05-bobarev-lan-${L2_LAN_IF}.network"
-        networkctl reload 2>/dev/null || true
+    failover_ok=1
+    if [[ ! -f /etc/systemd/system/bobarev-router-v2.service ]]; then
+        logger -t bobarev-l2-watchdog "Skipping L3 failover: bobarev-router-v2.service unit missing"
+        failover_ok=0
+    elif grep -q 'usque0' /etc/bobarev-router-v2/config 2>/dev/null; then
+        if ! ip link show dev usque0 >/dev/null 2>&1 && ! systemctl is-active --quiet bobarev-usque-tun.service 2>/dev/null; then
+            logger -t bobarev-l2-watchdog "Skipping L3 failover: /etc/bobarev-router-v2/config requires usque0, but usque0/bobarev-usque-tun.service is absent"
+            failover_ok=0
+        fi
     fi
-    systemctl start bobarev-router-v2.service 2>/dev/null || true
-    [[ -f /etc/systemd/system/bobarev-router-dhcp.service ]] && systemctl start bobarev-router-dhcp.service 2>/dev/null || true
-    touch "$FAILOVER_MARK"
+    if (( failover_ok == 1 )); then
+        logger -t bobarev-l2-watchdog "VPS unreachable for $fails checks (~10m); activating temporary L3 failover (bobarev-router-v2)"
+        systemctl stop bobarev-l2-bridge.service 2>/dev/null || true
+        if [[ -n "${L2_LAN_IF:-}" && -f "/etc/bobarev-l2/backup/05-bobarev-lan-${L2_LAN_IF}.network.bak" ]]; then
+            mv "/etc/bobarev-l2/backup/05-bobarev-lan-${L2_LAN_IF}.network.bak" "/etc/systemd/network/05-bobarev-lan-${L2_LAN_IF}.network"
+            networkctl reload 2>/dev/null || true
+        fi
+        systemctl start bobarev-router-v2.service 2>/dev/null || true
+        [[ -f /etc/systemd/system/bobarev-router-dhcp.service ]] && systemctl start bobarev-router-dhcp.service 2>/dev/null || true
+        touch "$FAILOVER_MARK"
+    fi
     echo 0 > "$FAIL_FILE"
 fi
 L2_WD_BIN
@@ -16998,8 +17010,13 @@ l2_vxlan_setup_sbc() {
     prompt_default "Ограничение аплоада CAKE (Мбит/с, напр. 92 для канала 99 Мбит/с, 0 = без лимита):" "0" bw_up
     [[ "$MODULE_CANCELED" == true ]] && return 0
 
-    if [[ -f /etc/bobarev-router-v2/config ]] && prompt_yn "Включить авто-откат на L3 через 10 мин при падении VPS (и авто-возврат)?" "true"; then
-        auto_failover="1"
+    if [[ -f /etc/bobarev-router-v2/config ]]; then
+        if grep -q 'usque0' /etc/bobarev-router-v2/config 2>/dev/null && ! ip link show dev usque0 >/dev/null 2>&1 && ! [[ -f /etc/systemd/system/bobarev-usque-tun.service ]]; then
+            echo -e "${C_YELLOW}L3-конфиг ссылается на usque0, но usque0/bobarev-usque-tun.service отсутствует — автооткат L2_AUTO_FAILOVER отключён (0).${C_RESET}"
+            auto_failover="0"
+        elif prompt_yn "Включить авто-откат на L3 через 10 мин при падении VPS (и авто-возврат)?" "false"; then
+            auto_failover="1"
+        fi
     fi
 
     mkdir -p /etc/bobarev-l2/backup
@@ -20275,7 +20292,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.62"}
+        headers={"User-Agent": "BobarevShell/3.22.63"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

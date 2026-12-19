@@ -1,9 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.64 — монолитный скрипт для VPS и SBC-шлюзов с сохранением настроек TLS/mTLS/WebTransport wstunnel при повторном запуске мастеров L2.
+# Bobarev Shell v3.22.65 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Включает усиленную работу с конфигом L2, валидацию mTLS/CN и безопасную настройку сервиса wstunnel.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.64"
+SCRIPT_VERSION="3.22.65"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15868,6 +15869,9 @@ l2_vxlan_prepare_clean_slate() {
         systemctl disable --now bobarev-wstunnel.service 2>/dev/null || true
     else
         systemctl stop bobarev-wstunnel.service 2>/dev/null || true
+        if compgen -G "/etc/systemd/system/bobarev-wstunnel.service.d/*.conf" >/dev/null 2>&1; then
+            echo -e "${C_YELLOW}⚠ Обнаружены drop-in файлы /etc/systemd/system/bobarev-wstunnel.service.d/*.conf — проверьте, что они не переопределяют ExecStart/флаги wstunnel.${C_RESET}"
+        fi
     fi
     pkill -f "dnsmasq.*bobarev-l2-dnsmasq.pid" 2>/dev/null || true
     pkill -f "amneziawg-go.*awg-l2" 2>/dev/null || true
@@ -15879,22 +15883,104 @@ l2_vxlan_prepare_clean_slate() {
     ip -4 route flush table 177 2>/dev/null || true
 }
 
-l2_vxlan_cfg_set() {
-    local key="$1" val="$2" cfg="/etc/bobarev-l2/config"
-    [[ -f "$cfg" ]] || { mkdir -p /etc/bobarev-l2; touch "$cfg"; }
-    python3 - "$cfg" "$key" "$val" <<'PY_CFG_SET'
+l2_vxlan_cfg_get() {
+    local key="$1" cfg="${2:-/etc/bobarev-l2/config}"
+    [[ -r "$cfg" ]] || return 0
+    python3 - "$cfg" "$key" <<'PY_CFG_GET'
 import pathlib, re, sys
+p, k = pathlib.Path(sys.argv[1]), sys.argv[2]
+txt = p.read_text(encoding="utf-8", errors="replace")
+val = ""
+pat = re.compile(rf'^{re.escape(k)}=(.*)$')
+for line in txt.splitlines():
+    m = pat.match(line)
+    if not m:
+        continue
+    raw = m.group(1)
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        inner = raw[1:-1]
+        out = []
+        i = 0
+        while i < len(inner):
+            if inner[i] == "\\" and i + 1 < len(inner) and inner[i + 1] in ('\\', '"', '$', '`'):
+                out.append(inner[i + 1])
+                i += 2
+            else:
+                out.append(inner[i])
+                i += 1
+        val = "".join(out)
+    elif len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+        val = raw[1:-1]
+    else:
+        val = raw
+sys.stdout.write(val)
+PY_CFG_GET
+}
+
+l2_vxlan_cfg_set() {
+    local key="$1" val="$2" cfg="${3:-/etc/bobarev-l2/config}"
+    if [[ ! -f "$cfg" ]]; then
+        mkdir -p "$(dirname "$cfg")"
+        install -m 600 /dev/null "$cfg"
+    fi
+    python3 - "$cfg" "$key" "$val" <<'PY_CFG_SET'
+import os, pathlib, re, sys, tempfile
 p, k, v = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k):
+    raise SystemExit(f"Invalid config key: {k!r}")
+if any(ch in v for ch in ("\n", "\r", "\x00")):
+    raise SystemExit(f"Invalid control character in value for {k}")
+v_esc = v.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+line = f'{k}="{v_esc}"'
 txt = p.read_text(encoding="utf-8") if p.exists() else ""
-line = f'{k}="{v}"'
-if re.search(rf'^{re.escape(k)}=', txt, re.M):
-    txt = re.sub(rf'^{re.escape(k)}=.*$', line, txt, flags=re.M)
+pat = rf'^{re.escape(k)}=.*$'
+if re.search(pat, txt, re.M):
+    txt = re.sub(pat, lambda _: line, txt, flags=re.M)
 else:
     if txt and not txt.endswith("\n"):
         txt += "\n"
     txt += line + "\n"
-p.write_text(txt, encoding="utf-8")
+fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".config.tmp.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(txt)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
 PY_CFG_SET
+}
+
+l2_vxlan_extract_cert_cn() {
+    local cert="$1"
+    [[ -n "$cert" && -s "$cert" ]] || return 1
+    if ! command -v openssl >/dev/null 2>&1; then
+        echo -e "${C_YELLOW}⚠ openssl не найден — не могу извлечь CN из ${cert}.${C_RESET}" >&2
+        return 1
+    fi
+    if ! openssl x509 -in "$cert" -noout >/dev/null 2>&1; then
+        echo -e "${C_YELLOW}⚠ Невалидный или нечитаемый сертификат X.509 (PEM): ${cert}.${C_RESET}" >&2
+        return 1
+    fi
+    local _cn=""
+    _cn=$(openssl x509 -in "$cert" -noout -subject -nameopt sep_multiline 2>/dev/null | sed -nE 's/^[[:space:]]*CN[[:space:]]*=[[:space:]]*//p' | tail -n1 || true)
+    if [[ -z "$_cn" ]]; then
+        echo -e "${C_YELLOW}⚠ В сертификате ${cert} не найден CN.${C_RESET}" >&2
+        return 1
+    fi
+    if [[ ! "$_cn" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+        echo -e "${C_YELLOW}⚠ CN '${_cn}' в ${cert} содержит недопустимые символы для WS_TOKEN/URL-пути — автосинхронизация пропущена.${C_RESET}" >&2
+        return 1
+    fi
+    printf '%s' "$_cn"
+}
+
+l2_vxlan_clear_saved_ws_opts() {
+    unset _SAVED_WS_PROTO _SAVED_WS_ENABLE_WT _SAVED_WS_TLS_CERT _SAVED_WS_TLS_KEY _SAVED_WS_MTLS_CA _SAVED_WS_SNI _SAVED_WS_TOKEN
 }
 
 l2_vxlan_snapshot_ws_opts() {
@@ -15902,13 +15988,13 @@ l2_vxlan_snapshot_ws_opts() {
     _SAVED_WS_PROTO="" _SAVED_WS_ENABLE_WT="" _SAVED_WS_TLS_CERT=""
     _SAVED_WS_TLS_KEY="" _SAVED_WS_MTLS_CA="" _SAVED_WS_SNI="" _SAVED_WS_TOKEN=""
     [[ -r "$cfg" ]] || return 0
-    _SAVED_WS_PROTO=$(grep -E '^WS_PROTO=' "$cfg" | cut -d'"' -f2 || true)
-    _SAVED_WS_ENABLE_WT=$(grep -E '^WS_ENABLE_WT=' "$cfg" | cut -d'"' -f2 || true)
-    _SAVED_WS_TLS_CERT=$(grep -E '^WS_TLS_CERT=' "$cfg" | cut -d'"' -f2 || true)
-    _SAVED_WS_TLS_KEY=$(grep -E '^WS_TLS_KEY=' "$cfg" | cut -d'"' -f2 || true)
-    _SAVED_WS_MTLS_CA=$(grep -E '^WS_MTLS_CA=' "$cfg" | cut -d'"' -f2 || true)
-    _SAVED_WS_SNI=$(grep -E '^WS_SNI=' "$cfg" | cut -d'"' -f2 || true)
-    _SAVED_WS_TOKEN=$(grep -E '^WS_TOKEN=' "$cfg" | cut -d'"' -f2 || true)
+    _SAVED_WS_PROTO=$(l2_vxlan_cfg_get "WS_PROTO" "$cfg")
+    _SAVED_WS_ENABLE_WT=$(l2_vxlan_cfg_get "WS_ENABLE_WT" "$cfg")
+    _SAVED_WS_TLS_CERT=$(l2_vxlan_cfg_get "WS_TLS_CERT" "$cfg")
+    _SAVED_WS_TLS_KEY=$(l2_vxlan_cfg_get "WS_TLS_KEY" "$cfg")
+    _SAVED_WS_MTLS_CA=$(l2_vxlan_cfg_get "WS_MTLS_CA" "$cfg")
+    _SAVED_WS_SNI=$(l2_vxlan_cfg_get "WS_SNI" "$cfg")
+    _SAVED_WS_TOKEN=$(l2_vxlan_cfg_get "WS_TOKEN" "$cfg")
 }
 
 l2_vxlan_restore_ws_opts() {
@@ -15919,59 +16005,107 @@ l2_vxlan_restore_ws_opts() {
     [[ -n "${_SAVED_WS_TLS_KEY:-}" ]] && l2_vxlan_cfg_set "WS_TLS_KEY" "$_SAVED_WS_TLS_KEY"
     [[ -n "${_SAVED_WS_MTLS_CA:-}" ]] && l2_vxlan_cfg_set "WS_MTLS_CA" "$_SAVED_WS_MTLS_CA"
     [[ -n "${_SAVED_WS_SNI:-}" ]] && l2_vxlan_cfg_set "WS_SNI" "$_SAVED_WS_SNI"
-    if [[ "$role" != "vps" && -n "${_SAVED_WS_TLS_CERT:-}" && -s "${_SAVED_WS_TLS_CERT:-}" ]] && command -v openssl >/dev/null 2>&1; then
+    if [[ "$role" != "vps" && -n "${_SAVED_WS_TLS_CERT:-}" && -s "${_SAVED_WS_TLS_CERT:-}" ]]; then
         local _cn=""
-        _cn=$(openssl x509 -in "$_SAVED_WS_TLS_CERT" -noout -subject -nameopt sep_multiline 2>/dev/null | sed -n 's/^ *CN=//p' | head -n1 || true)
-        if [[ -n "$_cn" ]]; then
-            l2_vxlan_cfg_set "WS_TOKEN" "$_cn"
-            ws_token="$_cn"
+        if _cn=$(l2_vxlan_extract_cert_cn "$_SAVED_WS_TLS_CERT"); then
+            if [[ -z "${ws_token:-}" ]]; then
+                l2_vxlan_cfg_set "WS_TOKEN" "$_cn"
+                ws_token="$_cn"
+                echo -e "${C_GREEN}WS_TOKEN синхронизирован с CN сертификата: ${_cn}${C_RESET}"
+            elif [[ "$ws_token" != "$_cn" ]]; then
+                echo -e "${C_YELLOW}⚠ Введённый WS_TOKEN отличается от CN сертификата (${_cn}). Оставляю введённое значение; при mTLS проверьте совпадение префикса на VPS.${C_RESET}"
+            fi
         fi
     fi
+    l2_vxlan_clear_saved_ws_opts
+}
+
+l2_vxlan_systemd_escape_arg() {
+    local a="$1"
+    a="${a//\\/\\\\}"
+    a="${a//\"/\\\"}"
+    a="${a//%/%%}"
+    printf '"%s"' "$a"
 }
 
 l2_vxlan_setup_wstunnel_service() {
     local role="$1" wg_port="$2" ws_port="$3" ws_token="$4" ws_remote_host="${5:-}"
     local ws_proto="" ws_enable_wt="" ws_tls_cert="" ws_tls_key="" ws_mtls_ca="" ws_sni=""
     if [[ -r /etc/bobarev-l2/config ]]; then
-        ws_proto=$(grep -E '^WS_PROTO=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-        ws_enable_wt=$(grep -E '^WS_ENABLE_WT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-        ws_tls_cert=$(grep -E '^WS_TLS_CERT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-        ws_tls_key=$(grep -E '^WS_TLS_KEY=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-        ws_mtls_ca=$(grep -E '^WS_MTLS_CA=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-        ws_sni=$(grep -E '^WS_SNI=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        ws_proto=$(l2_vxlan_cfg_get "WS_PROTO")
+        ws_enable_wt=$(l2_vxlan_cfg_get "WS_ENABLE_WT")
+        ws_tls_cert=$(l2_vxlan_cfg_get "WS_TLS_CERT")
+        ws_tls_key=$(l2_vxlan_cfg_get "WS_TLS_KEY")
+        ws_mtls_ca=$(l2_vxlan_cfg_get "WS_MTLS_CA")
+        ws_sni=$(l2_vxlan_cfg_get "WS_SNI")
     fi
     [[ -z "$ws_proto" ]] && ws_proto="wss"
 
+    # Strict argument validation before building systemd ExecStart
+    if [[ ! "$wg_port" =~ ^[0-9]+$ || "$wg_port" -lt 1 || "$wg_port" -gt 65535 ]]; then
+        echo -e "${C_RED}Ошибка: некорректный WG_PORT='${wg_port}' (ожидается 1..65535).${C_RESET}" >&2
+        return 1
+    fi
+    if [[ ! "$ws_port" =~ ^[0-9]+$ || "$ws_port" -lt 1 || "$ws_port" -gt 65535 ]]; then
+        echo -e "${C_RED}Ошибка: некорректный WS_PORT='${ws_port}' (ожидается 1..65535).${C_RESET}" >&2
+        return 1
+    fi
+    if [[ -n "$ws_token" && ! "$ws_token" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+        echo -e "${C_RED}Ошибка: некорректный WS_TOKEN (допустимы только a-z, A-Z, 0-9, '.', '_', '-').${C_RESET}" >&2
+        return 1
+    fi
+    local _check_val=""
+    for _check_val in "$ws_tls_cert" "$ws_tls_key" "$ws_mtls_ca" "$ws_sni" "$ws_remote_host"; do
+        if [[ -n "$_check_val" && "$_check_val" =~ [[:space:]] ]]; then
+            echo -e "${C_RED}Ошибка: значение '${_check_val}' содержит пробельные символы или переводы строк.${C_RESET}" >&2
+            return 1
+        fi
+    done
+
     local tls_args=""
     if [[ -n "$ws_tls_cert" && -n "$ws_tls_key" && -s "$ws_tls_cert" && -s "$ws_tls_key" ]]; then
-        tls_args+=" --tls-certificate ${ws_tls_cert} --tls-private-key ${ws_tls_key}"
+        tls_args+=" --tls-certificate $(l2_vxlan_systemd_escape_arg "$ws_tls_cert") --tls-private-key $(l2_vxlan_systemd_escape_arg "$ws_tls_key")"
+    elif [[ -n "$ws_tls_cert" || -n "$ws_tls_key" ]]; then
+        echo -e "${C_YELLOW}⚠ Неполная пара TLS-сертификата/ключа (WS_TLS_CERT/WS_TLS_KEY) — используется встроенный сертификат wstunnel.${C_RESET}"
+    elif [[ "$role" == "vps" ]]; then
+        echo -e "${C_YELLOW}⚠ VPS wstunnel слушает публичный порт ${ws_port} со встроенным самоподписанным сертификатом — подключите свой TLS-сертификат/Let's Encrypt для защиты от активного зондирования.${C_RESET}"
     fi
 
-    local exec_cmd=""
+    local exec_cmd="" desc_mode=""
     if [[ "$role" == "vps" ]]; then
         local srv_scheme="wss"
         local wt_arg=""
-        if [[ "$ws_enable_wt" == "1" || "$ws_proto" == "wts" ]]; then
+        desc_mode="WSS"
+        if [[ "$ws_enable_wt" == "1" ]]; then
             wt_arg=" --enable-webtransport"
+            desc_mode="WSS+WTS"
             if command -v ufw >/dev/null 2>&1; then
                 ufw allow "${ws_port}/udp" comment 'Bobarev wstunnel WebTransport' >/dev/null 2>&1 || true
+            fi
+        else
+            if command -v ufw >/dev/null 2>&1; then
+                ufw delete allow "${ws_port}/udp" >/dev/null 2>&1 || true
             fi
         fi
         local mtls_arg="" prefix_arg=""
         if [[ -n "$ws_mtls_ca" && -s "$ws_mtls_ca" ]]; then
-            mtls_arg=" --tls-client-ca-certs ${ws_mtls_ca}"
-        elif [[ -n "$ws_token" ]]; then
-            prefix_arg=" --restrict-http-upgrade-path-prefix ${ws_token}"
+            mtls_arg=" --tls-client-ca-certs $(l2_vxlan_systemd_escape_arg "$ws_mtls_ca")"
+            echo -e "${C_CYAN}mTLS включён (CA: ${ws_mtls_ca}).${C_RESET}"
+        fi
+        if [[ -n "$ws_token" ]]; then
+            prefix_arg=" --restrict-http-upgrade-path-prefix $(l2_vxlan_systemd_escape_arg "$ws_token")"
         fi
         exec_cmd="/usr/local/bin/wstunnel server${wt_arg}${tls_args}${mtls_arg} --restrict-to 127.0.0.1:${wg_port}${prefix_arg} ${srv_scheme}://0.0.0.0:${ws_port}"
     else
-        local sni_arg=""
-        [[ -n "$ws_sni" ]] && sni_arg=" --tls-sni-override ${ws_sni}"
-        exec_cmd="/usr/local/bin/wstunnel client${tls_args}${sni_arg} --http-upgrade-path-prefix ${ws_token} -L udp://${wg_port}:127.0.0.1:${wg_port}?timeout_sec=0 ${ws_proto}://${ws_remote_host}:${ws_port}"
+        desc_mode="${ws_proto^^}"
+        local sni_arg="" prefix_client_arg=""
+        [[ -n "$ws_sni" ]] && sni_arg=" --tls-sni-override $(l2_vxlan_systemd_escape_arg "$ws_sni")"
+        [[ -n "$ws_token" ]] && prefix_client_arg=" --http-upgrade-path-prefix $(l2_vxlan_systemd_escape_arg "$ws_token")"
+        exec_cmd="/usr/local/bin/wstunnel client${tls_args}${sni_arg}${prefix_client_arg} -L udp://${wg_port}:127.0.0.1:${wg_port}?timeout_sec=0 ${ws_proto}://${ws_remote_host}:${ws_port}"
     fi
     cat > /etc/systemd/system/bobarev-wstunnel.service <<UNIT_WS
 [Unit]
-Description=Bobarev wstunnel (${ws_proto^^}) transport for L2 (${role})
+Description=Bobarev wstunnel (${desc_mode}) transport for L2 (${role})
 After=network-online.target
 Wants=network-online.target
 
@@ -15980,10 +16114,15 @@ Type=simple
 ExecStart=${exec_cmd}
 Restart=always
 RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
 UNIT_WS
+    chmod 600 /etc/systemd/system/bobarev-wstunnel.service
     systemctl daemon-reload
     systemctl unmask bobarev-wstunnel.service 2>/dev/null || true
     systemctl enable bobarev-wstunnel.service
@@ -15996,11 +16135,11 @@ l2_vxlan_wstunnel_settings_menu() {
         return 0
     fi
     local _role="" _wgp="" _wsp="" _wst="" _wsr=""
-    _role=$(grep -E '^ROLE=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-    _wgp=$(grep -E '^WG_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-    _wsp=$(grep -E '^WS_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-    _wst=$(grep -E '^WS_TOKEN=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-    _wsr=$(grep -E '^WS_REMOTE_HOST=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+    _role=$(l2_vxlan_cfg_get "ROLE")
+    _wgp=$(l2_vxlan_cfg_get "WG_PORT")
+    _wsp=$(l2_vxlan_cfg_get "WS_PORT")
+    _wst=$(l2_vxlan_cfg_get "WS_TOKEN")
+    _wsr=$(l2_vxlan_cfg_get "WS_REMOTE_HOST")
     [[ -z "$_role" ]] && _role="vps"
     [[ -z "$_wgp" ]] && _wgp="51822"
     [[ -z "$_wsp" ]] && _wsp="8443"
@@ -16008,12 +16147,12 @@ l2_vxlan_wstunnel_settings_menu() {
     local ws_choice=""
     while true; do
         local cur_proto="" cur_wt="" cur_cert="" cur_key="" cur_ca="" cur_sni=""
-        cur_proto=$(grep -E '^WS_PROTO=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-        cur_wt=$(grep -E '^WS_ENABLE_WT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-        cur_cert=$(grep -E '^WS_TLS_CERT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-        cur_key=$(grep -E '^WS_TLS_KEY=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-        cur_ca=$(grep -E '^WS_MTLS_CA=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-        cur_sni=$(grep -E '^WS_SNI=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        cur_proto=$(l2_vxlan_cfg_get "WS_PROTO")
+        cur_wt=$(l2_vxlan_cfg_get "WS_ENABLE_WT")
+        cur_cert=$(l2_vxlan_cfg_get "WS_TLS_CERT")
+        cur_key=$(l2_vxlan_cfg_get "WS_TLS_KEY")
+        cur_ca=$(l2_vxlan_cfg_get "WS_MTLS_CA")
+        cur_sni=$(l2_vxlan_cfg_get "WS_SNI")
         [[ -z "$cur_proto" ]] && cur_proto="wss"
 
         if ! smart_menu "wstunnel: TLS / mTLS / wts" "Роль: ${_role} | Порт: ${_wsp} | Протокол: ${cur_proto} | WT: ${cur_wt:-0}" 20 "${WT_WIDTH:-85}" 7 ws_choice             1 "Протокол: wss / wts / https"             2 "Подключить свой TLS-сертификат"             3 "Выпустить Let's Encrypt (80/tcp)"             4 "Настроить mTLS (CA + клиентские)"             5 "Показать флаги и статус сервиса"             6 "Сбросить к базовому wss://"             0 "Назад"; then
@@ -16026,6 +16165,10 @@ l2_vxlan_wstunnel_settings_menu() {
                     local wt_sel=""
                     if smart_menu "WebTransport на L2 Master" "Включить HTTP/3 QUIC (UDP ${_wsp}) параллельно с wss://?" 14 "${WT_WIDTH:-85}" 2 wt_sel                         "1" "Включить wts:// + wss:// (TCP+UDP ${_wsp})"                         "0" "Только wss:// (TCP ${_wsp})"; then
                         l2_vxlan_cfg_set "WS_ENABLE_WT" "$wt_sel"
+                        if [[ "$wt_sel" == "0" ]]; then
+                            l2_vxlan_cfg_set "WS_PROTO" "wss"
+                            command -v ufw >/dev/null 2>&1 && ufw delete allow "${_wsp}/udp" >/dev/null 2>&1 || true
+                        fi
                         l2_vxlan_setup_wstunnel_service "$_role" "$_wgp" "$_wsp" "$_wst" "$_wsr"
                         echo -e "${C_GREEN}bobarev-wstunnel.service перезапущен (WS_ENABLE_WT=${wt_sel}).${C_RESET}"
                     fi
@@ -16082,13 +16225,21 @@ l2_vxlan_wstunnel_settings_menu() {
                 fi
                 l2_vxlan_cfg_set "WS_TLS_CERT" "$in_cert"
                 l2_vxlan_cfg_set "WS_TLS_KEY" "$in_key"
-                if [[ "$_role" != "vps" ]] && command -v openssl >/dev/null 2>&1; then
+                if [[ "$_role" != "vps" ]]; then
                     local cert_cn=""
-                    cert_cn=$(openssl x509 -in "$in_cert" -noout -subject -nameopt sep_multiline 2>/dev/null | sed -n 's/^ *CN=//p' | head -n1 || true)
-                    if [[ -n "$cert_cn" && "$cert_cn" != "$_wst" ]]; then
-                        l2_vxlan_cfg_set "WS_TOKEN" "$cert_cn"
-                        _wst="$cert_cn"
-                        echo -e "${C_GREEN}WS_TOKEN синхронизирован с CN сертификата: ${cert_cn}${C_RESET}"
+                    if cert_cn=$(l2_vxlan_extract_cert_cn "$in_cert"); then
+                        if [[ -z "$_wst" ]]; then
+                            l2_vxlan_cfg_set "WS_TOKEN" "$cert_cn"
+                            _wst="$cert_cn"
+                            echo -e "${C_GREEN}WS_TOKEN синхронизирован с CN сертификата: ${cert_cn}${C_RESET}"
+                        elif [[ "$cert_cn" != "$_wst" ]]; then
+                            echo -e "${C_YELLOW}⚠ CN сертификата (${cert_cn}) отличается от текущего WS_TOKEN.${C_RESET}"
+                            if prompt_yn "Обновить WS_TOKEN на CN сертификата (${cert_cn})?" "false"; then
+                                l2_vxlan_cfg_set "WS_TOKEN" "$cert_cn"
+                                _wst="$cert_cn"
+                                echo -e "${C_GREEN}WS_TOKEN обновлён: ${cert_cn}${C_RESET}"
+                            fi
+                        fi
                     fi
                 fi
                 l2_vxlan_setup_wstunnel_service "$_role" "$_wgp" "$_wsp" "$_wst" "$_wsr"
@@ -16212,6 +16363,7 @@ extendedKeyUsage=clientAuth
                     l2_vxlan_cfg_set "WS_TLS_KEY" ""
                     l2_vxlan_cfg_set "WS_MTLS_CA" ""
                     l2_vxlan_cfg_set "WS_SNI" ""
+                    command -v ufw >/dev/null 2>&1 && ufw delete allow "${_wsp}/udp" >/dev/null 2>&1 || true
                     l2_vxlan_setup_wstunnel_service "$_role" "$_wgp" "$_wsp" "$_wst" "$_wsr"
                     echo -e "${C_GREEN}Сброшено к базовому wss:// и перезапущено.${C_RESET}"
                 fi
@@ -16262,7 +16414,9 @@ l2_vxlan_setup_ru_relay() {
         else
             echo -e "${C_YELLOW}⚠ TCP ${ws_remote_host}:${ws_port} пока не отвечает (проверь порт/фаервол на зарубежном VPS).${C_RESET}"
         fi
-        prompt_default "Секретный токен wstunnel (WS_TOKEN с Зарубежного VPS):" "" ws_token
+        local _prev_ws_tok=""
+        _prev_ws_tok=$(l2_vxlan_cfg_get "WS_TOKEN")
+        prompt_default "Секретный токен wstunnel (WS_TOKEN с Зарубежного VPS):" "${_prev_ws_tok}" ws_token
         [[ "$MODULE_CANCELED" == true || -z "$ws_token" ]] && return 0
         prompt_default "Публичный ключ WireGuard Зарубежного VPS:" "" wg_peer_pub
         [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
@@ -16417,7 +16571,11 @@ L2_GW_IP="${gw_ip}"
 L2_BW_DOWN="0"
 L2_BW_UP="0"
 CONF_L2_RU
-    l2_vxlan_restore_ws_opts "ru-relay"
+    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+        l2_vxlan_restore_ws_opts "ru-relay"
+    else
+        l2_vxlan_clear_saved_ws_opts
+    fi
     chmod 600 /etc/bobarev-l2/config
 
     l2_vxlan_write_runtime_ru
@@ -16850,7 +17008,11 @@ L2_TS_EXIT_NODE="${old_ts_exit_node:-}"
 L2_BW_DOWN="${bw_down}"
 L2_BW_UP="0"
 CONF_L2_VPS
-    l2_vxlan_restore_ws_opts "vps"
+    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+        l2_vxlan_restore_ws_opts "vps"
+    else
+        l2_vxlan_clear_saved_ws_opts
+    fi
     chmod 600 /etc/bobarev-l2/config
 
     l2_vxlan_write_runtime_vps
@@ -16959,7 +17121,9 @@ l2_vxlan_setup_sbc() {
         else
             echo -e "${C_YELLOW}⚠ TCP ${ws_remote_host}:${ws_port} пока не отвечает (проверь порт/фаервол на зарубежном VPS).${C_RESET}"
         fi
-        prompt_default "Секретный токен wstunnel (WS_TOKEN с Зарубежного VPS):" "" ws_token
+        local _prev_ws_tok=""
+        _prev_ws_tok=$(l2_vxlan_cfg_get "WS_TOKEN")
+        prompt_default "Секретный токен wstunnel (WS_TOKEN с Зарубежного VPS):" "${_prev_ws_tok}" ws_token
         [[ "$MODULE_CANCELED" == true || -z "$ws_token" ]] && return 0
         prompt_default "Публичный ключ WireGuard VPS:" "" wg_peer_pub
         [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
@@ -17116,7 +17280,11 @@ L2_AUTO_FAILOVER="${auto_failover}"
 L2_SBC_XRAY="${old_sbc_xray:-0}"
 L2_SBC_XRAY_IP="${old_sbc_xray_ip:-10.77.0.250}"
 CONF_L2_SBC
-    l2_vxlan_restore_ws_opts "sbc"
+    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+        l2_vxlan_restore_ws_opts "sbc"
+    else
+        l2_vxlan_clear_saved_ws_opts
+    fi
     chmod 600 /etc/bobarev-l2/config
 
     l2_vxlan_write_runtime_sbc
@@ -17646,22 +17814,11 @@ l2_vxlan_manage_keys() {
                 if prompt_yn "Сгенерировать новый WS_TOKEN и перезапустить wstunnel? (Нужно будет обновить токен на клиентах!)" "false"; then
                     local new_tok="" _role="" _wgp="" _wsp="" _wsr=""
                     new_tok=$(openssl rand -hex 16 2>/dev/null || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
-                    _role=$(grep -E '^ROLE=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-                    _wgp=$(grep -E '^WG_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-                    _wsp=$(grep -E '^WS_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-                    _wsr=$(grep -E '^WS_REMOTE_HOST=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-                    python3 - /etc/bobarev-l2/config "$new_tok" <<'PY_TOK'
-import pathlib, re, sys
-p, tok = pathlib.Path(sys.argv[1]), sys.argv[2]
-txt = p.read_text(encoding="utf-8")
-if re.search(r'^WS_TOKEN=', txt, re.M):
-    txt = re.sub(r'^WS_TOKEN=.*$', f'WS_TOKEN="{tok}"', txt, flags=re.M)
-else:
-    txt += f'
-WS_TOKEN="{tok}"
-'
-p.write_text(txt, encoding="utf-8")
-PY_TOK
+                    _role=$(l2_vxlan_cfg_get "ROLE")
+                    _wgp=$(l2_vxlan_cfg_get "WG_PORT")
+                    _wsp=$(l2_vxlan_cfg_get "WS_PORT")
+                    _wsr=$(l2_vxlan_cfg_get "WS_REMOTE_HOST")
+                    l2_vxlan_cfg_set "WS_TOKEN" "$new_tok"
                     l2_vxlan_setup_wstunnel_service "${_role:-vps}" "${_wgp:-51822}" "${_wsp:-8443}" "$new_tok" "${_wsr:-}"
                     echo -e "${C_GREEN}Новый WS_TOKEN: ${new_tok}${C_RESET}"
                     echo -e "${C_GREEN}bobarev-wstunnel.service перезапущен.${C_RESET}"
@@ -20330,7 +20487,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.64"}
+        headers={"User-Agent": "BobarevShell/3.22.65"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.65 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Включает усиленную работу с конфигом L2, валидацию mTLS/CN и безопасную настройку сервиса wstunnel.
+# Bobarev Shell v3.22.66 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Согласует поведение wstunnel mTLS: на сервере опускается общий prefix при активном CA, а клиент автоматически синхронизирует WS_TOKEN с CN сертификата.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.65"
+SCRIPT_VERSION="3.22.66"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16013,7 +16013,9 @@ l2_vxlan_restore_ws_opts() {
                 ws_token="$_cn"
                 echo -e "${C_GREEN}WS_TOKEN синхронизирован с CN сертификата: ${_cn}${C_RESET}"
             elif [[ "$ws_token" != "$_cn" ]]; then
-                echo -e "${C_YELLOW}⚠ Введённый WS_TOKEN отличается от CN сертификата (${_cn}). Оставляю введённое значение; при mTLS проверьте совпадение префикса на VPS.${C_RESET}"
+                echo -e "${C_CYAN}ℹ WS_TOKEN обновлён на CN клиентского сертификата (${_cn}) для совместимости с mTLS в wstunnel.${C_RESET}"
+                l2_vxlan_cfg_set "WS_TOKEN" "$_cn"
+                ws_token="$_cn"
             fi
         fi
     fi
@@ -16089,10 +16091,10 @@ l2_vxlan_setup_wstunnel_service() {
         fi
         local mtls_arg="" prefix_arg=""
         if [[ -n "$ws_mtls_ca" && -s "$ws_mtls_ca" ]]; then
+            # wstunnel automatically binds each mTLS client's upgrade path prefix to its certificate CN
             mtls_arg=" --tls-client-ca-certs $(l2_vxlan_systemd_escape_arg "$ws_mtls_ca")"
-            echo -e "${C_CYAN}mTLS включён (CA: ${ws_mtls_ca}).${C_RESET}"
-        fi
-        if [[ -n "$ws_token" ]]; then
+            echo -e "${C_CYAN}mTLS включён (CA: ${ws_mtls_ca}); wstunnel автоматически проверяет upgrade path по CN клиентского сертификата.${C_RESET}"
+        elif [[ -n "$ws_token" ]]; then
             prefix_arg=" --restrict-http-upgrade-path-prefix $(l2_vxlan_systemd_escape_arg "$ws_token")"
         fi
         exec_cmd="/usr/local/bin/wstunnel server${wt_arg}${tls_args}${mtls_arg} --restrict-to 127.0.0.1:${wg_port}${prefix_arg} ${srv_scheme}://0.0.0.0:${ws_port}"
@@ -16233,12 +16235,9 @@ l2_vxlan_wstunnel_settings_menu() {
                             _wst="$cert_cn"
                             echo -e "${C_GREEN}WS_TOKEN синхронизирован с CN сертификата: ${cert_cn}${C_RESET}"
                         elif [[ "$cert_cn" != "$_wst" ]]; then
-                            echo -e "${C_YELLOW}⚠ CN сертификата (${cert_cn}) отличается от текущего WS_TOKEN.${C_RESET}"
-                            if prompt_yn "Обновить WS_TOKEN на CN сертификата (${cert_cn})?" "false"; then
-                                l2_vxlan_cfg_set "WS_TOKEN" "$cert_cn"
-                                _wst="$cert_cn"
-                                echo -e "${C_GREEN}WS_TOKEN обновлён: ${cert_cn}${C_RESET}"
-                            fi
+                            echo -e "${C_CYAN}ℹ WS_TOKEN обновлён с прежнего значения на CN сертификата (${cert_cn}) для совместимости с mTLS в wstunnel.${C_RESET}"
+                            l2_vxlan_cfg_set "WS_TOKEN" "$cert_cn"
+                            _wst="$cert_cn"
                         fi
                     fi
                 fi
@@ -20487,7 +20486,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.65"}
+        headers={"User-Agent": "BobarevShell/3.22.66"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

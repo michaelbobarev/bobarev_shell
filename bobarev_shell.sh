@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.67 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов с уточнённой подписью пункта «Выход L2 Master (WAN/WARP/TS)».
-# Согласует поведение wstunnel mTLS: на сервере опускается общий prefix при активном CA, а клиент автоматически синхронизирует WS_TOKEN с CN сертификата.
+# Bobarev Shell v3.22.68 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Улучшает настройку L2 wstunnel mTLS на клиентах, добавляет мастер выпуска L2-узлов (mTLS + WG-пир) и автопривязку Xray на ru-relay.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.67"
+SCRIPT_VERSION="3.22.68"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16372,6 +16372,192 @@ extendedKeyUsage=clientAuth
     done
 }
 
+l2_vxlan_prompt_client_mtls_and_token() {
+    local _role_label="$1"
+    local _def_cert="" _def_key=""
+    _def_cert=$(l2_vxlan_cfg_get "WS_TLS_CERT")
+    _def_key=$(l2_vxlan_cfg_get "WS_TLS_KEY")
+    if [[ -z "$_def_cert" && -d /etc/bobarev-l2/mtls ]]; then
+        local -a _found_certs=()
+        local _mc="" _mk=""
+        while IFS= read -r _mc; do
+            [[ -n "$_mc" ]] || continue
+            _mk="${_mc%.cert.pem}.key.pem"
+            [[ -s "$_mc" && -s "$_mk" ]] && _found_certs+=("$_mc")
+        done < <(find /etc/bobarev-l2/mtls -maxdepth 1 -type f -name 'client-*.cert.pem' 2>/dev/null | sort)
+        if [[ "${#_found_certs[@]}" -ge 1 ]]; then
+            _def_cert="${_found_certs[0]}"
+            _def_key="${_def_cert%.cert.pem}.key.pem"
+            echo -e "${C_GREEN}Найден клиентский mTLS-сертификат: ${_def_cert}${C_RESET}"
+        fi
+    fi
+
+    ws_tls_cert=""
+    ws_tls_key=""
+    local _in_cert="" _in_key=""
+    prompt_default "Клиентский mTLS-сертификат (Enter — без mTLS):" "${_def_cert}" _in_cert
+    [[ "$MODULE_CANCELED" == true ]] && return 1
+    if [[ -n "$_in_cert" ]]; then
+        local _guess_key="${_def_key}"
+        [[ -z "$_guess_key" && "$_in_cert" == *.cert.pem ]] && _guess_key="${_in_cert%.cert.pem}.key.pem"
+        prompt_default "Приватный ключ клиентского mTLS-сертификата:" "${_guess_key}" _in_key
+        [[ "$MODULE_CANCELED" == true ]] && return 1
+        if [[ -s "$_in_cert" && -s "$_in_key" ]]; then
+            ws_tls_cert="$_in_cert"
+            ws_tls_key="$_in_key"
+            local _extracted_cn=""
+            if _extracted_cn=$(l2_vxlan_extract_cert_cn "$ws_tls_cert"); then
+                ws_token="$_extracted_cn"
+                echo -e "${C_GREEN}✔ mTLS-сертификат подключён для ${_role_label}; WS_TOKEN автоматически установлен по CN: ${ws_token}${C_RESET}"
+                return 0
+            fi
+            echo -e "${C_YELLOW}⚠ Не удалось автоматически извлечь валидный CN из ${ws_tls_cert} — введите WS_TOKEN вручную.${C_RESET}"
+        else
+            echo -e "${C_YELLOW}⚠ Файлы сертификата или ключа не найдены/пусты (${_in_cert}, ${_in_key}) — продолжаю без mTLS.${C_RESET}"
+        fi
+    fi
+
+    local _prev_ws_tok=""
+    _prev_ws_tok=$(l2_vxlan_cfg_get "WS_TOKEN")
+    prompt_default "Секретный токен wstunnel (при mTLS — CN сертификата этого узла; без mTLS — токен с VPS):" "${_prev_ws_tok}" ws_token
+    [[ "$MODULE_CANCELED" == true || -z "$ws_token" ]] && return 1
+    return 0
+}
+
+l2_vxlan_add_node_mtls() {
+    echo -e "${C_CYAN}=== ДОБАВЛЕНИЕ L2-УЗЛА (mTLS + WG-ПИР) НА L2 MASTER ===${C_RESET}"
+    local node_name=""
+    prompt_default "Короткое имя нового узла (например, ruvdsru; a-z, 0-9, ., _, -):" "" node_name
+    [[ "$MODULE_CANCELED" == true || -z "$node_name" ]] && return 0
+    if [[ ! "$node_name" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+        echo -e "${C_RED}Ошибка: недопустимое имя узла '${node_name}'. Допустимы только латиница, цифры, '.', '_', '-'.${C_RESET}"
+        return 1
+    fi
+
+    # Collect used last octets in 10.78.0.x (WG) and 10.77.0.x (L2)
+    local _used_wg="" _used_l2="" _next_wg="" _next_l2=""
+    _used_wg+="$(wg show wg-l2 allowed-ips 2>/dev/null | grep -oE '10\.78\.0\.[0-9]+' || true) "
+    if [[ -r /etc/wireguard/wg-l2.conf ]]; then
+        _used_wg+="$(grep -oE '10\.78\.0\.[0-9]+' /etc/wireguard/wg-l2.conf 2>/dev/null || true) "
+    fi
+    local _existing_peers=""
+    _existing_peers=$(l2_vxlan_cfg_get "WG_PEER_PUB")
+    if [[ -n "$_existing_peers" ]]; then
+        local -a _ep_arr=()
+        IFS=',' read -ra _ep_arr <<< "$_existing_peers"
+        local _i=0
+        for _i in "${!_ep_arr[@]}"; do
+            [[ -n "${_ep_arr[$_i]}" ]] && _used_wg+="10.78.0.$((_i + 2)) "
+        done
+    fi
+    _used_l2+="$(ip -4 neigh show dev vxlan0 2>/dev/null | grep -oE '^10\.77\.0\.[0-9]+' || true) "
+    if [[ -r /etc/bobarev-l2/config ]]; then
+        _used_l2+="$(grep -oE '10\.77\.0\.[0-9]+' /etc/bobarev-l2/config 2>/dev/null || true) "
+    fi
+    local _o=2
+    for _o in $(seq 2 49); do
+        if [[ -z "$_next_wg" && " ${_used_wg} " != *" 10.78.0.${_o} "* ]]; then
+            _next_wg="10.78.0.${_o}"
+        fi
+        if [[ -z "$_next_l2" && " ${_used_l2} " != *" 10.77.0.${_o} "* ]]; then
+            _next_l2="10.77.0.${_o}"
+        fi
+        [[ -n "$_next_wg" && -n "$_next_l2" ]] && break
+    done
+    [[ -z "$_next_wg" ]] && _next_wg="10.78.0.2"
+    [[ -z "$_next_l2" ]] && _next_l2="10.77.0.2"
+
+    local wg_ip="$_next_wg" l2_ip="$_next_l2"
+    prompt_default "WG IP для узла ${node_name}:" "$_next_wg" wg_ip
+    [[ "$MODULE_CANCELED" == true ]] && return 0
+    prompt_default "L2 IP для узла ${node_name}:" "$_next_l2" l2_ip
+    [[ "$MODULE_CANCELED" == true ]] && return 0
+
+    local ck="/etc/bobarev-l2/mtls/client-${node_name}.key.pem"
+    local cc="/etc/bobarev-l2/mtls/client-${node_name}.cert.pem"
+    local cr="/etc/bobarev-l2/mtls/client-${node_name}.csr"
+    local ca_cert="/etc/bobarev-l2/mtls/ca.cert.pem"
+    local ca_key="/etc/bobarev-l2/mtls/ca.key.pem"
+    local cert_status="не создан (CA отсутствует)"
+
+    if [[ -s "$ca_cert" && -s "$ca_key" ]]; then
+        mkdir -p /etc/bobarev-l2/mtls
+        chmod 700 /etc/bobarev-l2/mtls
+        if [[ -s "$ck" && -s "$cc" ]]; then
+            echo -e "${C_YELLOW}Сертификат для '${node_name}' уже существует (${cc}) — пропускаю перегенерацию.${C_RESET}"
+            cert_status="существует"
+        else
+            local ext_cnf="/etc/bobarev-l2/mtls/client_ext_${node_name}.cnf"
+            openssl genrsa -out "$ck" 2048 2>/dev/null
+            chmod 600 "$ck"
+            openssl req -new -key "$ck" -subj "/CN=${node_name}" -out "$cr" 2>/dev/null
+            printf "basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n" > "$ext_cnf"
+            openssl x509 -req -in "$cr" -CA "$ca_cert" -CAkey "$ca_key" -CAcreateserial \
+                -extfile "$ext_cnf" -out "$cc" -days 825 -sha256 2>/dev/null
+            rm -f "$cr" "$ext_cnf"
+            if openssl verify -CAfile "$ca_cert" "$cc" >/dev/null 2>&1; then
+                cert_status="создан и проверен (openssl verify OK, 825 дн.)"
+                echo -e "${C_GREEN}✔ mTLS-сертификат создан и прошёл проверку: ${cc}${C_RESET}"
+            else
+                cert_status="ошибка проверки openssl verify"
+                echo -e "${C_RED}⚠ Сертификат создан, но openssl verify вернул ошибку: ${cc}${C_RESET}"
+            fi
+        fi
+    else
+        echo -e "${C_YELLOW}⚠ CA не найден (${ca_cert} / ${ca_key}) — выпуск mTLS-сертификата пропущен.${C_RESET}"
+    fi
+
+    local new_pub=""
+    prompt_default "Публичный ключ WireGuard узла ${node_name} (Enter — добавить позже):" "" new_pub
+    [[ "$MODULE_CANCELED" == true ]] && return 0
+    new_pub="${new_pub//[[:space:]]/}"
+
+    local peer_status="пропущен (ключ не указан)"
+    if [[ -n "$new_pub" ]]; then
+        if ip link show dev wg-l2 >/dev/null 2>&1 && command -v wg >/dev/null 2>&1; then
+            wg set wg-l2 peer "$new_pub" allowed-ips "${wg_ip}/32" persistent-keepalive 25 2>/dev/null || true
+        fi
+        if [[ -f /etc/wireguard/wg-l2.conf ]]; then
+            if ! grep -qF "$new_pub" /etc/wireguard/wg-l2.conf 2>/dev/null; then
+                cat >> /etc/wireguard/wg-l2.conf <<EOF_WG_ADD_PEER
+
+[Peer]
+# ${node_name} (${l2_ip})
+PublicKey = ${new_pub}
+AllowedIPs = ${wg_ip}/32
+PersistentKeepalive = 25
+EOF_WG_ADD_PEER
+            fi
+        fi
+        local updated_peers="$_existing_peers"
+        if [[ -z "$updated_peers" ]]; then
+            updated_peers="$new_pub"
+        elif [[ ",${updated_peers}," != *",${new_pub},"* ]]; then
+            updated_peers="${updated_peers},${new_pub}"
+        fi
+        l2_vxlan_cfg_set "WG_PEER_PUB" "$updated_peers"
+        peer_status="добавлен (${wg_ip}/32)"
+    fi
+
+    local master_wg_pub="<не найден>"
+    if [[ -s /etc/bobarev-l2/wg.key ]] && command -v wg >/dev/null 2>&1; then
+        master_wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key 2>/dev/null || echo "<не найден>")
+    fi
+    local ws_port_cur=""
+    ws_port_cur=$(l2_vxlan_cfg_get "WS_PORT")
+
+    echo ""
+    echo -e "${C_CYAN}=== СВОДКА ДЛЯ НАСТРОЙКИ УЗЛА '${node_name}' ===${C_RESET}"
+    echo -e "  Узел / CN / WS_TOKEN:  ${C_GREEN}${node_name}${C_RESET}"
+    echo -e "  WG IP (10.78.0.x):     ${C_GREEN}${wg_ip}${C_RESET}"
+    echo -e "  L2 IP (10.77.0.x):     ${C_GREEN}${l2_ip}${C_RESET}"
+    echo -e "  Порт wstunnel:         ${C_GREEN}${ws_port_cur:-443}${C_RESET}"
+    echo -e "  WG pubkey Master:      ${C_GREEN}${master_wg_pub}${C_RESET}"
+    echo -e "  mTLS-сертификат:       ${C_CYAN}${cc}${C_RESET} (${cert_status})"
+    echo -e "  mTLS-ключ:             ${C_CYAN}${ck}${C_RESET}"
+    echo -e "  WG-пир на Master:      ${C_GREEN}${peer_status}${C_RESET}"
+}
+
 l2_vxlan_setup_ru_relay() {
     echo -e "${C_CYAN}=== НАСТРОЙКА VPS РФ (КАСКАД: VLESS-XRAY -> L2 VXLAN -> ЗАРУБЕЖНЫЙ VPS) ===${C_RESET}"
     local t_choice="tailscale"
@@ -16382,7 +16568,7 @@ l2_vxlan_setup_ru_relay() {
         "wg-wstunnel" "WireGuard + wstunnel (TCP 8443, если убили UDP)" || return 0
 
     local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_endpoint="" wg_local_ip="10.78.0.2" wg_port="51822"
-    local ws_port="8443" ws_token="" ws_remote_host=""
+    local ws_port="8443" ws_token="" ws_remote_host="" ws_tls_cert="" ws_tls_key=""
     local awg_pub="" awg_peer_pub="" awg_endpoint="" awg_params="" awg_local_ip="10.78.0.2"
     local awg_s1="45" awg_s2="90" awg_h1="101234567" awg_h2="301234567" awg_h3="501234567" awg_h4="701234567"
     local default_mtu="1220"
@@ -16413,10 +16599,7 @@ l2_vxlan_setup_ru_relay() {
         else
             echo -e "${C_YELLOW}⚠ TCP ${ws_remote_host}:${ws_port} пока не отвечает (проверь порт/фаервол на зарубежном VPS).${C_RESET}"
         fi
-        local _prev_ws_tok=""
-        _prev_ws_tok=$(l2_vxlan_cfg_get "WS_TOKEN")
-        prompt_default "Секретный токен wstunnel (WS_TOKEN с Зарубежного VPS):" "${_prev_ws_tok}" ws_token
-        [[ "$MODULE_CANCELED" == true || -z "$ws_token" ]] && return 0
+        l2_vxlan_prompt_client_mtls_and_token "VPS РФ (ru-relay)" || return 0
         prompt_default "Публичный ключ WireGuard Зарубежного VPS:" "" wg_peer_pub
         [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
         prompt_default "Локальный UDP-порт WireGuard (совпадает с сервером):" "51822" wg_port
@@ -16522,7 +16705,7 @@ l2_vxlan_setup_ru_relay() {
         fi
     fi
 
-    prompt_default "Локальный L2-адрес этого VPS РФ (вне DHCP-пула .50-.150):" "$ru_ip" ru_ip
+    prompt_default "Локальный L2-адрес этого VPS РФ (уникальный, напр. с тем же суффиксом, что 10.78.0.x, вне .50-.150):" "$ru_ip" ru_ip
     [[ "$MODULE_CANCELED" == true ]] && return 0
     prompt_default "Шлюз Зарубежного VPS (L2 Master):" "10.77.0.1" gw_ip
     [[ "$MODULE_CANCELED" == true ]] && return 0
@@ -16572,6 +16755,8 @@ L2_BW_UP="0"
 CONF_L2_RU
     if [[ "$t_choice" == "wg-wstunnel" ]]; then
         l2_vxlan_restore_ws_opts "ru-relay"
+        [[ -n "$ws_tls_cert" ]] && l2_vxlan_cfg_set "WS_TLS_CERT" "$ws_tls_cert"
+        [[ -n "$ws_tls_key" ]] && l2_vxlan_cfg_set "WS_TLS_KEY" "$ws_tls_key"
     else
         l2_vxlan_clear_saved_ws_opts
     fi
@@ -16639,7 +16824,15 @@ TIMER_L2_RU_WD
         l2_vxlan_bind_xray "$ru_ip"
         echo -e "${C_GREEN}Xray (/etc/xray/config.json) привязан к L2-выходу (${ru_ip}) и перезапущен!${C_RESET}"
     else
-        echo -e "${C_YELLOW}Файл /etc/xray/config.json не найден. Установите VLESS (Пункт 2 -> 1) и повторно запустите этот пункт для привязки Xray.${C_RESET}"
+        if prompt_yn "Файл /etc/xray/config.json не найден. Установить VLESS-XHTTP сейчас и сразу привязать его к L2 (${ru_ip})?" "true"; then
+            setup_standalone_vless_unified || true
+            if [[ -f /etc/xray/config.json ]]; then
+                l2_vxlan_bind_xray "$ru_ip"
+                echo -e "${C_GREEN}Xray (/etc/xray/config.json) установлен, привязан к L2-выходу (${ru_ip}) и перезапущен!${C_RESET}"
+            fi
+        else
+            echo -e "${C_YELLOW}Пропущено. После установки VLESS-XHTTP повторно запустите этот пункт для привязки Xray к ${ru_ip}.${C_RESET}"
+        fi
     fi
 
     echo -e "${C_BLUE}Проверка выхода в интернет через L2 VXLAN (${ru_ip} -> ${gw_ip}):${C_RESET}"
@@ -17089,7 +17282,7 @@ l2_vxlan_setup_sbc() {
         "wg-wstunnel" "WireGuard + wstunnel (TCP 8443, если убили UDP)" || return 0
 
     local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_endpoint="" wg_local_ip="10.78.0.2" wg_port="51822"
-    local ws_port="8443" ws_token="" ws_remote_host=""
+    local ws_port="8443" ws_token="" ws_remote_host="" ws_tls_cert="" ws_tls_key=""
     local awg_pub="" awg_peer_pub="" awg_endpoint="" awg_params="" awg_local_ip="10.78.0.2"
     local awg_s1="45" awg_s2="90" awg_h1="101234567" awg_h2="301234567" awg_h3="501234567" awg_h4="701234567"
     local default_mtu="1220"
@@ -17120,10 +17313,7 @@ l2_vxlan_setup_sbc() {
         else
             echo -e "${C_YELLOW}⚠ TCP ${ws_remote_host}:${ws_port} пока не отвечает (проверь порт/фаервол на зарубежном VPS).${C_RESET}"
         fi
-        local _prev_ws_tok=""
-        _prev_ws_tok=$(l2_vxlan_cfg_get "WS_TOKEN")
-        prompt_default "Секретный токен wstunnel (WS_TOKEN с Зарубежного VPS):" "${_prev_ws_tok}" ws_token
-        [[ "$MODULE_CANCELED" == true || -z "$ws_token" ]] && return 0
+        l2_vxlan_prompt_client_mtls_and_token "SBC" || return 0
         prompt_default "Публичный ключ WireGuard VPS:" "" wg_peer_pub
         [[ "$MODULE_CANCELED" == true || -z "$wg_peer_pub" ]] && return 0
         prompt_default "Локальный UDP-порт WireGuard (совпадает с сервером):" "51822" wg_port
@@ -17281,6 +17471,8 @@ L2_SBC_XRAY_IP="${old_sbc_xray_ip:-10.77.0.250}"
 CONF_L2_SBC
     if [[ "$t_choice" == "wg-wstunnel" ]]; then
         l2_vxlan_restore_ws_opts "sbc"
+        [[ -n "$ws_tls_cert" ]] && l2_vxlan_cfg_set "WS_TLS_CERT" "$ws_tls_cert"
+        [[ -n "$ws_tls_key" ]] && l2_vxlan_cfg_set "WS_TLS_KEY" "$ws_tls_key"
     else
         l2_vxlan_clear_saved_ws_opts
     fi
@@ -17843,7 +18035,7 @@ l2_vxlan_manage_keys() {
 manage_l2_vxlan_bridge_menu() {
     local l2_choice=""
     while true; do
-        if ! smart_menu "L2 VXLAN мост (Master <-> SBC)" "Мост LAN/SBC <-> Выходной сервер (TS / AWG / WG / WSS):" 22 "${WT_WIDTH:-85}" 11 l2_choice \
+        if ! smart_menu "L2 VXLAN мост (Master <-> SBC)" "Мост LAN/SBC <-> Выходной сервер (TS / AWG / WG / WSS):" 23 "${WT_WIDTH:-85}" 12 l2_choice \
             1 "Выходной сервер (L2 Master)" \
             2 "Входной SBC (L2 Client br0)" \
             3 "Выход L2 Master (WAN/WARP/TS)" \
@@ -17854,6 +18046,7 @@ manage_l2_vxlan_bridge_menu() {
             8 "Тюнинг L2 (BBR, CAKE, IRQ)" \
             9 "Adblock DNS на 10.77.0.1" \
             10 "Xray на SBC -> L2 br0" \
+            11 "Добавить L2-узел (mTLS + пир)" \
             0 "Назад"; then
             return 0
         fi
@@ -17879,6 +18072,7 @@ manage_l2_vxlan_bridge_menu() {
                 ;;
             9) l2_vxlan_setup_adblock_dns_vps || true; pause_enter ;;
             10) l2_vxlan_toggle_sbc_xray || true; pause_enter ;;
+            11) l2_vxlan_add_node_mtls || true; pause_enter ;;
         esac
     done
 }
@@ -17886,7 +18080,7 @@ manage_l2_vxlan_bridge_menu() {
 manage_l2_vxlan_cascade_menu() {
     local c_choice=""
     while true; do
-        if ! smart_menu "Каскад: VLESS + L2 VXLAN" "Цепочка: Входной (VLESS) -> L2 -> Выходной (L2 Master):" 20 "${WT_WIDTH:-85}" 9 c_choice \
+        if ! smart_menu "Каскад: VLESS + L2 VXLAN" "Цепочка: Входной (VLESS) -> L2 -> Выходной (L2 Master):" 21 "${WT_WIDTH:-85}" 10 c_choice \
             1 "Выходной сервер (L2 Master)" \
             2 "Входной сервер (VLESS -> L2)" \
             3 "Выход L2 Master (WAN/WARP/TS)" \
@@ -17895,6 +18089,7 @@ manage_l2_vxlan_cascade_menu() {
             6 "Остановить L2 / отвязать Xray" \
             7 "Ключи и токены L2" \
             8 "Xray на SBC -> L2 br0" \
+            9 "Добавить L2-узел (mTLS + пир)" \
             0 "Назад"; then
             return 0
         fi
@@ -17908,6 +18103,7 @@ manage_l2_vxlan_cascade_menu() {
             6) l2_vxlan_switch_to_l3 || true; pause_enter ;;
             7) l2_vxlan_manage_keys || true ;;
             8) l2_vxlan_toggle_sbc_xray || true; pause_enter ;;
+            9) l2_vxlan_add_node_mtls || true; pause_enter ;;
         esac
     done
 }
@@ -20486,7 +20682,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.67"}
+        headers={"User-Agent": "BobarevShell/3.22.68"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%
@@ -21867,7 +22063,7 @@ menu_connections_proxies() {
             "8" "Отдельный шлюз Cloudflare MASQUE (usque0 TUN + SOCKS5 :1080)" \
             "9" "Аварийный канал XDNS (VLESS + mKCP поверх DNS 53/udp)" \
             "10" "Прозрачный Xray-релей (РФ 443 -> IPv6/IPv4 -> Зарубеж PQC)" \
-            "11" "Каскад / Шлюз: VLESS-XHTTP + L2 VXLAN (Tailscale)" \
+            "11" "Каскад / Шлюз: VLESS-XHTTP + L2 VXLAN" \
             "0" "⬅ Назад"; then
             return 0
         fi

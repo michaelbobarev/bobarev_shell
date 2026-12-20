@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.70 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Логически переупорядочивает оба L2-меню (Master/выход -> узлы -> клиенты -> ключи -> диагностика -> остановка) с сохранением всех предыдущих фиксов L2 и mTLS.
+# Bobarev Shell v3.22.71 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Добавляет однострочные invite-строки (l2i1:/l2i1e:) для безопасного подключения узлов L2 wstunnel mTLS без пересылки файлов.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.70"
+SCRIPT_VERSION="3.22.71"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16372,6 +16372,214 @@ extendedKeyUsage=clientAuth
     done
 }
 
+l2_vxlan_build_invite() {
+    local cn="$1" wg_ip="$2" l2_ip="$3" host="$4" port="$5" master_pub="$6" cert_path="$7" key_path="$8" pass="${9:-}"
+    local b64=""
+    if [[ ! -s "$cert_path" || ! -s "$key_path" ]]; then
+        echo -e "${C_RED}Ошибка: отсутствуют файлы сертификата/ключа для invite (${cert_path}, ${key_path}).${C_RESET}" >&2
+        return 1
+    fi
+    if [[ -n "$pass" ]]; then
+        b64=$(
+            python3 - "$cn" "$wg_ip" "$l2_ip" "$host" "$port" "$master_pub" "$cert_path" "$key_path" <<'PY_INV_BUILD' | _INVITE_PASS="$pass" openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:_INVITE_PASS | base64 -w0
+import io, json, sys, tarfile
+cn, wg_ip, l2_ip, host, port, master_pub, cert_path, key_path = sys.argv[1:9]
+meta = json.dumps({
+    "cn": cn,
+    "wg_ip": wg_ip,
+    "l2_ip": l2_ip,
+    "host": host,
+    "port": str(port),
+    "master_wg_pubkey": master_pub,
+}, separators=(",", ":")).encode("utf-8")
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    for name, data, mode in (
+        ("meta.json", meta, 0o600),
+        ("client.cert.pem", open(cert_path, "rb").read(), 0o644),
+        ("client.key.pem", open(key_path, "rb").read(), 0o600),
+    ):
+        ti = tarfile.TarInfo(name=name)
+        ti.size = len(data)
+        ti.mode = mode
+        tf.addfile(ti, io.BytesIO(data))
+sys.stdout.buffer.write(buf.getvalue())
+PY_INV_BUILD
+        ) || return 1
+        printf 'l2i1e:%s' "$b64"
+    else
+        b64=$(
+            python3 - "$cn" "$wg_ip" "$l2_ip" "$host" "$port" "$master_pub" "$cert_path" "$key_path" <<'PY_INV_BUILD_PLAIN' | base64 -w0
+import io, json, sys, tarfile
+cn, wg_ip, l2_ip, host, port, master_pub, cert_path, key_path = sys.argv[1:9]
+meta = json.dumps({
+    "cn": cn,
+    "wg_ip": wg_ip,
+    "l2_ip": l2_ip,
+    "host": host,
+    "port": str(port),
+    "master_wg_pubkey": master_pub,
+}, separators=(",", ":")).encode("utf-8")
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    for name, data, mode in (
+        ("meta.json", meta, 0o600),
+        ("client.cert.pem", open(cert_path, "rb").read(), 0o644),
+        ("client.key.pem", open(key_path, "rb").read(), 0o600),
+    ):
+        ti = tarfile.TarInfo(name=name)
+        ti.size = len(data)
+        ti.mode = mode
+        tf.addfile(ti, io.BytesIO(data))
+sys.stdout.buffer.write(buf.getvalue())
+PY_INV_BUILD_PLAIN
+        ) || return 1
+        printf 'l2i1:%s' "$b64"
+    fi
+}
+
+l2_vxlan_import_invite() {
+    local raw_inv="$1" pass_opt="${2:-}"
+    local mtls_dir="${L2_MTLS_DIR:-/etc/bobarev-l2/mtls}"
+    # Strip accidental whitespace/newlines from terminal paste
+    raw_inv="${raw_inv//[[:space:]]/}"
+    local is_enc=0 payload=""
+    if [[ "$raw_inv" == l2i1e:* ]]; then
+        is_enc=1
+        payload="${raw_inv#l2i1e:}"
+    elif [[ "$raw_inv" == l2i1:* ]]; then
+        is_enc=0
+        payload="${raw_inv#l2i1:}"
+    else
+        echo -e "${C_RED}Ошибка: неверный префикс invite-строки (ожидается l2i1: или l2i1e:).${C_RESET}" >&2
+        return 1
+    fi
+    if [[ -z "$payload" ]]; then
+        echo -e "${C_RED}Ошибка: пустое содержимое invite-строки.${C_RESET}" >&2
+        return 1
+    fi
+
+    local inv_pass="$pass_opt"
+    if [[ "$is_enc" -eq 1 && -z "$inv_pass" ]]; then
+        read -rsp "Пароль для расшифровки invite (l2i1e:): " inv_pass
+        echo ""
+        if [[ -z "$inv_pass" ]]; then
+            echo -e "${C_RED}Ошибка: пароль не введён.${C_RESET}" >&2
+            return 1
+        fi
+    fi
+
+    local tmp_dir=""
+    tmp_dir=$(mktemp -d)
+    chmod 700 "$tmp_dir"
+    trap 'rm -rf "'"$tmp_dir"'"' RETURN
+
+    if ! printf '%s' "$payload" | base64 -d > "${tmp_dir}/in.bin" 2>/dev/null; then
+        echo -e "${C_RED}Ошибка: некорректный base64 в invite-строке.${C_RESET}" >&2
+        return 1
+    fi
+
+    local tgz="${tmp_dir}/in.bin"
+    if [[ "$is_enc" -eq 1 ]]; then
+        tgz="${tmp_dir}/in.tar.gz"
+        if ! _INVITE_PASS="$inv_pass" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:_INVITE_PASS -in "${tmp_dir}/in.bin" -out "$tgz" 2>/dev/null; then
+            echo -e "${C_RED}Ошибка расшифровки invite-строки (неверный пароль или повреждённые данные).${C_RESET}" >&2
+            return 1
+        fi
+    fi
+
+    local parsed=""
+    if ! parsed=$(python3 - "$tgz" "$tmp_dir" <<'PY_INV_EXTRACT'
+import ipaddress, json, os, re, sys, tarfile
+
+tgz_path, out_dir = sys.argv[1], sys.argv[2]
+allowed = {"meta.json", "client.cert.pem", "client.key.pem"}
+seen = set()
+
+try:
+    with tarfile.open(tgz_path, "r:gz") as tf:
+        for m in tf.getmembers():
+            name = m.name
+            if name not in allowed or name.startswith("/") or ".." in name.split("/") or not m.isfile():
+                raise SystemExit(f"Unsafe or unexpected archive member: {name!r}")
+            if name in seen:
+                raise SystemExit(f"Duplicate archive member: {name!r}")
+            seen.add(name)
+            fobj = tf.extractfile(m)
+            if fobj is None:
+                raise SystemExit(f"Cannot read member: {name!r}")
+            target = os.path.join(out_dir, name)
+            with open(target, "wb") as out:
+                out.write(fobj.read())
+            os.chmod(target, 0o600)
+except tarfile.TarError as exc:
+    raise SystemExit(f"Invalid tar.gz archive: {exc}")
+
+missing = allowed - seen
+if missing:
+    raise SystemExit(f"Missing required files in invite: {sorted(missing)}")
+
+meta = json.loads(open(os.path.join(out_dir, "meta.json"), "r", encoding="utf-8").read())
+cn = str(meta.get("cn", "")).strip()
+wg_ip = str(meta.get("wg_ip", "")).strip()
+l2_ip = str(meta.get("l2_ip", "")).strip()
+host = str(meta.get("host", "")).strip()
+port = str(meta.get("port", "")).strip()
+master_pub = str(meta.get("master_wg_pubkey", "")).strip()
+
+if not re.fullmatch(r"[A-Za-z0-9._-]+", cn):
+    raise SystemExit(f"Invalid cn: {cn!r}")
+ipaddress.IPv4Address(wg_ip)
+ipaddress.IPv4Address(l2_ip)
+if not re.fullmatch(r"[0-9]+", port) or not (1 <= int(port) <= 65535):
+    raise SystemExit(f"Invalid port: {port!r}")
+if host and re.search(r"\s", host):
+    raise SystemExit(f"Invalid host: {host!r}")
+if not master_pub or re.search(r"\s", master_pub):
+    raise SystemExit("Missing or invalid master_wg_pubkey")
+
+for val in (cn, wg_ip, l2_ip, host, port, master_pub):
+    if "\n" in val or "\r" in val or "\t" in val:
+        raise SystemExit("Control char in invite metadata")
+
+print("\t".join([cn, wg_ip, l2_ip, host, port, master_pub]))
+PY_INV_EXTRACT
+    ); then
+        echo -e "${C_RED}Ошибка проверки содержимого invite-строки.${C_RESET}" >&2
+        return 1
+    fi
+
+    local inv_cn="" inv_wg_ip="" inv_l2_ip="" inv_host="" inv_port="" inv_pub=""
+    IFS=$'\t' read -r inv_cn inv_wg_ip inv_l2_ip inv_host inv_port inv_pub <<< "$parsed"
+
+    local extracted_cn=""
+    if ! extracted_cn=$(l2_vxlan_extract_cert_cn "${tmp_dir}/client.cert.pem"); then
+        echo -e "${C_RED}Ошибка: клиентский сертификат в invite не прошёл проверку CN.${C_RESET}" >&2
+        return 1
+    fi
+    if [[ "$extracted_cn" != "$inv_cn" ]]; then
+        echo -e "${C_RED}Ошибка: CN сертификата (${extracted_cn}) не совпадает с meta.json (${inv_cn}).${C_RESET}" >&2
+        return 1
+    fi
+
+    mkdir -p "$mtls_dir"
+    chmod 700 "$mtls_dir"
+    local dst_cert="${mtls_dir}/client-${inv_cn}.cert.pem"
+    local dst_key="${mtls_dir}/client-${inv_cn}.key.pem"
+    install -m 644 "${tmp_dir}/client.cert.pem" "$dst_cert"
+    install -m 600 "${tmp_dir}/client.key.pem" "$dst_key"
+
+    INVITE_CN="$inv_cn"
+    INVITE_WG_IP="$inv_wg_ip"
+    INVITE_L2_IP="$inv_l2_ip"
+    INVITE_HOST="$inv_host"
+    INVITE_PORT="$inv_port"
+    INVITE_MASTER_PUB="$inv_pub"
+    INVITE_CERT_PATH="$dst_cert"
+    INVITE_KEY_PATH="$dst_key"
+    return 0
+}
+
 l2_vxlan_prompt_client_mtls_and_token() {
     local _role_label="$1"
     local _def_cert="" _def_key=""
@@ -16574,24 +16782,79 @@ EOF_WG_ADD_PEER
     echo -e "  mTLS-сертификат:       ${C_CYAN}${cc}${C_RESET} (${cert_status})"
     echo -e "  mTLS-ключ:             ${C_CYAN}${ck}${C_RESET}"
     echo -e "  WG-пир на Master:      ${C_GREEN}${peer_status}${C_RESET}"
+
+    if [[ -s "$cc" && -s "$ck" && "$master_wg_pub" != "<не найден>" ]]; then
+        local inv_host_def="" inv_host="" inv_pass="" inv_str=""
+        inv_host_def=$(l2_vxlan_cfg_get "WS_REMOTE_HOST")
+        [[ -z "$inv_host_def" ]] && inv_host_def=$(curl -4 -sS --max-time 3 https://ifconfig.me 2>/dev/null || true)
+        prompt_default "IP или домен этого L2 Master для invite-строки:" "${inv_host_def}" inv_host
+        if [[ "$MODULE_CANCELED" != true && -n "$inv_host" ]]; then
+            echo -e "${C_CYAN}Одноразовый пароль для шифрования invite (Enter — без шифрования, префикс l2i1:):${C_RESET}"
+            read -rsp "Пароль (не отображается): " inv_pass || true
+            echo ""
+            if inv_str=$(l2_vxlan_build_invite "$node_name" "$wg_ip" "$l2_ip" "$inv_host" "${ws_port_cur:-443}" "$master_wg_pub" "$cc" "$ck" "$inv_pass"); then
+                echo ""
+                echo -e "${C_GREEN}=== INVITE-СТРОКА ДЛЯ '${node_name}' (одной строкой) ===${C_RESET}"
+                printf '%s
+' "$inv_str"
+                echo -e "${C_YELLOW}Вставьте эту строку на новом узле (ru-relay или SBC) через обычный терминал — файлы копировать не нужно.${C_RESET}"
+            fi
+        fi
+    fi
 }
 
 l2_vxlan_setup_ru_relay() {
     echo -e "${C_CYAN}=== НАСТРОЙКА VPS РФ (КАСКАД: VLESS-XRAY -> L2 VXLAN -> ЗАРУБЕЖНЫЙ VPS) ===${C_RESET}"
-    local t_choice="tailscale"
-    smart_menu "Транспорт под L2 VXLAN (VPS РФ)" "Выберите нижний шифрованный транспорт:" 16 "${WT_WIDTH:-85}" 4 t_choice \
-        "tailscale" "Tailscale P2P (простой, NAT traversal, MTU 1220)" \
-        "amneziawg" "AmneziaWG (обфускация от ТСПУ/DPI, 1 UDP-порт, MTU 1370)" \
-        "wireguard" "Ядерный WireGuard (макс. скорость, MTU 1370)" \
-        "wg-wstunnel" "WireGuard + wstunnel (TCP 8443, если убили UDP)" || return 0
-
+    local t_choice="tailscale" _invite_used=0 _raw_invite=""
     local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_endpoint="" wg_local_ip="10.78.0.2" wg_port="51822"
     local ws_port="8443" ws_token="" ws_remote_host="" ws_tls_cert="" ws_tls_key=""
     local awg_pub="" awg_peer_pub="" awg_endpoint="" awg_params="" awg_local_ip="10.78.0.2"
     local awg_s1="45" awg_s2="90" awg_h1="101234567" awg_h2="301234567" awg_h3="501234567" awg_h4="701234567"
-    local default_mtu="1220"
+    local default_mtu="1220" _inv_l2_ip=""
 
-    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+    echo -e "${C_CYAN}Есть invite-строка с L2 Master (l2i1:... / l2i1e:...)? Вставьте её ниже или нажмите Enter для ручного мастера:${C_RESET}"
+    read -r _raw_invite || true
+    if [[ -n "${_raw_invite//[[:space:]]/}" ]]; then
+        if l2_vxlan_import_invite "$_raw_invite"; then
+            _invite_used=1
+            t_choice="wg-wstunnel"
+            default_mtu="1370"
+            ws_token="$INVITE_CN"
+            ws_tls_cert="$INVITE_CERT_PATH"
+            ws_tls_key="$INVITE_KEY_PATH"
+            ws_remote_host="$INVITE_HOST"
+            ws_port="$INVITE_PORT"
+            wg_local_ip="$INVITE_WG_IP"
+            _inv_l2_ip="$INVITE_L2_IP"
+            wg_peer_pub="$INVITE_MASTER_PUB"
+            wg_port="51822"
+            wg_endpoint="127.0.0.1:${wg_port}"
+            if ! command -v wg >/dev/null 2>&1; then
+                apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
+            fi
+            ensure_wstunnel_installed || return 1
+            mkdir -p /etc/bobarev-l2
+            if [[ ! -s /etc/bobarev-l2/wg.key ]]; then
+                wg genkey | tee /etc/bobarev-l2/wg.key >/dev/null
+                chmod 600 /etc/bobarev-l2/wg.key
+            fi
+            wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
+            echo -e "${C_GREEN}✔ Invite импортирован: узел=${ws_token}, WG=${wg_local_ip}, L2=${_inv_l2_ip}, Master=${ws_remote_host}:${ws_port}${C_RESET}"
+            echo -e "Публичный ключ WireGuard этого VPS РФ (добавьте на L2 Master): ${C_GREEN}${wg_pub}${C_RESET}"
+        else
+            return 1
+        fi
+    else
+        smart_menu "Транспорт под L2 VXLAN (VPS РФ)" "Выберите нижний шифрованный транспорт:" 16 "${WT_WIDTH:-85}" 4 t_choice \
+            "tailscale" "Tailscale P2P (простой, NAT traversal, MTU 1220)" \
+            "amneziawg" "AmneziaWG (обфускация от ТСПУ/DPI, 1 UDP-порт, MTU 1370)" \
+            "wireguard" "Ядерный WireGuard (макс. скорость, MTU 1370)" \
+            "wg-wstunnel" "WireGuard + wstunnel (TCP 8443, если убили UDP)" || return 0
+    fi
+
+    if [[ "$_invite_used" -eq 1 ]]; then
+        :
+    elif [[ "$t_choice" == "wg-wstunnel" ]]; then
         default_mtu="1370"
         if ! command -v wg >/dev/null 2>&1; then
             apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
@@ -16682,9 +16945,11 @@ l2_vxlan_setup_ru_relay() {
     if [[ -r /etc/bobarev-l2/config ]]; then
         old_ru_ip=$(grep -E '^L2_RU_IP=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
     fi
-    local vni="42" mtu="$default_mtu" ru_ip="${old_ru_ip:-10.77.0.2}" gw_ip="10.77.0.1"
-    prompt_default "VXLAN VNI (должен совпадать с Зарубежным VPS):" "42" vni
-    [[ "$MODULE_CANCELED" == true ]] && return 0
+    local vni="42" mtu="$default_mtu" ru_ip="${_inv_l2_ip:-${old_ru_ip:-10.77.0.2}}" gw_ip="10.77.0.1"
+    if [[ "$_invite_used" -eq 0 ]]; then
+        prompt_default "VXLAN VNI (должен совпадать с Зарубежным VPS):" "42" vni
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+    fi
 
     if [[ -z "$old_ru_ip" && "$t_choice" == "tailscale" && -n "$ts_local" && -n "$peer_ip" ]]; then
         echo -e "${C_BLUE}Сканирование занятых L2-адресов на Зарубежном VPS (10.77.0.2..15, до 3 сек)...${C_RESET}"
@@ -16723,12 +16988,14 @@ l2_vxlan_setup_ru_relay() {
         fi
     fi
 
-    prompt_default "Локальный L2-адрес этого VPS РФ (уникальный, напр. с тем же суффиксом, что 10.78.0.x, вне .50-.150):" "$ru_ip" ru_ip
-    [[ "$MODULE_CANCELED" == true ]] && return 0
-    prompt_default "Шлюз Зарубежного VPS (L2 Master):" "10.77.0.1" gw_ip
-    [[ "$MODULE_CANCELED" == true ]] && return 0
-    prompt_default "MTU для vxlan0 (${default_mtu} оптимально):" "$default_mtu" mtu
-    [[ "$MODULE_CANCELED" == true ]] && return 0
+    if [[ "$_invite_used" -eq 0 ]]; then
+        prompt_default "Локальный L2-адрес этого VPS РФ (уникальный, напр. с тем же суффиксом, что 10.78.0.x, вне .50-.150):" "$ru_ip" ru_ip
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+        prompt_default "Шлюз Зарубежного VPS (L2 Master):" "10.77.0.1" gw_ip
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+        prompt_default "MTU для vxlan0 (${default_mtu} оптимально):" "$default_mtu" mtu
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+    fi
 
     if [[ "$t_choice" == "wg-wstunnel" ]]; then
         l2_vxlan_prepare_clean_slate 1
@@ -17292,20 +17559,55 @@ UNIT_L2_VPS
 
 l2_vxlan_setup_sbc() {
     echo -e "${C_CYAN}=== НАСТРОЙКА L2 VXLAN BRIDGE (SBC / NanoPi) ===${C_RESET}"
-    local t_choice="tailscale"
-    smart_menu "Транспорт под L2 VXLAN (SBC)" "Выберите нижний шифрованный транспорт:" 16 "${WT_WIDTH:-85}" 4 t_choice \
-        "tailscale" "Tailscale P2P (простой, NAT traversal, MTU 1220)" \
-        "amneziawg" "AmneziaWG (обфускация от ТСПУ/DPI, 1 UDP-порт, MTU 1370)" \
-        "wireguard" "Ядерный WireGuard (макс. скорость на ARM, MTU 1370)" \
-        "wg-wstunnel" "WireGuard + wstunnel (TCP 8443, если убили UDP)" || return 0
-
+    local t_choice="tailscale" _invite_used=0 _raw_invite=""
     local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_endpoint="" wg_local_ip="10.78.0.2" wg_port="51822"
     local ws_port="8443" ws_token="" ws_remote_host="" ws_tls_cert="" ws_tls_key=""
     local awg_pub="" awg_peer_pub="" awg_endpoint="" awg_params="" awg_local_ip="10.78.0.2"
     local awg_s1="45" awg_s2="90" awg_h1="101234567" awg_h2="301234567" awg_h3="501234567" awg_h4="701234567"
     local default_mtu="1220"
 
-    if [[ "$t_choice" == "wg-wstunnel" ]]; then
+    echo -e "${C_CYAN}Есть invite-строка с L2 Master (l2i1:... / l2i1e:...)? Вставьте её ниже или нажмите Enter для ручного мастера:${C_RESET}"
+    read -r _raw_invite || true
+    if [[ -n "${_raw_invite//[[:space:]]/}" ]]; then
+        if l2_vxlan_import_invite "$_raw_invite"; then
+            _invite_used=1
+            t_choice="wg-wstunnel"
+            default_mtu="1370"
+            ws_token="$INVITE_CN"
+            ws_tls_cert="$INVITE_CERT_PATH"
+            ws_tls_key="$INVITE_KEY_PATH"
+            ws_remote_host="$INVITE_HOST"
+            ws_port="$INVITE_PORT"
+            wg_local_ip="$INVITE_WG_IP"
+            wg_peer_pub="$INVITE_MASTER_PUB"
+            wg_port="51822"
+            wg_endpoint="127.0.0.1:${wg_port}"
+            if ! command -v wg >/dev/null 2>&1; then
+                apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
+            fi
+            ensure_wstunnel_installed || return 1
+            mkdir -p /etc/bobarev-l2
+            if [[ ! -s /etc/bobarev-l2/wg.key ]]; then
+                wg genkey | tee /etc/bobarev-l2/wg.key >/dev/null
+                chmod 600 /etc/bobarev-l2/wg.key
+            fi
+            wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
+            echo -e "${C_GREEN}✔ Invite импортирован: узел=${ws_token}, WG=${wg_local_ip}, Master=${ws_remote_host}:${ws_port}${C_RESET}"
+            echo -e "Публичный ключ WireGuard этого SBC (добавьте на L2 Master): ${C_GREEN}${wg_pub}${C_RESET}"
+        else
+            return 1
+        fi
+    else
+        smart_menu "Транспорт под L2 VXLAN (SBC)" "Выберите нижний шифрованный транспорт:" 16 "${WT_WIDTH:-85}" 4 t_choice \
+            "tailscale" "Tailscale P2P (простой, NAT traversal, MTU 1220)" \
+            "amneziawg" "AmneziaWG (обфускация от ТСПУ/DPI, 1 UDP-порт, MTU 1370)" \
+            "wireguard" "Ядерный WireGuard (макс. скорость на ARM, MTU 1370)" \
+            "wg-wstunnel" "WireGuard + wstunnel (TCP 8443, если убили UDP)" || return 0
+    fi
+
+    if [[ "$_invite_used" -eq 1 ]]; then
+        :
+    elif [[ "$t_choice" == "wg-wstunnel" ]]; then
         default_mtu="1370"
         if ! command -v wg >/dev/null 2>&1; then
             apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null
@@ -20700,7 +21002,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.70"}
+        headers={"User-Agent": "BobarevShell/3.22.71"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.71 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Добавляет однострочные invite-строки (l2i1:/l2i1e:) для безопасного подключения узлов L2 wstunnel mTLS без пересылки файлов.
+# Bobarev Shell v3.22.72 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Унифицирует каскадные bridge-токены (bsh1:/bsh1e:) с опциональным шифрованием паролем и обратной совместимостью с legacy base64.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.71"
+SCRIPT_VERSION="3.22.72"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -7728,6 +7728,101 @@ render_hysteria_server_config() {
     chmod 600 /etc/hysteria/config.yaml
 }
 
+# Unified cascade bridge token helpers: bsh1:<tag>:<b64> / bsh1e:<tag>:<b64>
+# Supports hy2, xray, ygg, relay tags with optional AES-256-CBC PBKDF2 passphrase
+# and backward-compatible decoding of legacy unprefixed base64 tokens.
+bsh_prompt_token_pass() {
+    local label="${1:-каскада}"
+    BSH_TOK_PASS=""
+    if [ -t 0 ]; then
+        printf "Одноразовый пароль для шифрования токена %s (Enter — без шифрования, префикс bsh1:): " "$label" >&2
+        read -r -s BSH_TOK_PASS
+        printf "\n" >&2
+    fi
+}
+
+bsh_encode_token() {
+    local tag="$1" payload="$2" pass="${3:-}"
+    local b64=""
+    if [[ ! "$tag" =~ ^[a-z0-9]+$ ]]; then
+        echo "Ошибка: недопустимый тег токена '${tag}'." >&2
+        return 1
+    fi
+    if [[ -n "$pass" ]]; then
+        b64=$(printf '%s' "$payload" | _BSH_TOK_PASS="$pass" openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:_BSH_TOK_PASS 2>/dev/null | (base64 -w0 2>/dev/null || base64 | tr -d '\r\n '))
+        if [[ -z "$b64" ]]; then
+            echo "Ошибка шифрования токена (${tag})." >&2
+            return 1
+        fi
+        printf 'bsh1e:%s:%s' "$tag" "$b64"
+    else
+        b64=$(printf '%s' "$payload" | (base64 -w0 2>/dev/null || base64 | tr -d '\r\n '))
+        if [[ -z "$b64" ]]; then
+            echo "Ошибка кодирования токена (${tag})." >&2
+            return 1
+        fi
+        printf 'bsh1:%s:%s' "$tag" "$b64"
+    fi
+}
+
+bsh_decode_token() {
+    local expected_tag="$1" raw_token="$2" pass_override="${3:-}"
+    raw_token="${raw_token//[[:space:]]/}"
+    if [[ -z "$raw_token" ]]; then
+        return 1
+    fi
+    local decoded="" tok_tag="" b64="" tok_pass=""
+    if [[ "$raw_token" =~ ^bsh1e:([^:]+):(.+)$ ]]; then
+        tok_tag="${BASH_REMATCH[1]}"
+        b64="${BASH_REMATCH[2]}"
+        if [[ "$tok_tag" != "$expected_tag" ]]; then
+            echo "Ошибка: ожидался токен '${expected_tag}', получен '${tok_tag}'." >&2
+            return 1
+        fi
+        if [[ -n "$pass_override" ]]; then
+            tok_pass="$pass_override"
+        elif [ -t 0 ]; then
+            printf "Токен зашифрован (bsh1e:%s). Введите пароль: " "$expected_tag" >&2
+            read -r -s tok_pass
+            printf "\n" >&2
+        else
+            echo "Ошибка: для расшифровки bsh1e:${expected_tag} требуется пароль." >&2
+            return 1
+        fi
+        if [[ -z "$tok_pass" ]]; then
+            echo "Ошибка: пустой пароль для bsh1e:${expected_tag}." >&2
+            return 1
+        fi
+        if ! decoded=$(printf '%s' "$b64" | base64 -d 2>/dev/null | _BSH_TOK_PASS="$tok_pass" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:_BSH_TOK_PASS 2>/dev/null | tr -d '\r\n'); then
+            echo "Ошибка расшифровки токена bsh1e:${expected_tag} (неверный пароль или повреждённый токен)." >&2
+            return 1
+        fi
+    elif [[ "$raw_token" =~ ^bsh1:([^:]+):(.+)$ ]]; then
+        tok_tag="${BASH_REMATCH[1]}"
+        b64="${BASH_REMATCH[2]}"
+        if [[ "$tok_tag" != "$expected_tag" ]]; then
+            echo "Ошибка: ожидался токен '${expected_tag}', получен '${tok_tag}'." >&2
+            return 1
+        fi
+        decoded=$(printf '%s' "$b64" | base64 -d 2>/dev/null | tr -d '\r\n' || true)
+    elif [[ "$raw_token" =~ ^(bsh[0-9]*e?|l2i[0-9]*e?): ]]; then
+        echo "Ошибка: неверный формат/тип токена для '${expected_tag}'." >&2
+        return 1
+    else
+        # Legacy unprefixed plain base64 fallback
+        decoded=$(printf '%s' "$raw_token" | base64 -d 2>/dev/null | tr -d '\r\n' || true)
+    fi
+    if [[ -z "$decoded" || "$decoded" != *"|"* ]]; then
+        echo "Ошибка: повреждённый или пустой токен (${expected_tag})." >&2
+        return 1
+    fi
+    if [[ "$expected_tag" == "ygg" && "$decoded" != YGG\|* ]]; then
+        echo "Ошибка: токен ygg должен начинаться с префикса YGG|." >&2
+        return 1
+    fi
+    printf '%s' "$decoded"
+}
+
 setup_cascade_hysteria_server2_foreign() {
     echo -e "${C_CYAN} === НАСТРОЙКА СЕРВЕРА 2 (ЗАРУБЕЖНЫЙ ВЫХОД): HYSTERIA 2 -> CLOUDFLARE MASQUE / ЧИСТЫЙ IP ===${C_RESET}"
     local cur_role=""
@@ -7843,16 +7938,15 @@ SVC_EOF
         cert_pin=$(openssl x509 -noout -fingerprint -sha256 -in /etc/hysteria/server.crt 2>/dev/null | awk -F= '{print $2}' | tr -d '[:space:]' || true)
     fi
 
+    local BSH_TOK_PASS=""
+    bsh_prompt_token_pass "Hysteria 2 (hy2)"
     local bridge_token
-    bridge_token=$(printf '%s|%s|%s|%s|%s' "$pub_ip" "$h_port" "$h_pass" "$cert_pin" "$pub_ipv6" | base64 -w0 2>/dev/null || printf '%s|%s|%s|%s|%s' "$pub_ip" "$h_port" "$h_pass" "$cert_pin" "$pub_ipv6" | base64 | tr -d '
-
- ')
+    bridge_token=$(bsh_encode_token "hy2" "${pub_ip}|${h_port}|${h_pass}|${cert_pin}|${pub_ipv6}" "$BSH_TOK_PASS")
     local bridge_token_v6=""
     if [ -n "$pub_ipv6" ]; then
-        bridge_token_v6=$(printf '%s|%s|%s|%s|%s' "$pub_ipv6" "$h_port" "$h_pass" "$cert_pin" "$pub_ip" | base64 -w0 2>/dev/null || printf '%s|%s|%s|%s|%s' "$pub_ipv6" "$h_port" "$h_pass" "$cert_pin" "$pub_ip" | base64 | tr -d '
-
- ')
+        bridge_token_v6=$(bsh_encode_token "hy2" "${pub_ipv6}|${h_port}|${h_pass}|${cert_pin}|${pub_ip}" "$BSH_TOK_PASS")
     fi
+    unset BSH_TOK_PASS
 
     cat << EOF > /etc/default/bobarev-cascade
 CASCADE_ROLE="foreign_hysteria_exit"
@@ -7897,11 +7991,11 @@ setup_cascade_hysteria_server1_ru() {
     prompt_clean "1/3. Вставьте Токен соединения Hysteria 2 с Зарубежного Сервера 2:" token_in
     if [ "$MODULE_CANCELED" = true ] || [ -z "$token_in" ]; then return 0; fi
 
-    local clean_b64
-    clean_b64=$(printf '%s' "$token_in" | tr -d '[:space:]')
-    local decoded
-    decoded=$(printf '%s' "$clean_b64" | base64 -d 2>/dev/null | tr -d '
-' || echo "")
+    local decoded=""
+    if ! decoded=$(bsh_decode_token "hy2" "$token_in"); then
+        echo -e "${C_RED}Не удалось распознать токен Hysteria 2 (ожидается bsh1:hy2:/bsh1e:hy2: или legacy base64).${C_RESET}"
+        return 1
+    fi
     local s2_ip="" s2_port="" s2_pass="" s2_pin="" s2_ip_alt="" s2_ipv4="" s2_ipv6=""
     IFS='|' read -r s2_ip s2_port s2_pass s2_pin s2_ip_alt <<< "$decoded"
     s2_ip=$(printf '%s' "$s2_ip" | tr -d '[:space:]"'"'"'[]')
@@ -8157,10 +8251,11 @@ change_cascade_hysteria_exit_server_interactive() {
     local b_token=""
     prompt_default "Вставьте новый Токен подключения с нового Зарубежного Сервера 2 (Hysteria 2):" "" b_token
     if [ "$MODULE_CANCELED" = true ] || [ -z "$b_token" ]; then return 0; fi
-    b_token=$(printf '%s' "$b_token" | tr -d '[:space:]')
-
-    local decoded
-    decoded=$(printf '%s' "$b_token" | base64 -d 2>/dev/null || true)
+    local decoded=""
+    if ! decoded=$(bsh_decode_token "hy2" "$b_token"); then
+        echo -e "${C_RED}Не удалось распознать новый токен Hysteria 2.${C_RESET}"
+        return 1
+    fi
     local s2_ip="" s2_port="" s2_pass="" s2_pin="" s2_ip_alt="" s2_ipv4="" s2_ipv6=""
     IFS='|' read -r s2_ip s2_port s2_pass s2_pin s2_ip_alt <<< "$decoded"
     s2_ip=$(printf '%s' "${s2_ip:-}" | tr -d '[:space:]"'"'"'[]')
@@ -9211,12 +9306,15 @@ setup_cascade_xray_server2_foreign() {
         pub_ip="$pub_ipv6"
     fi
 
+    local BSH_TOK_PASS=""
+    bsh_prompt_token_pass "VLESS-XHTTP (xray)"
     local bridge_token
-    bridge_token=$(printf '%s|%s|%s|%s|%s|%s|%s|%s' "$pub_ip" "$x_port" "$x_uuid" "$x_pub" "$x_short_id" "$x_sni" "$x_path" "$pub_ipv6" | base64 -w0 2>/dev/null || printf '%s|%s|%s|%s|%s|%s|%s|%s' "$pub_ip" "$x_port" "$x_uuid" "$x_pub" "$x_short_id" "$x_sni" "$x_path" "$pub_ipv6" | base64 | tr -d '\n\r ')
+    bridge_token=$(bsh_encode_token "xray" "${pub_ip}|${x_port}|${x_uuid}|${x_pub}|${x_short_id}|${x_sni}|${x_path}|${pub_ipv6}" "$BSH_TOK_PASS")
     local bridge_token_v6=""
     if [ -n "$pub_ipv6" ]; then
-        bridge_token_v6=$(printf '%s|%s|%s|%s|%s|%s|%s|%s' "$pub_ipv6" "$x_port" "$x_uuid" "$x_pub" "$x_short_id" "$x_sni" "$x_path" "$pub_ip" | base64 -w0 2>/dev/null || printf '%s|%s|%s|%s|%s|%s|%s|%s' "$pub_ipv6" "$x_port" "$x_uuid" "$x_pub" "$x_short_id" "$x_sni" "$x_path" "$pub_ip" | base64 | tr -d '\n\r ')
+        bridge_token_v6=$(bsh_encode_token "xray" "${pub_ipv6}|${x_port}|${x_uuid}|${x_pub}|${x_short_id}|${x_sni}|${x_path}|${pub_ip}" "$BSH_TOK_PASS")
     fi
+    unset BSH_TOK_PASS
 
     cat << EOF > /etc/default/bobarev-cascade
 CASCADE_ROLE="foreign_xray_exit"
@@ -9265,10 +9363,11 @@ setup_cascade_xray_server1_ru() {
     prompt_clean "1/3. Вставьте Токен соединения VLESS-XHTTP с Зарубежного Сервера 2:" token_in
     if [ "$MODULE_CANCELED" = true ] || [ -z "$token_in" ]; then return 0; fi
 
-    local clean_b64
-    clean_b64=$(printf '%s' "$token_in" | tr -d '[:space:]')
-    local decoded
-    decoded=$(printf '%s' "$clean_b64" | base64 -d 2>/dev/null | tr -d '\r\n' || echo "")
+    local decoded=""
+    if ! decoded=$(bsh_decode_token "xray" "$token_in"); then
+        echo -e "${C_RED}Не удалось распознать токен VLESS-XHTTP (ожидается bsh1:xray:/bsh1e:xray: или legacy base64).${C_RESET}"
+        return 1
+    fi
         local s2_ip="" s2_port="" s2_uuid="" s2_pub="" s2_short_id="" s2_sni="" s2_path="" s2_ip_alt="" s2_ipv4="" s2_ipv6=""
     IFS='|' read -r s2_ip s2_port s2_uuid s2_pub s2_short_id s2_sni s2_path s2_ip_alt <<< "$decoded"
     [ -z "$s2_path" ] && s2_path="/xhttp-stream"
@@ -9442,10 +9541,11 @@ change_cascade_xray_exit_server_interactive() {
     local b_token=""
     prompt_default "Вставьте новый Токен подключения с нового Зарубежного Сервера 2 (VLESS-XHTTP):" "" b_token
     if [ "$MODULE_CANCELED" = true ] || [ -z "$b_token" ]; then return 0; fi
-    b_token=$(printf '%s' "$b_token" | tr -d '[:space:]')
-
-    local decoded
-    decoded=$(printf '%s' "$b_token" | base64 -d 2>/dev/null || true)
+    local decoded=""
+    if ! decoded=$(bsh_decode_token "xray" "$b_token"); then
+        echo -e "${C_RED}Не удалось распознать новый токен VLESS-XHTTP.${C_RESET}"
+        return 1
+    fi
     local s2_ip="" s2_port="" s2_uuid="" s2_pub="" s2_short_id="" s2_sni="" s2_path="" s2_ip_alt="" s2_ipv4="" s2_ipv6=""
     IFS='|' read -r s2_ip s2_port s2_uuid s2_pub s2_short_id s2_sni s2_path s2_ip_alt <<< "$decoded"
     s2_ip=$(printf '%s' "${s2_ip:-}" | tr -d '[:space:][]')
@@ -21002,7 +21102,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.71"}
+        headers={"User-Agent": "BobarevShell/3.22.72"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%
@@ -21457,7 +21557,10 @@ PY_YGG_EXIT_CONF
                 ext_ip6=$(curl -6 -s --max-time 4 https://api64.ipify.org 2>/dev/null || echo "")
                 peer_host="${ext_ip4:-$ext_ip6}"
                 token_raw="YGG|${peer_host}|${y_port}|${exit_ygg_ip}|${y_xport}|${y_uuid}|${enc_key}|${ext_ip6}"
-                token_b64=$(printf '%s' "$token_raw" | base64 | tr -d '\n')
+                local BSH_TOK_PASS=""
+                bsh_prompt_token_pass "Yggdrasil (ygg)"
+                token_b64=$(bsh_encode_token "ygg" "$token_raw" "$BSH_TOK_PASS")
+                unset BSH_TOK_PASS
 
                 cat << EOF > /etc/default/bobarev-cascade
 CASCADE_ROLE="foreign_ygg_exit"
@@ -21491,9 +21594,8 @@ EOF
                 prompt_default "Вставьте токен Exit-узла (или оставьте пустым для ручного ввода):" "" token_in
                 [ "$MODULE_CANCELED" = true ] && continue
                 if [ -n "$token_in" ]; then
-                    local decoded
-                    decoded=$(printf '%s' "$token_in" | tr -d ' \n' | base64 -d 2>/dev/null || true)
-                    if [[ "$decoded" == YGG\|* ]]; then
+                    local decoded=""
+                    if decoded=$(bsh_decode_token "ygg" "$token_in"); then
                         IFS='|' read -r _ s2_peer_ip y_port exit_ygg_ip y_xport s2_uuid enc_key _ <<< "$decoded"
                         echo -e "${C_GREEN} ✔ Токен распознан: Exit=${s2_peer_ip}:${y_port}, ygg0=${exit_ygg_ip}${C_RESET}"
                     else
@@ -22210,7 +22312,10 @@ setup_transparent_relay_foreign_exit() {
         base_link="vless://${XRAY_UUID}@${target_addr}:${XRAY_PORT:-443}?encryption=${enc_q}&security=reality&sni=${XRAY_SNI}&fp=firefox&pbk=${XRAY_PUB}&sid=${XRAY_SHORT_ID}&type=xhttp&path=${enc_path}&mode=stream-one#${hname}-Relay-PQC"
     fi
 
-    token_b64=$(printf '%s|%s|%s|%s' "$target_addr" "${XRAY_PORT:-443}" "$base_link" "${pub_v4:-}" | base64 -w0 2>/dev/null || printf '%s|%s|%s|%s' "$target_addr" "${XRAY_PORT:-443}" "$base_link" "${pub_v4:-}" | base64)
+    local BSH_TOK_PASS=""
+    bsh_prompt_token_pass "прозрачного релея (relay)"
+    token_b64=$(bsh_encode_token "relay" "${target_addr}|${XRAY_PORT:-443}|${base_link}|${pub_v4:-}" "$BSH_TOK_PASS")
+    unset BSH_TOK_PASS
 
     mkdir -p /etc/default
     cat << RELAY_ENV > /etc/default/bobarev-cascade
@@ -22235,11 +22340,9 @@ setup_transparent_relay_ru_entry() {
 
     local raw_token="" target_addr="" target_port="443" base_link=""
     read -r -p "Вставьте токен с Зарубежного сервера (или Enter для ручного ввода IPv6/IPv4): " raw_token
-    raw_token="${raw_token// /}"
     if [ -n "$raw_token" ]; then
-        local decoded
-        decoded=$(printf '%s' "$raw_token" | base64 -d 2>/dev/null || true)
-        if [ -n "$decoded" ] && echo "$decoded" | grep -q "|"; then
+        local decoded=""
+        if decoded=$(bsh_decode_token "relay" "$raw_token"); then
             IFS='|' read -r target_addr target_port base_link _ <<< "$decoded"
             echo -e "${C_GREEN} ✔ Токен распознан: Зарубеж ${target_addr}:${target_port}${C_RESET}"
         else

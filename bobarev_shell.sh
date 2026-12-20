@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.68 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Улучшает настройку L2 wstunnel mTLS на клиентах, добавляет мастер выпуска L2-узлов (mTLS + WG-пир) и автопривязку Xray на ru-relay.
+# Bobarev Shell v3.22.69 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Исправляет автоподбор свободных IP в мастере добавления L2-узлов (10.78.0.x / 10.77.0.x) и заменяет личный пример имени узла на нейтральный.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.68"
+SCRIPT_VERSION="3.22.69"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16427,7 +16427,7 @@ l2_vxlan_prompt_client_mtls_and_token() {
 l2_vxlan_add_node_mtls() {
     echo -e "${C_CYAN}=== ДОБАВЛЕНИЕ L2-УЗЛА (mTLS + WG-ПИР) НА L2 MASTER ===${C_RESET}"
     local node_name=""
-    prompt_default "Короткое имя нового узла (например, ruvdsru; a-z, 0-9, ., _, -):" "" node_name
+    prompt_default "Короткое имя нового узла (например, relay1; a-z, 0-9, ., _, -):" "" node_name
     [[ "$MODULE_CANCELED" == true || -z "$node_name" ]] && return 0
     if [[ ! "$node_name" =~ ^[a-zA-Z0-9._-]+$ ]]; then
         echo -e "${C_RED}Ошибка: недопустимое имя узла '${node_name}'. Допустимы только латиница, цифры, '.', '_', '-'.${C_RESET}"
@@ -16435,41 +16435,59 @@ l2_vxlan_add_node_mtls() {
     fi
 
     # Collect used last octets in 10.78.0.x (WG) and 10.77.0.x (L2)
-    local _used_wg="" _used_l2="" _next_wg="" _next_l2=""
-    _used_wg+="$(wg show wg-l2 allowed-ips 2>/dev/null | grep -oE '10\.78\.0\.[0-9]+' || true) "
-    if [[ -r /etc/wireguard/wg-l2.conf ]]; then
-        _used_wg+="$(grep -oE '10\.78\.0\.[0-9]+' /etc/wireguard/wg-l2.conf 2>/dev/null || true) "
-    fi
     local _existing_peers=""
     _existing_peers=$(l2_vxlan_cfg_get "WG_PEER_PUB")
-    if [[ -n "$_existing_peers" ]]; then
-        local -a _ep_arr=()
-        IFS=',' read -ra _ep_arr <<< "$_existing_peers"
-        local _i=0
-        for _i in "${!_ep_arr[@]}"; do
-            [[ -n "${_ep_arr[$_i]}" ]] && _used_wg+="10.78.0.$((_i + 2)) "
-        done
-    fi
-    _used_l2+="$(ip -4 neigh show dev vxlan0 2>/dev/null | grep -oE '^10\.77\.0\.[0-9]+' || true) "
-    if [[ -r /etc/bobarev-l2/config ]]; then
-        _used_l2+="$(grep -oE '10\.77\.0\.[0-9]+' /etc/bobarev-l2/config 2>/dev/null || true) "
-    fi
-    local _o=2
-    for _o in $(seq 2 49); do
-        if [[ -z "$_next_wg" && " ${_used_wg} " != *" 10.78.0.${_o} "* ]]; then
+    local -A _used_wg_oct=() _used_l2_oct=()
+    local _oct=""
+    while IFS= read -r _oct; do
+        [[ "$_oct" =~ ^[0-9]+$ ]] && _used_wg_oct["$_oct"]=1
+    done < <(
+        {
+            wg show wg-l2 allowed-ips 2>/dev/null || true
+            wg show all allowed-ips 2>/dev/null || true
+            [[ -r /etc/wireguard/wg-l2.conf ]] && cat /etc/wireguard/wg-l2.conf 2>/dev/null || true
+            [[ -r /etc/bobarev-l2/config ]] && cat /etc/bobarev-l2/config 2>/dev/null || true
+        } | grep -oE '10\.78\.0\.[0-9]+' | awk -F. '{print $4}' | sort -nu
+    )
+
+    local _next_wg="" _o=2
+    for _o in $(seq 2 254); do
+        if [[ -z "${_used_wg_oct[$_o]:-}" ]]; then
             _next_wg="10.78.0.${_o}"
+            break
         fi
-        if [[ -z "$_next_l2" && " ${_used_l2} " != *" 10.77.0.${_o} "* ]]; then
-            _next_l2="10.77.0.${_o}"
-        fi
-        [[ -n "$_next_wg" && -n "$_next_l2" ]] && break
     done
     [[ -z "$_next_wg" ]] && _next_wg="10.78.0.2"
-    [[ -z "$_next_l2" ]] && _next_l2="10.77.0.2"
 
-    local wg_ip="$_next_wg" l2_ip="$_next_l2"
+    local wg_ip="$_next_wg"
     prompt_default "WG IP для узла ${node_name}:" "$_next_wg" wg_ip
     [[ "$MODULE_CANCELED" == true ]] && return 0
+
+    while IFS= read -r _oct; do
+        [[ "$_oct" =~ ^[0-9]+$ ]] && _used_l2_oct["$_oct"]=1
+    done < <(
+        {
+            ip neigh show 2>/dev/null || true
+            ip -4 addr show 2>/dev/null || true
+            bridge fdb show 2>/dev/null || true
+            [[ -r /etc/bobarev-l2/config ]] && cat /etc/bobarev-l2/config 2>/dev/null || true
+        } | grep -oE '10\.77\.0\.[0-9]+' | awk -F. '{print $4}' | sort -nu
+    )
+
+    local _wg_last="${wg_ip##*.}" _next_l2=""
+    if [[ "$_wg_last" =~ ^[0-9]+$ ]] && (( (_wg_last >= 2 && _wg_last <= 49) || (_wg_last >= 151 && _wg_last <= 254) )) && [[ -z "${_used_l2_oct[$_wg_last]:-}" ]]; then
+        _next_l2="10.77.0.${_wg_last}"
+    else
+        for _o in $(seq 2 49) $(seq 151 254); do
+            if [[ -z "${_used_l2_oct[$_o]:-}" && -z "${_used_wg_oct[$_o]:-}" ]]; then
+                _next_l2="10.77.0.${_o}"
+                break
+            fi
+        done
+    fi
+    [[ -z "$_next_l2" ]] && _next_l2="10.77.0.2"
+
+    local l2_ip="$_next_l2"
     prompt_default "L2 IP для узла ${node_name}:" "$_next_l2" l2_ip
     [[ "$MODULE_CANCELED" == true ]] && return 0
 
@@ -20682,7 +20700,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.68"}
+        headers={"User-Agent": "BobarevShell/3.22.69"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

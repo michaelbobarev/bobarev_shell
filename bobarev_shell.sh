@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.69 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Исправляет автоподбор свободных IP в мастере добавления L2-узлов (10.78.0.x / 10.77.0.x) и заменяет личный пример имени узла на нейтральный.
+# Bobarev Shell v3.22.70 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Логически переупорядочивает оба L2-меню (Master/выход -> узлы -> клиенты -> ключи -> диагностика -> остановка) с сохранением всех предыдущих фиксов L2 и mTLS.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.69"
+SCRIPT_VERSION="3.22.70"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -18055,29 +18055,30 @@ manage_l2_vxlan_bridge_menu() {
     while true; do
         if ! smart_menu "L2 VXLAN мост (Master <-> SBC)" "Мост LAN/SBC <-> Выходной сервер (TS / AWG / WG / WSS):" 23 "${WT_WIDTH:-85}" 12 l2_choice \
             1 "Выходной сервер (L2 Master)" \
-            2 "Входной SBC (L2 Client br0)" \
-            3 "Выход L2 Master (WAN/WARP/TS)" \
-            4 "Удалить клиента с L2 Master" \
-            5 "Статус, пинг, FDB и MTU" \
-            6 "Остановить L2 / вернуть L3" \
-            7 "Ключи и токены L2" \
-            8 "Тюнинг L2 (BBR, CAKE, IRQ)" \
-            9 "Adblock DNS на 10.77.0.1" \
-            10 "Xray на SBC -> L2 br0" \
-            11 "Добавить L2-узел (mTLS + пир)" \
+            2 "Выход L2 Master (WAN/WARP/TS)" \
+            3 "Добавить L2-узел (mTLS + пир)" \
+            4 "Удалить L2-узел с L2 Master" \
+            5 "Входной SBC (L2 Client br0)" \
+            6 "Xray на SBC -> L2 br0" \
+            7 "Adblock DNS на 10.77.0.1" \
+            8 "Ключи и токены L2" \
+            9 "Тюнинг L2 (BBR, CAKE, IRQ)" \
+            10 "Статус, пинг, FDB и MTU" \
+            11 "Остановить L2 / вернуть L3" \
             0 "Назад"; then
             return 0
         fi
         case "$l2_choice" in
             0) return 0 ;;
             1) l2_vxlan_setup_vps || true; pause_enter ;;
-            2) l2_vxlan_setup_sbc || true; pause_enter ;;
-            3) l2_vxlan_toggle_exit || true; pause_enter ;;
+            2) l2_vxlan_toggle_exit || true; pause_enter ;;
+            3) l2_vxlan_add_node_mtls || true; pause_enter ;;
             4) l2_vxlan_remove_peer || true; pause_enter ;;
-            5) l2_vxlan_status_diag || true; pause_enter ;;
-            6) l2_vxlan_switch_to_l3 || true; pause_enter ;;
-            7) l2_vxlan_manage_keys || true ;;
-            8)
+            5) l2_vxlan_setup_sbc || true; pause_enter ;;
+            6) l2_vxlan_toggle_sbc_xray || true; pause_enter ;;
+            7) l2_vxlan_setup_adblock_dns_vps || true; pause_enter ;;
+            8) l2_vxlan_manage_keys || true ;;
+            9)
                 if [[ -r /etc/bobarev-l2/config ]]; then
                     # shellcheck source=/dev/null
                     source /etc/bobarev-l2/config || true
@@ -18088,9 +18089,8 @@ manage_l2_vxlan_bridge_menu() {
                 echo -e "${C_GREEN}Оптимизации (BBR, CAKE/nat, IRQ, ethtool, sysctl) применены.${C_RESET}"
                 pause_enter
                 ;;
-            9) l2_vxlan_setup_adblock_dns_vps || true; pause_enter ;;
-            10) l2_vxlan_toggle_sbc_xray || true; pause_enter ;;
-            11) l2_vxlan_add_node_mtls || true; pause_enter ;;
+            10) l2_vxlan_status_diag || true; pause_enter ;;
+            11) l2_vxlan_switch_to_l3 || true; pause_enter ;;
         esac
     done
 }
@@ -18100,28 +18100,28 @@ manage_l2_vxlan_cascade_menu() {
     while true; do
         if ! smart_menu "Каскад: VLESS + L2 VXLAN" "Цепочка: Входной (VLESS) -> L2 -> Выходной (L2 Master):" 21 "${WT_WIDTH:-85}" 10 c_choice \
             1 "Выходной сервер (L2 Master)" \
-            2 "Входной сервер (VLESS -> L2)" \
-            3 "Выход L2 Master (WAN/WARP/TS)" \
-            4 "Удалить клиента с L2 Master" \
-            5 "Статус, пинг, FDB и MTU" \
-            6 "Остановить L2 / отвязать Xray" \
+            2 "Выход L2 Master (WAN/WARP/TS)" \
+            3 "Добавить L2-узел (mTLS + пир)" \
+            4 "Удалить L2-узел с L2 Master" \
+            5 "Входной сервер (VLESS -> L2)" \
+            6 "Xray на SBC -> L2 br0" \
             7 "Ключи и токены L2" \
-            8 "Xray на SBC -> L2 br0" \
-            9 "Добавить L2-узел (mTLS + пир)" \
+            8 "Статус, пинг, FDB и MTU" \
+            9 "Остановить L2 / отвязать Xray" \
             0 "Назад"; then
             return 0
         fi
         case "$c_choice" in
             0) return 0 ;;
             1) l2_vxlan_setup_vps || true; pause_enter ;;
-            2) l2_vxlan_setup_ru_relay || true; pause_enter ;;
-            3) l2_vxlan_toggle_exit || true; pause_enter ;;
+            2) l2_vxlan_toggle_exit || true; pause_enter ;;
+            3) l2_vxlan_add_node_mtls || true; pause_enter ;;
             4) l2_vxlan_remove_peer || true; pause_enter ;;
-            5) l2_vxlan_status_diag || true; pause_enter ;;
-            6) l2_vxlan_switch_to_l3 || true; pause_enter ;;
+            5) l2_vxlan_setup_ru_relay || true; pause_enter ;;
+            6) l2_vxlan_toggle_sbc_xray || true; pause_enter ;;
             7) l2_vxlan_manage_keys || true ;;
-            8) l2_vxlan_toggle_sbc_xray || true; pause_enter ;;
-            9) l2_vxlan_add_node_mtls || true; pause_enter ;;
+            8) l2_vxlan_status_diag || true; pause_enter ;;
+            9) l2_vxlan_switch_to_l3 || true; pause_enter ;;
         esac
     done
 }
@@ -20700,7 +20700,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.69"}
+        headers={"User-Agent": "BobarevShell/3.22.70"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.66 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Bobarev Shell v3.22.67 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов с уточнённой подписью пункта «Выход L2 Master (WAN/WARP/TS)».
 # Согласует поведение wstunnel mTLS: на сервере опускается общий prefix при активном CA, а клиент автоматически синхронизирует WS_TOKEN с CN сертификата.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.66"
+SCRIPT_VERSION="3.22.67"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -17846,7 +17846,7 @@ manage_l2_vxlan_bridge_menu() {
         if ! smart_menu "L2 VXLAN мост (Master <-> SBC)" "Мост LAN/SBC <-> Выходной сервер (TS / AWG / WG / WSS):" 22 "${WT_WIDTH:-85}" 11 l2_choice \
             1 "Выходной сервер (L2 Master)" \
             2 "Входной SBC (L2 Client br0)" \
-            3 "Выход Master (WAN/WARP/TS)" \
+            3 "Выход L2 Master (WAN/WARP/TS)" \
             4 "Удалить клиента с L2 Master" \
             5 "Статус, пинг, FDB и MTU" \
             6 "Остановить L2 / вернуть L3" \
@@ -17889,7 +17889,7 @@ manage_l2_vxlan_cascade_menu() {
         if ! smart_menu "Каскад: VLESS + L2 VXLAN" "Цепочка: Входной (VLESS) -> L2 -> Выходной (L2 Master):" 20 "${WT_WIDTH:-85}" 9 c_choice \
             1 "Выходной сервер (L2 Master)" \
             2 "Входной сервер (VLESS -> L2)" \
-            3 "Выход Master (WAN/WARP/TS)" \
+            3 "Выход L2 Master (WAN/WARP/TS)" \
             4 "Удалить клиента с L2 Master" \
             5 "Статус, пинг, FDB и MTU" \
             6 "Остановить L2 / отвязать Xray" \
@@ -20486,7 +20486,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.66"}
+        headers={"User-Agent": "BobarevShell/3.22.67"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

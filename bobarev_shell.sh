@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.72 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Унифицирует каскадные bridge-токены (bsh1:/bsh1e:) с опциональным шифрованием паролем и обратной совместимостью с legacy base64.
+# Bobarev Shell v3.22.73 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Усиливает надёжность systemd-юнитов (RestartSec, backoff, OOMScoreAdjust, journald drop-in) и добавляет диагностику NRestarts/OOM.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.72"
+SCRIPT_VERSION="3.22.73"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -3016,6 +3016,9 @@ Environment="GOMEMLIMIT=384MiB"
 ExecStart=/usr/local/bin/usque ${proxy_mode} -b 127.0.0.1 -p 1080 ${mtu_flags} ${dns_flags} ${extra_flags} -c /etc/usque/config.json
 Restart=always
 RestartSec=3
+RestartSteps=5
+RestartMaxDelaySec=30
+OOMScoreAdjust=-200
 LimitNOFILE=512000
 
 [Install]
@@ -3924,6 +3927,9 @@ ExecStartPost=/bin/bash -c 'for i in \$(seq 1 15); do ip link show usque0 >/dev/
 ExecStopPost=/usr/local/bin/bobarev-usque-tun-down.sh
 Restart=always
 RestartSec=3
+RestartSteps=5
+RestartMaxDelaySec=30
+OOMScoreAdjust=-200
 
 [Install]
 WantedBy=multi-user.target
@@ -3984,6 +3990,7 @@ WD_SCRIPT
     cat << 'WD_UNIT' > /etc/systemd/system/bobarev-usque-watchdog.service
 [Unit]
 Description=Bobarev Usque MASQUE Health Watchdog
+Wants=network-online.target
 After=network-online.target bobarev-usque-tun.service
 
 [Service]
@@ -4327,6 +4334,9 @@ LimitNOFILE=1048576
 ExecStart=/usr/local/bin/hysteria server --config /etc/hysteria/config.yaml
 Restart=always
 RestartSec=3
+RestartSteps=5
+RestartMaxDelaySec=30
+OOMScoreAdjust=-200
 
 [Install]
 WantedBy=multi-user.target
@@ -6261,6 +6271,9 @@ Type=simple
 ExecStart=${cf_bin} tunnel --no-autoupdate ${proto_flag}run --token ${cf_token}
 Restart=always
 RestartSec=5
+RestartSteps=5
+RestartMaxDelaySec=30
+OOMScoreAdjust=-200
 
 [Install]
 WantedBy=multi-user.target
@@ -7885,6 +7898,9 @@ LimitNOFILE=1048576
 ExecStart=/usr/local/bin/hysteria server --config /etc/hysteria/config.yaml
 Restart=always
 RestartSec=3
+RestartSteps=5
+RestartMaxDelaySec=30
+OOMScoreAdjust=-200
 
 [Install]
 WantedBy=multi-user.target
@@ -8086,6 +8102,9 @@ LimitNOFILE=1048576
 ExecStart=/usr/local/bin/hysteria client --config /etc/hysteria/client.yaml
 Restart=always
 RestartSec=3
+RestartSteps=5
+RestartMaxDelaySec=30
+OOMScoreAdjust=-200
 
 [Install]
 WantedBy=multi-user.target
@@ -8625,6 +8644,9 @@ LimitNOFILE=1048576
 ExecStart=/usr/local/bin/xray run -c /etc/xray/config.json
 Restart=always
 RestartSec=3
+RestartSteps=5
+RestartMaxDelaySec=30
+OOMScoreAdjust=-200
 
 [Install]
 WantedBy=multi-user.target
@@ -10012,6 +10034,9 @@ User=root
 ExecStart=/usr/local/bin/derper --hostname=$d_dom --certmode=manual --certdir=/etc/derp/certs --a=:443 --http-port=-1 --stun-port=3478 --verify-clients
 Restart=always
 RestartSec=5
+RestartSteps=5
+RestartMaxDelaySec=30
+OOMScoreAdjust=-200
 
 [Install]
 WantedBy=multi-user.target
@@ -12889,9 +12914,12 @@ mod_logging_manager() {
         fi
         
         echo -e "${C_BLUE} Применение лимита журналов ($log_size)...${C_RESET}"
-        silent_run sed -i -E '/^\s*#?\s*(\[Journal\]|Storage=|ForwardToSyslog=|ForwardToKMsg=|ForwardToConsole=|ForwardToWall=|SystemMaxUse=|MaxRetentionSec=)/d' /etc/systemd/journald.conf
-        cat << CONF >> /etc/systemd/journald.conf
+        mkdir -p /etc/systemd/journald.conf.d
+        local _jrn_storage="persistent"
+        [[ -f /etc/systemd/journald.conf.d/99-bobarev-volatile.conf ]] && _jrn_storage="volatile"
+        cat << CONF > /etc/systemd/journald.conf.d/99-bobarev-limits.conf
 [Journal]
+Storage=${_jrn_storage}
 SystemMaxUse=$log_size
 MaxRetentionSec=1month
 CONF
@@ -12973,9 +13001,12 @@ BOOT_CLEAN_SVC_EOF
     fi
 }
 mod_logging_manager_auto() {
-    silent_run sed -i -E '/^\s*#?\s*(\[Journal\]|Storage=|ForwardToSyslog=|ForwardToKMsg=|ForwardToConsole=|ForwardToWall=|SystemMaxUse=|MaxRetentionSec=)/d' /etc/systemd/journald.conf
-    cat << 'CONF' >> /etc/systemd/journald.conf
+    mkdir -p /etc/systemd/journald.conf.d
+    local _jrn_storage="persistent"
+    [[ -f /etc/systemd/journald.conf.d/99-bobarev-volatile.conf ]] && _jrn_storage="volatile"
+    cat << CONF > /etc/systemd/journald.conf.d/99-bobarev-limits.conf
 [Journal]
+Storage=${_jrn_storage}
 SystemMaxUse=100M
 MaxRetentionSec=1month
 CONF
@@ -14735,6 +14766,7 @@ Wants=network-online.target tailscaled.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+OOMScoreAdjust=-200
 TimeoutStartSec=325
 ExecStart=/usr/local/sbin/bobarev-router-v2 start
 ExecStop=/usr/local/sbin/bobarev-router-v2 stop
@@ -14750,6 +14782,10 @@ After=bobarev-router-v2.service
 [Service]
 ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/bobarev-router-v2/dhcp.conf
 Restart=on-failure
+RestartSec=3
+RestartSteps=5
+RestartMaxDelaySec=30
+OOMScoreAdjust=-200
 [Install]
 WantedBy=multi-user.target
 UNIT
@@ -16216,6 +16252,9 @@ Type=simple
 ExecStart=${exec_cmd}
 Restart=always
 RestartSec=3
+RestartSteps=5
+RestartMaxDelaySec=30
+OOMScoreAdjust=-200
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -17164,6 +17203,7 @@ Wants=network-online.target tailscaled.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+OOMScoreAdjust=-200
 ExecStart=/usr/local/sbin/bobarev-l2-ru start
 ExecStop=/usr/local/sbin/bobarev-l2-ru stop
 
@@ -17274,6 +17314,9 @@ Type=simple
 ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --pid-file=/run/bobarev-l2-dns.pid --conf-file=/etc/bobarev-l2/dns.conf
 Restart=always
 RestartSec=3
+RestartSteps=5
+RestartMaxDelaySec=30
+OOMScoreAdjust=-200
 
 [Install]
 WantedBy=multi-user.target
@@ -17621,6 +17664,9 @@ ExecStart=/usr/local/sbin/bobarev-l2-vps start
 ExecStop=/usr/local/sbin/bobarev-l2-vps stop
 Restart=always
 RestartSec=5
+RestartSteps=5
+RestartMaxDelaySec=30
+OOMScoreAdjust=-200
 
 [Install]
 WantedBy=multi-user.target
@@ -17916,6 +17962,7 @@ Wants=network-online.target tailscaled.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+OOMScoreAdjust=-200
 ExecStart=/usr/local/sbin/bobarev-l2-bridge start
 ExecStop=/usr/local/sbin/bobarev-l2-bridge stop
 
@@ -17975,6 +18022,22 @@ l2_vxlan_status_diag() {
         st=$(systemctl is-active "$u" 2>/dev/null) || [[ -n "$st" ]] || st="inactive"
         printf "%-30s %s\n" "$u" "$st"
     done
+    echo "--- Здоровье служб (NRestarts / uptime / Result / RAM) ---"
+    local _show_out=""
+    for u in bobarev-wstunnel.service bobarev-l2-vps.service bobarev-l2-ru.service bobarev-l2-bridge.service bobarev-l2-dns.service; do
+        if systemctl list-unit-files "$u" 2>/dev/null | grep -q "^${u}"; then
+            _show_out=$(systemctl show "$u" -p NRestarts -p ActiveEnterTimestamp -p Result -p MemoryCurrent --no-pager 2>/dev/null | tr '\n' ' ')
+            printf "%-28s %s\n" "$u" "$_show_out"
+        fi
+    done
+    echo "--- Проверка OOM / SIGKILL в ядре (текущая загрузка) ---"
+    local _oom_hits=""
+    _oom_hits=$(journalctl -k -b -g 'oom-kill|Out of memory|Killed process' -n 5 --no-pager 2>/dev/null || true)
+    if [[ -n "$_oom_hits" ]]; then
+        echo "$_oom_hits"
+    else
+        echo "OOM-убийств в текущей загрузке не обнаружено."
+    fi
     echo "--- Мост и VXLAN ---"
     bridge link show 2>/dev/null || true
     ip -d -s link show vxlan0 2>/dev/null || echo "vxlan0 отсутствует"
@@ -20926,7 +20989,7 @@ EOF
 [Unit]
 Description=Bobarev Yggdrasil nftables MSS Clamping & NAT66
 After=network-online.target yggdrasil.service
-Wants=yggdrasil.service
+Wants=network-online.target yggdrasil.service
 
 [Service]
 Type=oneshot
@@ -21102,7 +21165,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.72"}
+        headers={"User-Agent": "BobarevShell/3.22.73"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%
@@ -22105,6 +22168,9 @@ Type=simple
 ExecStart=${XRAY_BIN} run -c /etc/xray/xdns.json
 Restart=on-failure
 RestartSec=3
+RestartSteps=5
+RestartMaxDelaySec=30
+OOMScoreAdjust=-200
 LimitNOFILE=65536
 
 [Install]

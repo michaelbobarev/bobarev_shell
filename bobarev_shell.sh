@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.82 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Добавляет опциональное удаление клиентского mTLS-сертификата и ключа в пункте удаления L2-узла с L2 Master.
+# Bobarev Shell v3.22.83 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Исправляет импорт os в PY_XRAY_CF_EOF, перенос строки в PY_XR_OFF и порядок аргументов generate_random_selfsteal_html в setup_universal_cdn_xhttp_wizard.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.82"
+SCRIPT_VERSION="3.22.83"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -4906,6 +4906,7 @@ render_xray_cloudflare_cdn_config() {
     mkdir -p /etc/xray
     XRAY_VLESS_DEC="${XRAY_VLESS_DEC:-none}" XRAY_XHTTP_PAD="${XRAY_XHTTP_PAD:-100-1000}" XRAY_XHTTP_INT="${XRAY_XHTTP_INT:-10-50}" XRAY_XMUX_CONC="${XRAY_XMUX_CONC:-16-32}" XRAY_XMUX_REQS="${XRAY_XMUX_REQS:-600-900}" XRAY_XMUX_SECS="${XRAY_XMUX_SECS:-1800-3000}" python3 - "$direct_port" "$x_uuid" "$x_priv" "$x_short_id" "$cf_domain" "$exit_mode" "$x_path" "$front_mode" "$cf_listen_port" "$ssl_cert" "$ssl_key" "$wan_dev" "$cf_transport" "$has_ipv6" << 'PY_XRAY_CF_EOF'
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -6693,7 +6694,7 @@ setup_universal_cdn_xhttp_wizard() {
     # Заглушка (рандомная HTML5-тема)
     mkdir -p /var/www/decoy
     if [ ! -s /var/www/decoy/index.html ] || prompt_yn "Сгенерировать свежий сайт-заглушку в /var/www/decoy?" "true"; then
-        generate_random_selfsteal_html "/var/www/decoy"
+        generate_random_selfsteal_html "$cf_dom" "/var/www/decoy"
     fi
     chown -R www-data:www-data /var/www/decoy 2>/dev/null || true
     chmod -R 755 /var/www/decoy
@@ -18491,8 +18492,7 @@ c = json.loads(p.read_text(encoding="utf-8"))
 for ob in c.get("outbounds", []):
     if ob.get("protocol") == "freedom" and "sendThrough" in ob:
         del ob["sendThrough"]
-p.write_text(json.dumps(c, indent=2, ensure_ascii=False) + "
-", encoding="utf-8")
+p.write_text(json.dumps(c, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 PY_XR_OFF
     fi
 
@@ -21445,7 +21445,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.82"}
+        headers={"User-Agent": "BobarevShell/3.22.83"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

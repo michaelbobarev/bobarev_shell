@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.74 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Расширяет каскад Yggdrasil возможностями v0.5.13–v0.5.15 (GroupPassword, quic/wss, ?sni=, ?origin=, ?maxbackoff=5s, getPeers sort=uptime).
+# Bobarev Shell v3.22.75 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Синхронизирует WG_PEER_PUB и WG_PEER_IP при добавлении/удалении пиров и перенастройке L2 Master для сохранения AllowedIPs после ребута.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.74"
+SCRIPT_VERSION="3.22.75"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16894,13 +16894,32 @@ PersistentKeepalive = 25
 EOF_WG_ADD_PEER
             fi
         fi
-        local updated_peers="$_existing_peers"
-        if [[ -z "$updated_peers" ]]; then
-            updated_peers="$new_pub"
-        elif [[ ",${updated_peers}," != *",${new_pub},"* ]]; then
-            updated_peers="${updated_peers},${new_pub}"
-        fi
+        local _existing_peer_ips="" updated_peers="" updated_ips=""
+        _existing_peer_ips=$(l2_vxlan_cfg_get "WG_PEER_IP")
+        local _sync_out=""
+        _sync_out=$(python3 - "$_existing_peers" "$_existing_peer_ips" "$new_pub" "$wg_ip" << 'PY_SYNC_WG_ADD'
+import sys
+pubs_raw, ips_raw, new_pub, new_ip = sys.argv[1], sys.argv[2], sys.argv[3].strip(), sys.argv[4].strip()
+pubs = [x.strip() for x in pubs_raw.split(",") if x.strip()]
+ips_in = [x.strip() for x in ips_raw.split(",")] if ips_raw.strip() else []
+ips = []
+for i in range(len(pubs)):
+    val = ips_in[i] if i < len(ips_in) and ips_in[i] else f"10.78.0.{i + 2}"
+    ips.append(val)
+if new_pub in pubs:
+    idx = pubs.index(new_pub)
+    ips[idx] = new_ip
+else:
+    pubs.append(new_pub)
+    ips.append(new_ip)
+print(",".join(pubs))
+print(",".join(ips))
+PY_SYNC_WG_ADD
+)
+        updated_peers=$(printf '%s\n' "$_sync_out" | sed -n '1p')
+        updated_ips=$(printf '%s\n' "$_sync_out" | sed -n '2p')
         l2_vxlan_cfg_set "WG_PEER_PUB" "$updated_peers"
+        l2_vxlan_cfg_set "WG_PEER_IP" "$updated_ips"
         peer_status="добавлен (${wg_ip}/32)"
     fi
 
@@ -17353,7 +17372,8 @@ l2_vxlan_setup_vps() {
     if [[ -r /etc/bobarev-l2/config ]]; then
         old_transport=$(grep -E '^L2_TRANSPORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         old_ts_peers=$(grep -E '^TS_PEER_IP=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-        old_wg_peers=$(grep -E '^WG_PEER_PUB=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_wg_peers=$(l2_vxlan_cfg_get "WG_PEER_PUB")
+        old_wg_peer_ips=$(l2_vxlan_cfg_get "WG_PEER_IP")
         old_awg_peers=$(grep -E '^AWG_PEER_PUB=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         old_wg_port=$(grep -E '^WG_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         old_awg_port=$(grep -E '^AWG_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
@@ -17596,7 +17616,7 @@ L2_TRANSPORT="${t_choice}"
 TS_LOCAL_IP="${ts_local}"
 TS_PEER_IP="${peer_ip}"
 WG_LOCAL_IP="10.78.0.1"
-WG_PEER_IP="10.78.0.2"
+WG_PEER_IP="${old_wg_peer_ips:-10.78.0.2}"
 WG_PORT="${wg_port}"
 WG_PEER_PUB="${wg_peer_pub}"
 WS_PORT="${ws_port}"
@@ -18348,14 +18368,28 @@ l2_vxlan_remove_peer() {
         amneziawg) field="AWG_PEER_PUB" ;;
         *) field="TS_PEER_IP" ;;
     esac
-    raw=$(grep -E "^${field}=" /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-    local -a items=() menu_args=()
+    local ip_field="" raw_ips=""
+    case "$field" in
+        WG_PEER_PUB) ip_field="WG_PEER_IP" ;;
+        AWG_PEER_PUB) ip_field="AWG_PEER_IP" ;;
+    esac
+    raw=$(l2_vxlan_cfg_get "$field")
+    [[ -n "$ip_field" ]] && raw_ips=$(l2_vxlan_cfg_get "$ip_field")
+    local -a items=() raw_ip_arr=() clean_items=() clean_ips=() menu_args=()
     IFS=',' read -ra items <<< "$raw"
-    local -a clean_items=()
-    local it=""
+    [[ -n "$raw_ips" ]] && IFS=',' read -ra raw_ip_arr <<< "$raw_ips"
+    local it="" ip_it="" idx_build=0
     for it in "${items[@]}"; do
         it="${it//[[:space:]]/}"
-        [[ -n "$it" ]] && clean_items+=("$it")
+        [[ -z "$it" ]] && continue
+        clean_items+=("$it")
+        if [[ -n "$ip_field" ]]; then
+            ip_it="${raw_ip_arr[$idx_build]:-}"
+            ip_it="${ip_it//[[:space:]]/}"
+            [[ -z "$ip_it" ]] && ip_it="10.78.0.$((idx_build + 2))"
+            clean_ips+=("$ip_it")
+        fi
+        idx_build=$((idx_build + 1))
     done
     if (( ${#clean_items[@]} <= 1 )); then
         echo -e "${C_YELLOW}В списке всего ${#clean_items[@]} пир (${clean_items[0]:-нет}). Для полного отключения используйте «Остановить L2 мост».${C_RESET}"
@@ -18366,7 +18400,7 @@ l2_vxlan_remove_peer() {
         if [[ "$transport" == "tailscale" ]]; then
             label="Tailscale IP: $it"
         else
-            label="10.78.0.$((i + 2)) (${it:0:14}...)"
+            label="${clean_ips[$i]} (${it:0:14}...)"
         fi
         menu_args+=("$i" "$label")
         i=$((i + 1))
@@ -18376,21 +18410,46 @@ l2_vxlan_remove_peer() {
     if ! prompt_yn "Удалить выбранного клиента и перезапустить L2 Master?" "false"; then
         return 0
     fi
-    local -a updated=()
+    local removed_pub="${clean_items[$pick]:-}"
+    local -a updated=() updated_ips=()
     i=0
     for it in "${clean_items[@]}"; do
-        [[ "$i" == "$pick" ]] || updated+=("$it")
+        if [[ "$i" != "$pick" ]]; then
+            updated+=("$it")
+            [[ -n "$ip_field" ]] && updated_ips+=("${clean_ips[$i]}")
+        fi
         i=$((i + 1))
     done
-    local new_val=""
+    local new_val="" new_ip_val=""
     new_val=$(IFS=','; echo "${updated[*]}")
-    python3 - /etc/bobarev-l2/config "$field" "$new_val" <<'PY_REM'
-import pathlib, re, sys
-p, fld, val = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-txt = p.read_text(encoding="utf-8")
-txt = re.sub(rf'^{fld}=.*$', f'{fld}="{val}"', txt, flags=re.M)
-p.write_text(txt, encoding="utf-8")
-PY_REM
+    l2_vxlan_cfg_set "$field" "$new_val"
+    if [[ -n "$ip_field" ]]; then
+        new_ip_val=$(IFS=','; echo "${updated_ips[*]}")
+        l2_vxlan_cfg_set "$ip_field" "$new_ip_val"
+    fi
+    if [[ "$field" == "WG_PEER_PUB" && -n "$removed_pub" && -f /etc/wireguard/wg-l2.conf ]]; then
+        python3 - /etc/wireguard/wg-l2.conf "$removed_pub" <<'PY_REM_WGCONF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+target = sys.argv[2].strip()
+lines = p.read_text(encoding="utf-8").splitlines(True)
+blocks, cur = [], []
+for ln in lines:
+    if ln.strip() == "[Peer]" and cur:
+        blocks.append(cur)
+        cur = [ln]
+    else:
+        cur.append(ln)
+if cur:
+    blocks.append(cur)
+kept = []
+for b in blocks:
+    if b and b[0].strip() == "[Peer]" and any(ln.strip().startswith("PublicKey") and target in ln for ln in b):
+        continue
+    kept.append(b)
+p.write_text("".join("".join(b) for b in kept), encoding="utf-8")
+PY_REM_WGCONF
+    fi
     systemctl restart bobarev-l2-vps.service
     echo -e "${C_GREEN}Клиент удалён, bobarev-l2-vps.service перезапущен.${C_RESET}"
 }
@@ -18424,11 +18483,27 @@ l2_vxlan_manage_keys() {
                     _tr=$(grep -E '^L2_TRANSPORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
                     _wp=$(grep -E '^WS_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
                     _wt=$(grep -E '^WS_TOKEN=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
-                    _wpeers=$(grep -E '^WG_PEER_PUB=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+                    local _wips=""
+                    _wpeers=$(l2_vxlan_cfg_get "WG_PEER_PUB")
+                    _wips=$(l2_vxlan_cfg_get "WG_PEER_IP")
                     echo -e "Транспорт L2:       ${C_CYAN}${_tr:-не задан}${C_RESET}"
                     [[ -n "$_wp" ]] && echo -e "TCP-порт wstunnel:  ${C_GREEN}${_wp}${C_RESET}"
                     [[ -n "$_wt" ]] && echo -e "Секретный WS_TOKEN: ${C_GREEN}${_wt}${C_RESET}"
-                    [[ -n "$_wpeers" ]] && echo -e "Пиры WG в конфиге:  ${_wpeers}"
+                    if [[ -n "$_wpeers" ]]; then
+                        echo -e "Пиры WG в конфиге:"
+                        local -a _kp=() _ki=()
+                        IFS=',' read -ra _kp <<< "$_wpeers"
+                        [[ -n "$_wips" ]] && IFS=',' read -ra _ki <<< "$_wips"
+                        local _kidx=0 _kip="" _kpub=""
+                        for _kpub in "${_kp[@]}"; do
+                            _kpub="${_kpub//[[:space:]]/}"
+                            [[ -z "$_kpub" ]] && continue
+                            _kip="${_ki[$_kidx]:-10.78.0.$((_kidx + 2))}"
+                            _kip="${_kip//[[:space:]]/}"
+                            echo -e "  - ${_kip}: ${_kpub}"
+                            _kidx=$((_kidx + 1))
+                        done
+                    fi
                 fi
                 if ip link show dev wg-l2 >/dev/null 2>&1; then
                     echo -e "${C_CYAN}--- Активность пиров (wg show wg-l2) ---${C_RESET}"
@@ -21165,7 +21240,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.74"}
+        headers={"User-Agent": "BobarevShell/3.22.75"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

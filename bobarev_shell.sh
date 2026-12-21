@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.73 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Усиливает надёжность systemd-юнитов (RestartSec, backoff, OOMScoreAdjust, journald drop-in) и добавляет диагностику NRestarts/OOM.
+# Bobarev Shell v3.22.74 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Расширяет каскад Yggdrasil возможностями v0.5.13–v0.5.15 (GroupPassword, quic/wss, ?sni=, ?origin=, ?maxbackoff=5s, getPeers sort=uptime).
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.73"
+SCRIPT_VERSION="3.22.74"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -21165,7 +21165,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.73"}
+        headers={"User-Agent": "BobarevShell/3.22.74"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%
@@ -21496,6 +21496,56 @@ EOF
     chmod 600 /etc/xray/config.json
 }
 
+yggdrasil_get_version() {
+    if ! command -v yggdrasil >/dev/null 2>&1; then
+        return 1
+    fi
+    yggdrasil -version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true
+}
+
+yggdrasil_ver_ge() {
+    local have="${1:-}" need="${2:-0.0.0}"
+    [[ -n "$have" ]] || return 1
+    python3 - "$have" "$need" << 'PY_YGG_VER'
+import sys
+def parse(v):
+    return tuple(int(x) for x in v.split(".")[:3])
+sys.exit(0 if parse(sys.argv[1]) >= parse(sys.argv[2]) else 1)
+PY_YGG_VER
+}
+
+yggdrasil_build_peer_uri() {
+    local proto="${1:-tls}" host="$2" port="$3" sni="${4:-}" origin="${5:-}" maxbackoff="${6:-5s}"
+    [[ "$proto" =~ ^(tls|quic|wss|ws)$ ]] || proto="tls"
+    local host_fmt="$host"
+    if [[ "$host_fmt" == *:* && "$host_fmt" != \[*\] ]]; then
+        host_fmt="[${host_fmt}]"
+    fi
+    local uri="${proto}://${host_fmt}:${port}"
+    local sep="?"
+    if [[ -n "$sni" ]]; then
+        uri="${uri}${sep}sni=${sni}"
+        sep="&"
+    fi
+    if [[ "$proto" == "wss" && -n "$origin" ]]; then
+        uri="${uri}${sep}origin=${origin}"
+        sep="&"
+    fi
+    if [[ -n "$maxbackoff" ]]; then
+        uri="${uri}${sep}maxbackoff=${maxbackoff}"
+    fi
+    printf '%s' "$uri"
+}
+
+yggdrasil_get_peers_cmd() {
+    local out=""
+    if out=$(yggdrasilctl getPeers sort=uptime 2>/dev/null) && [[ -n "$out" ]]; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    yggdrasilctl getPeers 2>/dev/null
+}
+
 manage_cascade_yggdrasil_menu() {
     while true; do
         MODULE_CANCELED=false
@@ -21513,7 +21563,9 @@ manage_cascade_yggdrasil_menu() {
         fi
 
         local y_choice=""
-        if ! smart_menu "🌐 YGGDRASIL (TLS + SNI) И XRAY КАСКАД / ШЛЮЗ" "\nРежим: ${cur_role}\nYggdrasil (ygg0): ${ygg_st}\nВыберите действие:" 24 "$WT_WIDTH" 10 y_choice \
+        local ygg_ver=""
+        ygg_ver=$(yggdrasil_get_version 2>/dev/null || true)
+        if ! smart_menu "🌐 YGGDRASIL (TLS/QUIC/WSS + SNI) И XRAY КАСКАД / ШЛЮЗ" "\nРежим: ${cur_role}\nYggdrasil (ygg0): ${ygg_st} | Версия: ${ygg_ver:-не определена}\nВыберите действие:" 24 "$WT_WIDTH" 10 y_choice \
             "1" " Сервер 2 (Зарубеж): Yggdrasil TLS + Xray X25519 -> Выход" \
             "2" " Сервер 1 (РФ / Дом): VLESS (REALITY / Direct TLS) -> Exit" \
             "3" " Одиночный шлюз: ygg0 + Tailscale 200::/7 + NAT66 + Xray" \
@@ -21535,9 +21587,30 @@ manage_cascade_yggdrasil_menu() {
                 ensure_yggdrasil_installed || { pause_enter; continue; }
                 ensure_xray_installed || { pause_enter; continue; }
 
-                local y_port="9443" y_xport="10444" regen_y="false"
-                prompt_default "1/3. Внешний порт пиринга Yggdrasil TLS:" "9443" y_port
+                local y_port="9443" y_xport="10444" regen_y="false" y_proto="tls" y_sni="" y_origin="" y_group_pass="" ygg_cur_ver=""
+                ygg_cur_ver=$(yggdrasil_get_version 2>/dev/null || true)
+                prompt_default "1/3. Внешний порт пиринга Yggdrasil:" "9443" y_port
                 [ "$MODULE_CANCELED" = true ] && continue
+                prompt_default "Транспорт пиринга (tls / quic / wss):" "tls" y_proto
+                [ "$MODULE_CANCELED" = true ] && continue
+                y_proto="${y_proto,,}"
+                [[ "$y_proto" =~ ^(tls|quic|wss)$ ]] || y_proto="tls"
+                if [[ "$y_proto" == "quic" || "$y_proto" == "wss" ]] && [[ -n "$ygg_cur_ver" ]] && ! yggdrasil_ver_ge "$ygg_cur_ver" "0.5.15"; then
+                    echo -e "${C_YELLOW} ⚠ Обнаружен Yggdrasil ${ygg_cur_ver} (< 0.5.15): для корректного SNI и QUIC/WSS рекомендуется обновить до 0.5.15+.${C_RESET}"
+                fi
+                prompt_default "Кастомный SNI для токена (Enter — без SNI):" "" y_sni
+                [ "$MODULE_CANCELED" = true ] && continue
+                y_sni="${y_sni//|/}"
+                if [[ "$y_proto" == "wss" ]]; then
+                    prompt_default "Origin для WebSocket (Enter — не задавать):" "" y_origin
+                    [ "$MODULE_CANCELED" = true ] && continue
+                    y_origin="${y_origin//|/}"
+                fi
+                prompt_default "GroupPassword (v0.5.14+, Enter — публичный пиринг; иначе приватный оверлей без доступа к публичной сети Yggdrasil):" "" y_group_pass
+                [ "$MODULE_CANCELED" = true ] && continue
+                if [[ -n "$y_group_pass" && -n "$ygg_cur_ver" ]] && ! yggdrasil_ver_ge "$ygg_cur_ver" "0.5.14"; then
+                    echo -e "${C_YELLOW} ⚠ Обнаружен Yggdrasil ${ygg_cur_ver} (< 0.5.14): опция GroupPassword может не поддерживаться.${C_RESET}"
+                fi
                 prompt_default "2/3. Внутренний порт Xray внутри Yggdrasil (ygg0):" "10444" y_xport
                 [ "$MODULE_CANCELED" = true ] && continue
 
@@ -21547,15 +21620,24 @@ manage_cascade_yggdrasil_menu() {
                     fi
                 fi
                 init_yggdrasil_conf_json "$regen_y"
-                python3 - "/etc/yggdrasil/yggdrasil.conf" "$y_port" << 'PY_YGG_EXIT_CONF'
+                local listen_proto="$y_proto"
+                if [[ "$y_proto" == "wss" ]]; then
+                    listen_proto="ws"
+                    echo -e "${C_BLUE} ℹ Для wss:// listener в Yggdrasil слушает ws:// (терминация TLS выполняется обратным прокси).${C_RESET}"
+                fi
+                python3 - "/etc/yggdrasil/yggdrasil.conf" "$y_port" "$listen_proto" "$y_group_pass" << 'PY_YGG_EXIT_CONF'
 import json, sys
-p, port = sys.argv[1], sys.argv[2]
+p, port, proto, gpass = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 with open(p, "r", encoding="utf-8") as f:
     d = json.load(f)
 d["Peers"] = []
-d["Listen"] = [f"tls://0.0.0.0:{port}", f"tls://[::]:{port}"]
+d["Listen"] = [f"{proto}://0.0.0.0:{port}", f"{proto}://[::]:{port}"]
 d["IfName"] = "ygg0"
 d["IfMTU"] = 1280
+if gpass:
+    d["GroupPassword"] = gpass
+else:
+    d.pop("GroupPassword", None)
 with open(p, "w", encoding="utf-8") as f:
     json.dump(d, f, indent=2)
 PY_YGG_EXIT_CONF
@@ -21611,7 +21693,11 @@ PY_YGG_EXIT_CONF
                 safe_restart_systemd_service bobarev-xray.service
 
                 if command -v ufw &>/dev/null && LC_ALL=C ufw status | grep -qw "active"; then
-                    silent_run ufw allow "${y_port}/tcp" comment 'Yggdrasil TLS Peer'
+                    if [[ "$y_proto" == "quic" ]]; then
+                        silent_run ufw allow "${y_port}/udp" comment 'Yggdrasil QUIC Peer'
+                    else
+                        silent_run ufw allow "${y_port}/tcp" comment 'Yggdrasil TLS/WS Peer'
+                    fi
                     silent_run ufw allow in on ygg0 to any port "${y_xport}" proto tcp comment 'Xray over ygg0'
                 fi
 
@@ -21620,6 +21706,13 @@ PY_YGG_EXIT_CONF
                 ext_ip6=$(curl -6 -s --max-time 4 https://api64.ipify.org 2>/dev/null || echo "")
                 peer_host="${ext_ip4:-$ext_ip6}"
                 token_raw="YGG|${peer_host}|${y_port}|${exit_ygg_ip}|${y_xport}|${y_uuid}|${enc_key}|${ext_ip6}"
+                if [[ "$y_proto" != "tls" || -n "$y_sni" || -n "$y_origin" || -n "$y_group_pass" ]]; then
+                    local _gp_b64=""
+                    if [[ -n "$y_group_pass" ]]; then
+                        _gp_b64=$(printf '%s' "$y_group_pass" | (base64 -w0 2>/dev/null || base64 | tr -d '\r\n '))
+                    fi
+                    token_raw="${token_raw}|${y_proto}|${y_sni}|${y_origin}|${_gp_b64}"
+                fi
                 local BSH_TOK_PASS=""
                 bsh_prompt_token_pass "Yggdrasil (ygg)"
                 token_b64=$(bsh_encode_token "ygg" "$token_raw" "$BSH_TOK_PASS")
@@ -21654,13 +21747,19 @@ EOF
                 ensure_xray_installed || { pause_enter; continue; }
 
                 local token_in="" s2_peer_ip="" y_port="9443" exit_ygg_ip="" y_xport="10444" s2_uuid="" enc_key=""
+                local y_proto="tls" ygg_sni="" ygg_origin="" ygg_group_pass="" _gp_b64_in="" ygg_cur_ver=""
+                ygg_cur_ver=$(yggdrasil_get_version 2>/dev/null || true)
                 prompt_default "Вставьте токен Exit-узла (или оставьте пустым для ручного ввода):" "" token_in
                 [ "$MODULE_CANCELED" = true ] && continue
                 if [ -n "$token_in" ]; then
                     local decoded=""
                     if decoded=$(bsh_decode_token "ygg" "$token_in"); then
-                        IFS='|' read -r _ s2_peer_ip y_port exit_ygg_ip y_xport s2_uuid enc_key _ <<< "$decoded"
-                        echo -e "${C_GREEN} ✔ Токен распознан: Exit=${s2_peer_ip}:${y_port}, ygg0=${exit_ygg_ip}${C_RESET}"
+                        IFS='|' read -r _ s2_peer_ip y_port exit_ygg_ip y_xport s2_uuid enc_key _ y_proto ygg_sni ygg_origin _gp_b64_in <<< "$decoded"
+                        [[ -z "$y_proto" ]] && y_proto="tls"
+                        if [[ -n "$_gp_b64_in" ]]; then
+                            ygg_group_pass=$(printf '%s' "$_gp_b64_in" | base64 -d 2>/dev/null || true)
+                        fi
+                        echo -e "${C_GREEN} ✔ Токен распознан: Exit=${y_proto}://${s2_peer_ip}:${y_port}, ygg0=${exit_ygg_ip}${C_RESET}"
                     else
                         echo -e "${C_YELLOW} Токен не распознан — переходим к ручному вводу.${C_RESET}"
                     fi
@@ -21692,27 +21791,46 @@ EOF
                 fi
                 load_global_vless_credentials || continue
 
-                local ygg_sni=""
                 if [ "${XRAY_SEC_MODE:-reality}" = "tls" ] || [ "${XRAY_REALITY_DEST:-}" = "TLS_DIRECT" ]; then
                     echo -e "${C_BLUE} Режим входа VLESS: Direct TLS (Let's Encrypt) на домене ${C_BOLD}${XRAY_SNI:-}${C_RESET}"
                 else
                     echo -e "${C_BLUE} Режим входа VLESS: REALITY (SNI: ${C_BOLD}${XRAY_SNI:-}${C_RESET})"
                 fi
-                prompt_default "SNI для Yggdrasil TLS к Exit-узлу (Enter = без SNI, рекомендуется):" "" ygg_sni
+                prompt_default "Транспорт пиринга Yggdrasil (tls / quic / wss):" "${y_proto:-tls}" y_proto
                 [ "$MODULE_CANCELED" = true ] && continue
-                local peer_uri_final="tls://${peer_uri_host}:${y_port}"
-                [ -n "$ygg_sni" ] && peer_uri_final="${peer_uri_final}?sni=${ygg_sni}"
+                y_proto="${y_proto,,}"
+                [[ "$y_proto" =~ ^(tls|quic|wss)$ ]] || y_proto="tls"
+                if [[ "$y_proto" == "quic" || "$y_proto" == "wss" ]] && [[ -n "$ygg_cur_ver" ]] && ! yggdrasil_ver_ge "$ygg_cur_ver" "0.5.15"; then
+                    echo -e "${C_YELLOW} ⚠ Обнаружен Yggdrasil ${ygg_cur_ver} (< 0.5.15): для корректного SNI и QUIC/WSS рекомендуется обновить до 0.5.15+.${C_RESET}"
+                fi
+                prompt_default "SNI для Yggdrasil к Exit-узлу (Enter = без SNI):" "${ygg_sni}" ygg_sni
+                [ "$MODULE_CANCELED" = true ] && continue
+                if [[ "$y_proto" == "wss" ]]; then
+                    prompt_default "Origin для WebSocket (Enter = не задавать):" "${ygg_origin}" ygg_origin
+                    [ "$MODULE_CANCELED" = true ] && continue
+                fi
+                prompt_default "GroupPassword (v0.5.14+, Enter — публичный пиринг; приватный оверлей без публичных сервисов Yggdrasil):" "${ygg_group_pass}" ygg_group_pass
+                [ "$MODULE_CANCELED" = true ] && continue
+                if [[ -n "$ygg_group_pass" && -n "$ygg_cur_ver" ]] && ! yggdrasil_ver_ge "$ygg_cur_ver" "0.5.14"; then
+                    echo -e "${C_YELLOW} ⚠ Обнаружен Yggdrasil ${ygg_cur_ver} (< 0.5.14): опция GroupPassword может не поддерживаться.${C_RESET}"
+                fi
+                local peer_uri_final
+                peer_uri_final=$(yggdrasil_build_peer_uri "$y_proto" "$peer_uri_host" "$y_port" "$ygg_sni" "$ygg_origin" "5s")
 
                 init_yggdrasil_conf_json "false"
-                python3 - "/etc/yggdrasil/yggdrasil.conf" "$peer_uri_final" << 'PY_YGG_ENTRY_CONF'
+                python3 - "/etc/yggdrasil/yggdrasil.conf" "$peer_uri_final" "$ygg_group_pass" << 'PY_YGG_ENTRY_CONF'
 import json, sys
-p, peer_url = sys.argv[1], sys.argv[2]
+p, peer_url, gpass = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(p, "r", encoding="utf-8") as f:
     d = json.load(f)
 d["Peers"] = [peer_url]
 d["Listen"] = []
 d["IfName"] = "ygg0"
 d["IfMTU"] = 1280
+if gpass:
+    d["GroupPassword"] = gpass
+else:
+    d.pop("GroupPassword", None)
 with open(p, "w", encoding="utf-8") as f:
     json.dump(d, f, indent=2)
 PY_YGG_ENTRY_CONF
@@ -21760,10 +21878,10 @@ EOF
                 echo -e "\n${C_GREEN} ✔ Входной узел каскада Yggdrasil + Xray готов!${C_RESET}"
                 echo -e "${C_BLUE} Если это домашний одноплатник за роутером (статический IP): пробросьте TCP-порт ${C_BOLD}${XRAY_PORT}${C_RESET}${C_BLUE} на локальный IP этого устройства.${C_RESET}"
                 for _ in 1 2 3 4 5 6; do
-                    yggdrasilctl getPeers 2>/dev/null | grep -q "Up" && break
+                    yggdrasil_get_peers_cmd | grep -q "Up" && break
                     sleep 1
                 done
-                yggdrasilctl getPeers 2>/dev/null || true
+                yggdrasil_get_peers_cmd || true
                 print_vless_shadowrocket_links
                 pause_enter
                 ;;
@@ -21838,7 +21956,7 @@ EOF
                 echo -e "\n${C_GREEN} ✔ Одиночный шлюз Yggdrasil готов!${C_RESET}"
                 echo -e "   Ваш адрес ygg0 (200::/7): ${C_BOLD}${my_ygg:-не определён}${C_RESET}"
                 echo -e "   NAT66 + TCPMSS 1220     : ${C_GREEN}активны (bobarev-ygg-net.service)${C_RESET}"
-                yggdrasilctl getPeers 2>/dev/null || true
+                yggdrasil_get_peers_cmd || true
                 pause_enter
                 ;;
             4)
@@ -21899,7 +22017,7 @@ EOF
                 echo ""
                 yggdrasilctl getSelf 2>/dev/null || echo "yggdrasilctl getSelf недоступен."
                 echo ""
-                yggdrasilctl getPeers 2>/dev/null || echo "yggdrasilctl getPeers недоступен."
+                yggdrasil_get_peers_cmd || echo "yggdrasilctl getPeers недоступен."
                 echo ""
                 nft list table ip6 bobarev_ygg_opt 2>/dev/null || echo "Таблица nft ip6 bobarev_ygg_opt не активна."
                 echo ""
@@ -21967,7 +22085,7 @@ print(",".join(removed))
 PY_YGG_PRUNE
 )
                 [ -n "$pruned_out" ] && echo -e "${C_YELLOW} Отсеяны не ответившие пиры: ${pruned_out}${C_RESET}"
-                yggdrasilctl getPeers 2>/dev/null || true
+                yggdrasil_get_peers_cmd || true
                 echo -e "${C_GREEN} ✔ Живые публичные пиры добавлены в /etc/yggdrasil/yggdrasil.conf без изменения ключей и Xray.${C_RESET}"
                 pause_enter
                 ;;

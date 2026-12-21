@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.81 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Перестраивает L2-меню (Master и Входной узлы на позициях 1–2), убирает SBC-переключатель Xray из каскад-меню и уточняет подписи остановки L2.
+# Bobarev Shell v3.22.82 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Добавляет опциональное удаление клиентского mTLS-сертификата и ключа в пункте удаления L2-узла с L2 Master.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.81"
+SCRIPT_VERSION="3.22.82"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -18622,6 +18622,39 @@ PY_REM_WGCONF
     fi
     systemctl restart bobarev-l2-vps.service
     echo -e "${C_GREEN}Клиент удалён, bobarev-l2-vps.service перезапущен.${C_RESET}"
+
+    local mtls_dir="/etc/bobarev-l2/mtls"
+    if [[ -d "$mtls_dir" ]]; then
+        local -a _mtls_names=() _mtls_menu=()
+        local _f="" _bn="" _nm=""
+        declare -A _seen_mtls=()
+        for _f in "$mtls_dir"/client-*.cert.pem "$mtls_dir"/client-*.key.pem; do
+            [[ -e "$_f" ]] || continue
+            _bn=$(basename "$_f")
+            _nm="${_bn#client-}"
+            _nm="${_nm%.cert.pem}"
+            _nm="${_nm%.key.pem}"
+            if [[ -n "$_nm" && -z "${_seen_mtls[$_nm]:-}" ]]; then
+                _seen_mtls["$_nm"]=1
+                _mtls_names+=("$_nm")
+            fi
+        done
+        if (( ${#_mtls_names[@]} > 0 )) && prompt_yn "Удалить также mTLS-сертификат/ключ узла из ${mtls_dir}?" "false"; then
+            local _mi=0 _mpick=""
+            for _nm in "${_mtls_names[@]}"; do
+                _mtls_menu+=("$_mi" "client-${_nm}")
+                _mi=$((_mi + 1))
+            done
+            _mtls_menu+=("skip" "Пропустить")
+            if smart_menu "Удаление mTLS-сертификата" "Выберите сертификат узла для удаления:" 16 "${WT_WIDTH:-80}" 8 _mpick "${_mtls_menu[@]}"; then
+                if [[ "$_mpick" != "skip" && -n "${_mtls_names[$_mpick]:-}" ]]; then
+                    local _del_nm="${_mtls_names[$_mpick]}"
+                    rm -f "${mtls_dir}/client-${_del_nm}.cert.pem" "${mtls_dir}/client-${_del_nm}.key.pem"
+                    echo -e "${C_GREEN}mTLS-сертификат и ключ 'client-${_del_nm}' удалены.${C_RESET}"
+                fi
+            fi
+        fi
+    fi
 }
 
 l2_vxlan_manage_keys() {
@@ -21412,7 +21445,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.81"}
+        headers={"User-Agent": "BobarevShell/3.22.82"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

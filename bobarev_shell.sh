@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.76 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Исправляет выделение свободного 10.78.0.x и синхронизацию WG_PEER_IP/AWG_PEER_IP при повторном запуске мастера L2 Master.
+# Bobarev Shell v3.22.78 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Поддерживает 2-шаговую настройку L2-узлов: опциональное вложение одноразового WG-ключа клиента в l2i1:/l2i1e: без возврата на Master.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.76"
+SCRIPT_VERSION="3.22.78"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15993,9 +15993,12 @@ l2_vxlan_prepare_clean_slate() {
     echo -e "${C_BLUE}Очистка предыдущего L2-слоя (tailscale0 и SSH остаются активны)...${C_RESET}"
     if command -v tailscale >/dev/null 2>&1; then
         local active_exit=""
-        active_exit=$(tailscale status 2>/dev/null | awk '/exit node/{print $1; exit}' || true)
+        active_exit=$(tailscale status 2>/dev/null | awk '
+            /selected exit node/ { match($0, /"[0-9a-fA-F.:]+"/); if (RSTART) { print substr($0, RSTART+1, RLENGTH-2); exit } }
+            /exit node/ && !/offers exit node/ { print $1; exit }
+        ' || true)
         if [[ -n "$active_exit" ]]; then
-            echo -e "${C_YELLOW}Обнаружен активный Tailscale Exit Node (${active_exit}) — отключаю, чтобы не зациклить L2-транспорт...${C_RESET}"
+            echo -e "${C_YELLOW}Обнаружен активный/зависший Tailscale Exit Node (${active_exit}) — отключаю, чтобы не зациклить L2-транспорт...${C_RESET}"
             tailscale set --exit-node= >/dev/null 2>&1 || true
         fi
     fi
@@ -16512,7 +16515,7 @@ extendedKeyUsage=clientAuth
 }
 
 l2_vxlan_build_invite() {
-    local cn="$1" wg_ip="$2" l2_ip="$3" host="$4" port="$5" master_pub="$6" cert_path="$7" key_path="$8" pass="${9:-}"
+    local cn="$1" wg_ip="$2" l2_ip="$3" host="$4" port="$5" master_pub="$6" cert_path="$7" key_path="$8" pass="${9:-}" client_wg_priv="${10:-}"
     local b64=""
     if [[ ! -s "$cert_path" || ! -s "$key_path" ]]; then
         echo -e "${C_RED}Ошибка: отсутствуют файлы сертификата/ключа для invite (${cert_path}, ${key_path}).${C_RESET}" >&2
@@ -16520,17 +16523,21 @@ l2_vxlan_build_invite() {
     fi
     if [[ -n "$pass" ]]; then
         b64=$(
-            python3 - "$cn" "$wg_ip" "$l2_ip" "$host" "$port" "$master_pub" "$cert_path" "$key_path" <<'PY_INV_BUILD' | _INVITE_PASS="$pass" openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:_INVITE_PASS | base64 -w0
-import io, json, sys, tarfile
+            _INV_CLIENT_WG_PRIV="$client_wg_priv" python3 - "$cn" "$wg_ip" "$l2_ip" "$host" "$port" "$master_pub" "$cert_path" "$key_path" <<'PY_INV_BUILD' | _INVITE_PASS="$pass" openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:_INVITE_PASS | base64 -w0
+import io, json, os, sys, tarfile
 cn, wg_ip, l2_ip, host, port, master_pub, cert_path, key_path = sys.argv[1:9]
-meta = json.dumps({
+meta_obj = {
     "cn": cn,
     "wg_ip": wg_ip,
     "l2_ip": l2_ip,
     "host": host,
     "port": str(port),
     "master_wg_pubkey": master_pub,
-}, separators=(",", ":")).encode("utf-8")
+}
+cpriv = os.environ.get("_INV_CLIENT_WG_PRIV", "").strip()
+if cpriv:
+    meta_obj["client_wg_priv"] = cpriv
+meta = json.dumps(meta_obj, separators=(",", ":")).encode("utf-8")
 buf = io.BytesIO()
 with tarfile.open(fileobj=buf, mode="w:gz") as tf:
     for name, data, mode in (
@@ -16548,17 +16555,21 @@ PY_INV_BUILD
         printf 'l2i1e:%s' "$b64"
     else
         b64=$(
-            python3 - "$cn" "$wg_ip" "$l2_ip" "$host" "$port" "$master_pub" "$cert_path" "$key_path" <<'PY_INV_BUILD_PLAIN' | base64 -w0
-import io, json, sys, tarfile
+            _INV_CLIENT_WG_PRIV="$client_wg_priv" python3 - "$cn" "$wg_ip" "$l2_ip" "$host" "$port" "$master_pub" "$cert_path" "$key_path" <<'PY_INV_BUILD_PLAIN' | base64 -w0
+import io, json, os, sys, tarfile
 cn, wg_ip, l2_ip, host, port, master_pub, cert_path, key_path = sys.argv[1:9]
-meta = json.dumps({
+meta_obj = {
     "cn": cn,
     "wg_ip": wg_ip,
     "l2_ip": l2_ip,
     "host": host,
     "port": str(port),
     "master_wg_pubkey": master_pub,
-}, separators=(",", ":")).encode("utf-8")
+}
+cpriv = os.environ.get("_INV_CLIENT_WG_PRIV", "").strip()
+if cpriv:
+    meta_obj["client_wg_priv"] = cpriv
+meta = json.dumps(meta_obj, separators=(",", ":")).encode("utf-8")
 buf = io.BytesIO()
 with tarfile.open(fileobj=buf, mode="w:gz") as tf:
     for name, data, mode in (
@@ -16665,6 +16676,7 @@ l2_ip = str(meta.get("l2_ip", "")).strip()
 host = str(meta.get("host", "")).strip()
 port = str(meta.get("port", "")).strip()
 master_pub = str(meta.get("master_wg_pubkey", "")).strip()
+client_wg_priv = str(meta.get("client_wg_priv", "")).strip()
 
 if not re.fullmatch(r"[A-Za-z0-9._-]+", cn):
     raise SystemExit(f"Invalid cn: {cn!r}")
@@ -16676,20 +16688,22 @@ if host and re.search(r"\s", host):
     raise SystemExit(f"Invalid host: {host!r}")
 if not master_pub or re.search(r"\s", master_pub):
     raise SystemExit("Missing or invalid master_wg_pubkey")
+if client_wg_priv and not re.fullmatch(r"[A-Za-z0-9+/]{43}=", client_wg_priv):
+    raise SystemExit("Invalid client_wg_priv in invite")
 
-for val in (cn, wg_ip, l2_ip, host, port, master_pub):
+for val in (cn, wg_ip, l2_ip, host, port, master_pub, client_wg_priv):
     if "\n" in val or "\r" in val or "\t" in val:
         raise SystemExit("Control char in invite metadata")
 
-print("\t".join([cn, wg_ip, l2_ip, host, port, master_pub]))
+print("\t".join([cn, wg_ip, l2_ip, host, port, master_pub, client_wg_priv]))
 PY_INV_EXTRACT
     ); then
         echo -e "${C_RED}Ошибка проверки содержимого invite-строки.${C_RESET}" >&2
         return 1
     fi
 
-    local inv_cn="" inv_wg_ip="" inv_l2_ip="" inv_host="" inv_port="" inv_pub=""
-    IFS=$'\t' read -r inv_cn inv_wg_ip inv_l2_ip inv_host inv_port inv_pub <<< "$parsed"
+    local inv_cn="" inv_wg_ip="" inv_l2_ip="" inv_host="" inv_port="" inv_pub="" inv_cpriv=""
+    IFS=$'\t' read -r inv_cn inv_wg_ip inv_l2_ip inv_host inv_port inv_pub inv_cpriv <<< "$parsed"
 
     local extracted_cn=""
     if ! extracted_cn=$(l2_vxlan_extract_cert_cn "${tmp_dir}/client.cert.pem"); then
@@ -16716,6 +16730,7 @@ PY_INV_EXTRACT
     INVITE_MASTER_PUB="$inv_pub"
     INVITE_CERT_PATH="$dst_cert"
     INVITE_KEY_PATH="$dst_key"
+    INVITE_CLIENT_WG_PRIV="$inv_cpriv"
     return 0
 }
 
@@ -16872,10 +16887,25 @@ l2_vxlan_add_node_mtls() {
         echo -e "${C_YELLOW}⚠ CA не найден (${ca_cert} / ${ca_key}) — выпуск mTLS-сертификата пропущен.${C_RESET}"
     fi
 
-    local new_pub=""
-    prompt_default "Публичный ключ WireGuard узла ${node_name} (Enter — добавить позже):" "" new_pub
-    [[ "$MODULE_CANCELED" == true ]] && return 0
-    new_pub="${new_pub//[[:space:]]/}"
+    local new_pub="" gen_client_wg_priv=""
+    while true; do
+        prompt_default "Публичный ключ WireGuard узла ${node_name} (Enter — сгенерировать в invite или добавить позже):" "" new_pub
+        [[ "$MODULE_CANCELED" == true ]] && return 0
+        new_pub="${new_pub//[[:space:]]/}"
+        [[ -z "$new_pub" ]] && break
+        if l2_vxlan_validate_wg_pubkey "$new_pub"; then
+            break
+        fi
+        echo -e "${C_RED}⚠ Некорректный WG pubkey (длина ${#new_pub}, ожидается 44 символа base64 с '=' на конце). Проверьте, не обрезался ли ключ при вставке.${C_RESET}"
+        new_pub=""
+    done
+    if [[ -z "$new_pub" && -s "$cc" && -s "$ck" ]] && command -v wg >/dev/null 2>&1; then
+        if prompt_yn "Сгенерировать WG-ключ для '${node_name}' сразу и вложить в invite (настройка в 2 шага, без возврата на Master)?" "true"; then
+            gen_client_wg_priv=$(wg genkey)
+            new_pub=$(printf '%s' "$gen_client_wg_priv" | wg pubkey)
+            echo -e "${C_GREEN}✔ Сгенерирован одноразовый WG-ключ для '${node_name}' (приватный ключ на Master не сохраняется).${C_RESET}"
+        fi
+    fi
 
     local peer_status="пропущен (ключ не указан)"
     if [[ -n "$new_pub" ]]; then
@@ -16950,13 +16980,19 @@ PY_SYNC_WG_ADD
             echo -e "${C_CYAN}Одноразовый пароль для шифрования invite (Enter — без шифрования, префикс l2i1:):${C_RESET}"
             read -rsp "Пароль (не отображается): " inv_pass || true
             echo ""
-            if inv_str=$(l2_vxlan_build_invite "$node_name" "$wg_ip" "$l2_ip" "$inv_host" "${ws_port_cur:-443}" "$master_wg_pub" "$cc" "$ck" "$inv_pass"); then
+            if inv_str=$(l2_vxlan_build_invite "$node_name" "$wg_ip" "$l2_ip" "$inv_host" "${ws_port_cur:-443}" "$master_wg_pub" "$cc" "$ck" "$inv_pass" "$gen_client_wg_priv"); then
                 echo ""
                 echo -e "${C_GREEN}=== INVITE-СТРОКА ДЛЯ '${node_name}' (одной строкой) ===${C_RESET}"
                 printf '%s
 ' "$inv_str"
-                echo -e "${C_YELLOW}Вставьте эту строку на новом узле (ru-relay или SBC) через обычный терминал — файлы копировать не нужно.${C_RESET}"
+                if [[ -n "$gen_client_wg_priv" ]]; then
+                    echo -e "${C_GREEN}Вставьте эту строку на новом узле (ru-relay или SBC) — WG-ключ и mTLS установятся сразу, возвращаться на Master не нужно.${C_RESET}"
+                    [[ -z "$inv_pass" ]] && echo -e "${C_YELLOW}Совет: для invite с WG-ключом лучше задавать одноразовый пароль (префикс l2i1e:).${C_RESET}"
+                else
+                    echo -e "${C_YELLOW}Вставьте эту строку на новом узле (ru-relay или SBC) через обычный терминал — файлы копировать не нужно.${C_RESET}"
+                fi
             fi
+            gen_client_wg_priv="" 
         fi
     fi
 }
@@ -16992,13 +17028,23 @@ l2_vxlan_setup_ru_relay() {
             fi
             ensure_wstunnel_installed || return 1
             mkdir -p /etc/bobarev-l2
-            if [[ ! -s /etc/bobarev-l2/wg.key ]]; then
-                wg genkey | tee /etc/bobarev-l2/wg.key >/dev/null
+            if [[ -n "${INVITE_CLIENT_WG_PRIV:-}" ]]; then
+                printf '%s
+' "$INVITE_CLIENT_WG_PRIV" > /etc/bobarev-l2/wg.key
                 chmod 600 /etc/bobarev-l2/wg.key
+                INVITE_CLIENT_WG_PRIV=""
+                wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
+                echo -e "${C_GREEN}✔ Invite импортирован (2-шаговый режим): узел=${ws_token}, WG=${wg_local_ip}, L2=${_inv_l2_ip}, Master=${ws_remote_host}:${ws_port}${C_RESET}"
+                echo -e "${C_GREEN}✔ WG-ключ клиента установлен из invite — возвращаться на L2 Master не нужно!${C_RESET}"
+            else
+                if [[ ! -s /etc/bobarev-l2/wg.key ]]; then
+                    wg genkey | tee /etc/bobarev-l2/wg.key >/dev/null
+                    chmod 600 /etc/bobarev-l2/wg.key
+                fi
+                wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
+                echo -e "${C_GREEN}✔ Invite импортирован: узел=${ws_token}, WG=${wg_local_ip}, L2=${_inv_l2_ip}, Master=${ws_remote_host}:${ws_port}${C_RESET}"
+                echo -e "Публичный ключ WireGuard этого VPS РФ (добавьте на L2 Master): ${C_GREEN}${wg_pub}${C_RESET}"
             fi
-            wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
-            echo -e "${C_GREEN}✔ Invite импортирован: узел=${ws_token}, WG=${wg_local_ip}, L2=${_inv_l2_ip}, Master=${ws_remote_host}:${ws_port}${C_RESET}"
-            echo -e "Публичный ключ WireGuard этого VPS РФ (добавьте на L2 Master): ${C_GREEN}${wg_pub}${C_RESET}"
         else
             return 1
         fi
@@ -17364,6 +17410,11 @@ UNIT_L2_DNS
     echo -e "${C_GREEN}Фильтрующий DNS на 10.77.0.1:53 запущен (загружено правил: ${count})!${C_RESET}"
 }
 
+l2_vxlan_validate_wg_pubkey() {
+    local key="${1:-}"
+    [[ "$key" =~ ^[A-Za-z0-9+/]{43}=$ ]]
+}
+
 l2_vxlan_next_free_wg_ip() {
     local pubs_raw="${1:-}" ips_raw="${2:-}"
     python3 - "$pubs_raw" "$ips_raw" << 'PY_NEXT_WG_IP'
@@ -17489,9 +17540,15 @@ l2_vxlan_setup_vps() {
             echo -e "Уже настроено WG-пиров: ${C_CYAN}${_wn}${C_RESET}. Следующий свободный: ${C_GREEN}${_next_wg_ip}${C_RESET}"
             if prompt_yn "Добавить новый ключ WireGuard к существующим (не удаляя старых)?" "true"; then
                 local new_wg_pub="" _wg_sync=""
-                prompt_default "Новый публичный ключ WG (получит ${_next_wg_ip}):" "" new_wg_pub
-                [[ "$MODULE_CANCELED" == true ]] && return 0
-                new_wg_pub="${new_wg_pub//[[:space:]]/}"
+                while true; do
+                    prompt_default "Новый публичный ключ WG (получит ${_next_wg_ip}):" "" new_wg_pub
+                    [[ "$MODULE_CANCELED" == true ]] && return 0
+                    new_wg_pub="${new_wg_pub//[[:space:]]/}"
+                    [[ -z "$new_wg_pub" ]] && break
+                    l2_vxlan_validate_wg_pubkey "$new_wg_pub" && break
+                    echo -e "${C_RED}⚠ Некорректный WG pubkey (длина ${#new_wg_pub}, ожидается 44 символа с '=' на конце).${C_RESET}"
+                    new_wg_pub=""
+                done
                 if [[ -n "$new_wg_pub" ]]; then
                     _wg_sync=$(l2_vxlan_sync_peer_pair "$old_wg_peers" "$old_wg_peer_ips" "$new_wg_pub" "$_next_wg_ip")
                     wg_peer_pub=$(printf '%s
@@ -17535,9 +17592,15 @@ l2_vxlan_setup_vps() {
             echo -e "Уже настроено WG-пиров: ${C_CYAN}${_wn}${C_RESET}. Следующий свободный: ${C_GREEN}${_next_wg_ip}${C_RESET}"
             if prompt_yn "Добавить новый ключ WireGuard к существующим (не удаляя старых)?" "true"; then
                 local new_wg_pub="" _wg_sync=""
-                prompt_default "Новый публичный ключ WG (получит ${_next_wg_ip}):" "" new_wg_pub
-                [[ "$MODULE_CANCELED" == true ]] && return 0
-                new_wg_pub="${new_wg_pub//[[:space:]]/}"
+                while true; do
+                    prompt_default "Новый публичный ключ WG (получит ${_next_wg_ip}):" "" new_wg_pub
+                    [[ "$MODULE_CANCELED" == true ]] && return 0
+                    new_wg_pub="${new_wg_pub//[[:space:]]/}"
+                    [[ -z "$new_wg_pub" ]] && break
+                    l2_vxlan_validate_wg_pubkey "$new_wg_pub" && break
+                    echo -e "${C_RED}⚠ Некорректный WG pubkey (длина ${#new_wg_pub}, ожидается 44 символа с '=' на конце).${C_RESET}"
+                    new_wg_pub=""
+                done
                 if [[ -n "$new_wg_pub" ]]; then
                     _wg_sync=$(l2_vxlan_sync_peer_pair "$old_wg_peers" "$old_wg_peer_ips" "$new_wg_pub" "$_next_wg_ip")
                     wg_peer_pub=$(printf '%s
@@ -17597,9 +17660,15 @@ l2_vxlan_setup_vps() {
             echo -e "Уже настроено AWG-пиров: ${C_CYAN}${_an}${C_RESET}. Следующий свободный: ${C_GREEN}${_next_awg_ip}${C_RESET}"
             if prompt_yn "Добавить новый ключ AmneziaWG к существующим (не удаляя старых)?" "true"; then
                 local new_awg_pub="" _awg_sync=""
-                prompt_default "Новый публичный ключ AWG (получит ${_next_awg_ip}):" "" new_awg_pub
-                [[ "$MODULE_CANCELED" == true ]] && return 0
-                new_awg_pub="${new_awg_pub//[[:space:]]/}"
+                while true; do
+                    prompt_default "Новый публичный ключ AWG (получит ${_next_awg_ip}):" "" new_awg_pub
+                    [[ "$MODULE_CANCELED" == true ]] && return 0
+                    new_awg_pub="${new_awg_pub//[[:space:]]/}"
+                    [[ -z "$new_awg_pub" ]] && break
+                    l2_vxlan_validate_wg_pubkey "$new_awg_pub" && break
+                    echo -e "${C_RED}⚠ Некорректный AWG pubkey (длина ${#new_awg_pub}, ожидается 44 символа с '=' на конце).${C_RESET}"
+                    new_awg_pub=""
+                done
                 if [[ -n "$new_awg_pub" ]]; then
                     _awg_sync=$(l2_vxlan_sync_peer_pair "$old_awg_peers" "$old_awg_peer_ips" "$new_awg_pub" "$_next_awg_ip")
                     awg_peer_pub=$(printf '%s
@@ -17832,13 +17901,23 @@ l2_vxlan_setup_sbc() {
             fi
             ensure_wstunnel_installed || return 1
             mkdir -p /etc/bobarev-l2
-            if [[ ! -s /etc/bobarev-l2/wg.key ]]; then
-                wg genkey | tee /etc/bobarev-l2/wg.key >/dev/null
+            if [[ -n "${INVITE_CLIENT_WG_PRIV:-}" ]]; then
+                printf '%s
+' "$INVITE_CLIENT_WG_PRIV" > /etc/bobarev-l2/wg.key
                 chmod 600 /etc/bobarev-l2/wg.key
+                INVITE_CLIENT_WG_PRIV=""
+                wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
+                echo -e "${C_GREEN}✔ Invite импортирован (2-шаговый режим): узел=${ws_token}, WG=${wg_local_ip}, Master=${ws_remote_host}:${ws_port}${C_RESET}"
+                echo -e "${C_GREEN}✔ WG-ключ клиента установлен из invite — возвращаться на L2 Master не нужно!${C_RESET}"
+            else
+                if [[ ! -s /etc/bobarev-l2/wg.key ]]; then
+                    wg genkey | tee /etc/bobarev-l2/wg.key >/dev/null
+                    chmod 600 /etc/bobarev-l2/wg.key
+                fi
+                wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
+                echo -e "${C_GREEN}✔ Invite импортирован: узел=${ws_token}, WG=${wg_local_ip}, Master=${ws_remote_host}:${ws_port}${C_RESET}"
+                echo -e "Публичный ключ WireGuard этого SBC (добавьте на L2 Master): ${C_GREEN}${wg_pub}${C_RESET}"
             fi
-            wg_pub=$(wg pubkey < /etc/bobarev-l2/wg.key)
-            echo -e "${C_GREEN}✔ Invite импортирован: узел=${ws_token}, WG=${wg_local_ip}, Master=${ws_remote_host}:${ws_port}${C_RESET}"
-            echo -e "Публичный ключ WireGuard этого SBC (добавьте на L2 Master): ${C_GREEN}${wg_pub}${C_RESET}"
         else
             return 1
         fi
@@ -18579,7 +18658,11 @@ l2_vxlan_manage_keys() {
                             [[ -z "$_kpub" ]] && continue
                             _kip="${_ki[$_kidx]:-10.78.0.$((_kidx + 2))}"
                             _kip="${_kip//[[:space:]]/}"
-                            echo -e "  - ${_kip}: ${_kpub}"
+                            if l2_vxlan_validate_wg_pubkey "$_kpub"; then
+                                echo -e "  - ${_kip}: ${_kpub}"
+                            else
+                                echo -e "  - ${_kip}: ${_kpub} ${C_RED}(⚠ битый ключ: длина ${#_kpub}, ожидается 44!)${C_RESET}"
+                            fi
                             _kidx=$((_kidx + 1))
                         done
                     fi
@@ -21319,7 +21402,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.76"}
+        headers={"User-Agent": "BobarevShell/3.22.78"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

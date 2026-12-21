@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.79 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Добавляет перевыпуск существующего mTLS-сертификата узла в пункте добавления L2-узла и упрощает подписи пункта полного удаления ключей L2.
+# Bobarev Shell v3.22.80 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Исправляет автоподбор свободных WG IP и L2 IP (10.78.0.x / 10.77.0.x), исключая мусорные записи config, comments и FAILED ARP-соседей.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.79"
+SCRIPT_VERSION="3.22.80"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16806,9 +16806,8 @@ l2_vxlan_add_node_mtls() {
     done < <(
         {
             wg show wg-l2 allowed-ips 2>/dev/null || true
-            wg show all allowed-ips 2>/dev/null || true
-            [[ -r /etc/wireguard/wg-l2.conf ]] && cat /etc/wireguard/wg-l2.conf 2>/dev/null || true
-            [[ -r /etc/bobarev-l2/config ]] && cat /etc/bobarev-l2/config 2>/dev/null || true
+            l2_vxlan_cfg_get "WG_LOCAL_IP"
+            l2_vxlan_cfg_get "WG_PEER_IP"
         } | grep -oE '10\.78\.0\.[0-9]+' | awk -F. '{print $4}' | sort -nu
     )
 
@@ -16829,10 +16828,9 @@ l2_vxlan_add_node_mtls() {
         [[ "$_oct" =~ ^[0-9]+$ ]] && _used_l2_oct["$_oct"]=1
     done < <(
         {
-            ip neigh show 2>/dev/null || true
-            ip -4 addr show 2>/dev/null || true
-            bridge fdb show 2>/dev/null || true
-            [[ -r /etc/bobarev-l2/config ]] && cat /etc/bobarev-l2/config 2>/dev/null || true
+            ip -4 neigh show dev vxlan0 2>/dev/null | awk '!/FAILED|INCOMPLETE/' || true
+            ip -4 addr show dev vxlan0 2>/dev/null || true
+            l2_vxlan_cfg_get "L2_GW_CIDR"
         } | grep -oE '10\.77\.0\.[0-9]+' | awk -F. '{print $4}' | sort -nu
     )
 
@@ -18614,6 +18612,13 @@ for b in blocks:
     kept.append(b)
 p.write_text("".join("".join(b) for b in kept), encoding="utf-8")
 PY_REM_WGCONF
+    fi
+    if [[ "$field" == "WG_PEER_PUB" && -n "$removed_pub" ]]; then
+        ip link show dev wg-l2 >/dev/null 2>&1 && command -v wg >/dev/null 2>&1 && wg set wg-l2 peer "$removed_pub" remove 2>/dev/null || true
+        if [[ -n "$ip_field" && -n "${clean_ips[$pick]:-}" ]]; then
+            local _rem_last="${clean_ips[$pick]##*.}"
+            [[ "$_rem_last" =~ ^[0-9]+$ ]] && ip -4 neigh del "10.77.0.${_rem_last}" dev vxlan0 2>/dev/null || true
+        fi
     fi
     systemctl restart bobarev-l2-vps.service
     echo -e "${C_GREEN}Клиент удалён, bobarev-l2-vps.service перезапущен.${C_RESET}"
@@ -21409,7 +21414,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.79"}
+        headers={"User-Agent": "BobarevShell/3.22.80"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

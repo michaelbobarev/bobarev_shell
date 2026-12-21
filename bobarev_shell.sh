@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.75 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Синхронизирует WG_PEER_PUB и WG_PEER_IP при добавлении/удалении пиров и перенастройке L2 Master для сохранения AllowedIPs после ребута.
+# Bobarev Shell v3.22.76 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Исправляет выделение свободного 10.78.0.x и синхронизацию WG_PEER_IP/AWG_PEER_IP при повторном запуске мастера L2 Master.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.75"
+SCRIPT_VERSION="3.22.76"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -17364,9 +17364,57 @@ UNIT_L2_DNS
     echo -e "${C_GREEN}Фильтрующий DNS на 10.77.0.1:53 запущен (загружено правил: ${count})!${C_RESET}"
 }
 
+l2_vxlan_next_free_wg_ip() {
+    local pubs_raw="${1:-}" ips_raw="${2:-}"
+    python3 - "$pubs_raw" "$ips_raw" << 'PY_NEXT_WG_IP'
+import sys
+pubs = [x.strip() for x in sys.argv[1].split(",") if x.strip()]
+ips_in = [x.strip() for x in sys.argv[2].split(",")] if sys.argv[2].strip() else []
+used = set()
+for i in range(len(pubs)):
+    val = ips_in[i] if i < len(ips_in) and ips_in[i] else f"10.78.0.{i + 2}"
+    used.add(val)
+for ip in ips_in:
+    if ip:
+        used.add(ip)
+for o in range(2, 255):
+    cand = f"10.78.0.{o}"
+    if cand not in used:
+        print(cand)
+        break
+PY_NEXT_WG_IP
+}
+
+l2_vxlan_sync_peer_pair() {
+    local pubs_raw="${1:-}" ips_raw="${2:-}" new_pub="${3:-}" new_ip="${4:-}"
+    python3 - "$pubs_raw" "$ips_raw" "$new_pub" "$new_ip" << 'PY_SYNC_PAIR'
+import sys
+pubs_raw, ips_raw, new_pub, new_ip = sys.argv[1], sys.argv[2], sys.argv[3].strip(), sys.argv[4].strip()
+pubs = [x.strip() for x in pubs_raw.split(",") if x.strip()]
+ips_in = [x.strip() for x in ips_raw.split(",")] if ips_raw.strip() else []
+ips = []
+for i in range(len(pubs)):
+    val = ips_in[i] if i < len(ips_in) and ips_in[i] else f"10.78.0.{i + 2}"
+    ips.append(val)
+if new_pub:
+    if new_pub in pubs:
+        idx = pubs.index(new_pub)
+        if new_ip:
+            ips[idx] = new_ip
+    else:
+        pubs.append(new_pub)
+        used = set(ips)
+        if not new_ip:
+            new_ip = next((f"10.78.0.{o}" for o in range(2, 255) if f"10.78.0.{o}" not in used), "10.78.0.2")
+        ips.append(new_ip)
+print(",".join(pubs))
+print(",".join(ips))
+PY_SYNC_PAIR
+}
+
 l2_vxlan_setup_vps() {
     echo -e "${C_CYAN}=== НАСТРОЙКА L2 VXLAN MASTER (VPS) ===${C_RESET}"
-    local old_ts_peers="" old_wg_peers="" old_awg_peers="" old_wg_port="51822" old_awg_port="51823"
+    local old_ts_peers="" old_wg_peers="" old_wg_peer_ips="" old_awg_peers="" old_awg_peer_ips="" old_wg_port="51822" old_awg_port="51823"
     local old_ws_port="8443" old_ws_token=""
     local old_vni="42" old_mtu="" old_dns="1.1.1.1,8.8.8.8" old_bw_down="0" old_transport=""
     if [[ -r /etc/bobarev-l2/config ]]; then
@@ -17374,7 +17422,8 @@ l2_vxlan_setup_vps() {
         old_ts_peers=$(grep -E '^TS_PEER_IP=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         old_wg_peers=$(l2_vxlan_cfg_get "WG_PEER_PUB")
         old_wg_peer_ips=$(l2_vxlan_cfg_get "WG_PEER_IP")
-        old_awg_peers=$(grep -E '^AWG_PEER_PUB=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        old_awg_peers=$(l2_vxlan_cfg_get "AWG_PEER_PUB")
+        old_awg_peer_ips=$(l2_vxlan_cfg_get "AWG_PEER_IP")
         old_wg_port=$(grep -E '^WG_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         old_awg_port=$(grep -E '^AWG_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
         old_ws_port=$(grep -E '^WS_PORT=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
@@ -17397,9 +17446,9 @@ l2_vxlan_setup_vps() {
         "wireguard" "Ядерный WireGuard (макс. скорость на ARM, MTU 1370)" \
         "wg-wstunnel" "WireGuard + wstunnel (TCP 8443, если убили UDP)" || return 0
 
-    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_port="${old_wg_port:-51822}"
+    local ts_local="" peer_ip="" wg_pub="" wg_peer_pub="" wg_peer_ips="${old_wg_peer_ips:-}" wg_port="${old_wg_port:-51822}"
     local ws_port="${old_ws_port:-8443}" ws_token="${old_ws_token:-}"
-    local awg_pub="" awg_peer_pub="" awg_port="${old_awg_port:-51823}"
+    local awg_pub="" awg_peer_pub="" awg_peer_ips="${old_awg_peer_ips:-}" awg_port="${old_awg_port:-51823}"
     local awg_s1="" awg_s2="" awg_h1="" awg_h2="" awg_h3="" awg_h4=""
     local default_mtu="1220"
 
@@ -17435,16 +17484,26 @@ l2_vxlan_setup_vps() {
             local -a _warr=()
             IFS=',' read -ra _warr <<< "$old_wg_peers"
             local _wn=${#_warr[@]}
-            echo -e "Уже настроено WG-пиров: ${C_CYAN}${_wn}${C_RESET} (заняты 10.78.0.2..10.78.0.$((_wn + 1))). Следующий свободный: ${C_GREEN}10.78.0.$((_wn + 2))${C_RESET}"
+            local _next_wg_ip=""
+            _next_wg_ip=$(l2_vxlan_next_free_wg_ip "$old_wg_peers" "$old_wg_peer_ips")
+            echo -e "Уже настроено WG-пиров: ${C_CYAN}${_wn}${C_RESET}. Следующий свободный: ${C_GREEN}${_next_wg_ip}${C_RESET}"
             if prompt_yn "Добавить новый ключ WireGuard к существующим (не удаляя старых)?" "true"; then
-                local new_wg_pub=""
-                prompt_default "Новый публичный ключ WG (получит 10.78.0.$((_wn + 2))):" "" new_wg_pub
+                local new_wg_pub="" _wg_sync=""
+                prompt_default "Новый публичный ключ WG (получит ${_next_wg_ip}):" "" new_wg_pub
                 [[ "$MODULE_CANCELED" == true ]] && return 0
                 new_wg_pub="${new_wg_pub//[[:space:]]/}"
                 if [[ -n "$new_wg_pub" ]]; then
-                    wg_peer_pub="${old_wg_peers},${new_wg_pub}"
+                    _wg_sync=$(l2_vxlan_sync_peer_pair "$old_wg_peers" "$old_wg_peer_ips" "$new_wg_pub" "$_next_wg_ip")
+                    wg_peer_pub=$(printf '%s
+' "$_wg_sync" | sed -n '1p')
+                    wg_peer_ips=$(printf '%s
+' "$_wg_sync" | sed -n '2p')
                 else
-                    wg_peer_pub="$old_wg_peers"
+                    _wg_sync=$(l2_vxlan_sync_peer_pair "$old_wg_peers" "$old_wg_peer_ips" "" "")
+                    wg_peer_pub=$(printf '%s
+' "$_wg_sync" | sed -n '1p')
+                    wg_peer_ips=$(printf '%s
+' "$_wg_sync" | sed -n '2p')
                 fi
             fi
         fi
@@ -17471,16 +17530,26 @@ l2_vxlan_setup_vps() {
             local -a _warr=()
             IFS=',' read -ra _warr <<< "$old_wg_peers"
             local _wn=${#_warr[@]}
-            echo -e "Уже настроено WG-пиров: ${C_CYAN}${_wn}${C_RESET} (заняты 10.78.0.2..10.78.0.$((_wn + 1))). Следующий свободный: ${C_GREEN}10.78.0.$((_wn + 2))${C_RESET}"
+            local _next_wg_ip=""
+            _next_wg_ip=$(l2_vxlan_next_free_wg_ip "$old_wg_peers" "$old_wg_peer_ips")
+            echo -e "Уже настроено WG-пиров: ${C_CYAN}${_wn}${C_RESET}. Следующий свободный: ${C_GREEN}${_next_wg_ip}${C_RESET}"
             if prompt_yn "Добавить новый ключ WireGuard к существующим (не удаляя старых)?" "true"; then
-                local new_wg_pub=""
-                prompt_default "Новый публичный ключ WG (получит 10.78.0.$((_wn + 2))):" "" new_wg_pub
+                local new_wg_pub="" _wg_sync=""
+                prompt_default "Новый публичный ключ WG (получит ${_next_wg_ip}):" "" new_wg_pub
                 [[ "$MODULE_CANCELED" == true ]] && return 0
                 new_wg_pub="${new_wg_pub//[[:space:]]/}"
                 if [[ -n "$new_wg_pub" ]]; then
-                    wg_peer_pub="${old_wg_peers},${new_wg_pub}"
+                    _wg_sync=$(l2_vxlan_sync_peer_pair "$old_wg_peers" "$old_wg_peer_ips" "$new_wg_pub" "$_next_wg_ip")
+                    wg_peer_pub=$(printf '%s
+' "$_wg_sync" | sed -n '1p')
+                    wg_peer_ips=$(printf '%s
+' "$_wg_sync" | sed -n '2p')
                 else
-                    wg_peer_pub="$old_wg_peers"
+                    _wg_sync=$(l2_vxlan_sync_peer_pair "$old_wg_peers" "$old_wg_peer_ips" "" "")
+                    wg_peer_pub=$(printf '%s
+' "$_wg_sync" | sed -n '1p')
+                    wg_peer_ips=$(printf '%s
+' "$_wg_sync" | sed -n '2p')
                 fi
             fi
         fi
@@ -17523,16 +17592,26 @@ l2_vxlan_setup_vps() {
             local -a _aarr=()
             IFS=',' read -ra _aarr <<< "$old_awg_peers"
             local _an=${#_aarr[@]}
-            echo -e "Уже настроено AWG-пиров: ${C_CYAN}${_an}${C_RESET} (заняты 10.78.0.2..10.78.0.$((_an + 1))). Следующий свободный: ${C_GREEN}10.78.0.$((_an + 2))${C_RESET}"
+            local _next_awg_ip=""
+            _next_awg_ip=$(l2_vxlan_next_free_wg_ip "$old_awg_peers" "$old_awg_peer_ips")
+            echo -e "Уже настроено AWG-пиров: ${C_CYAN}${_an}${C_RESET}. Следующий свободный: ${C_GREEN}${_next_awg_ip}${C_RESET}"
             if prompt_yn "Добавить новый ключ AmneziaWG к существующим (не удаляя старых)?" "true"; then
-                local new_awg_pub=""
-                prompt_default "Новый публичный ключ AWG (получит 10.78.0.$((_an + 2))):" "" new_awg_pub
+                local new_awg_pub="" _awg_sync=""
+                prompt_default "Новый публичный ключ AWG (получит ${_next_awg_ip}):" "" new_awg_pub
                 [[ "$MODULE_CANCELED" == true ]] && return 0
                 new_awg_pub="${new_awg_pub//[[:space:]]/}"
                 if [[ -n "$new_awg_pub" ]]; then
-                    awg_peer_pub="${old_awg_peers},${new_awg_pub}"
+                    _awg_sync=$(l2_vxlan_sync_peer_pair "$old_awg_peers" "$old_awg_peer_ips" "$new_awg_pub" "$_next_awg_ip")
+                    awg_peer_pub=$(printf '%s
+' "$_awg_sync" | sed -n '1p')
+                    awg_peer_ips=$(printf '%s
+' "$_awg_sync" | sed -n '2p')
                 else
-                    awg_peer_pub="$old_awg_peers"
+                    _awg_sync=$(l2_vxlan_sync_peer_pair "$old_awg_peers" "$old_awg_peer_ips" "" "")
+                    awg_peer_pub=$(printf '%s
+' "$_awg_sync" | sed -n '1p')
+                    awg_peer_ips=$(printf '%s
+' "$_awg_sync" | sed -n '2p')
                 fi
             fi
         fi
@@ -17616,13 +17695,13 @@ L2_TRANSPORT="${t_choice}"
 TS_LOCAL_IP="${ts_local}"
 TS_PEER_IP="${peer_ip}"
 WG_LOCAL_IP="10.78.0.1"
-WG_PEER_IP="${old_wg_peer_ips:-10.78.0.2}"
+WG_PEER_IP="${wg_peer_ips:-10.78.0.2}"
 WG_PORT="${wg_port}"
 WG_PEER_PUB="${wg_peer_pub}"
 WS_PORT="${ws_port}"
 WS_TOKEN="${ws_token}"
 AWG_LOCAL_IP="10.78.0.1"
-AWG_PEER_IP="10.78.0.2"
+AWG_PEER_IP="${awg_peer_ips:-10.78.0.2}"
 AWG_PORT="${awg_port}"
 AWG_PEER_PUB="${awg_peer_pub}"
 AWG_JC="6"
@@ -21240,7 +21319,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.75"}
+        headers={"User-Agent": "BobarevShell/3.22.76"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

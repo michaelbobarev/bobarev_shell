@@ -1,10 +1,10 @@
 #!/bin/bash
-# Bobarev Shell v3.22.78 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Поддерживает 2-шаговую настройку L2-узлов: опциональное вложение одноразового WG-ключа клиента в l2i1:/l2i1e: без возврата на Master.
+# Bobarev Shell v3.22.79 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Добавляет перевыпуск существующего mTLS-сертификата узла в пункте добавления L2-узла и упрощает подписи пункта полного удаления ключей L2.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.78"
+SCRIPT_VERSION="3.22.79"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -16863,10 +16863,17 @@ l2_vxlan_add_node_mtls() {
     if [[ -s "$ca_cert" && -s "$ca_key" ]]; then
         mkdir -p /etc/bobarev-l2/mtls
         chmod 700 /etc/bobarev-l2/mtls
+        local _issue_cert=1
         if [[ -s "$ck" && -s "$cc" ]]; then
-            echo -e "${C_YELLOW}Сертификат для '${node_name}' уже существует (${cc}) — пропускаю перегенерацию.${C_RESET}"
-            cert_status="существует"
-        else
+            if prompt_yn "Сертификат для '${node_name}' уже существует. Перевыпустить mTLS-сертификат?" "false"; then
+                rm -f "$ck" "$cc"
+            else
+                echo -e "${C_YELLOW}Оставляю существующий сертификат: ${cc}.${C_RESET}"
+                cert_status="существует"
+                _issue_cert=0
+            fi
+        fi
+        if [[ "$_issue_cert" -eq 1 ]]; then
             local ext_cnf="/etc/bobarev-l2/mtls/client_ext_${node_name}.cnf"
             openssl genrsa -out "$ck" 2048 2>/dev/null
             chmod 600 "$ck"
@@ -18615,7 +18622,7 @@ PY_REM_WGCONF
 l2_vxlan_manage_keys() {
     local k_choice=""
     while true; do
-        if ! smart_menu "Ключи и токены L2 (WG / AWG / wstunnel)" "Просмотр, перегенерация и сброс ключей:" 18 "${WT_WIDTH:-85}" 7 k_choice             1 "Показать текущие ключи, WS_TOKEN и активность пиров"             2 "Перегенерировать ключ WireGuard (wg.key)"             3 "Перегенерировать ключ AmneziaWG (awg.key)"             4 "Перегенерировать секретный WS_TOKEN (wstunnel)"             5 "TLS / mTLS / wts (wstunnel)"             6 "Удалить все ключи и конфиг L2 (сброс до чистого листа)"             0 "Назад"; then
+        if ! smart_menu "Ключи и токены L2 (WG / AWG / wstunnel)" "Просмотр, перегенерация и сброс ключей:" 18 "${WT_WIDTH:-85}" 7 k_choice             1 "Показать текущие ключи, WS_TOKEN и активность пиров"             2 "Перегенерировать ключ WireGuard (wg.key)"             3 "Перегенерировать ключ AmneziaWG (awg.key)"             4 "Перегенерировать секретный WS_TOKEN (wstunnel)"             5 "TLS / mTLS / wts (wstunnel)"             6 "Удалить все ключи и конфиг L2"             0 "Назад"; then
             return 0
         fi
         case "$k_choice" in
@@ -18744,7 +18751,7 @@ l2_vxlan_manage_keys() {
                     l2_vxlan_prepare_clean_slate 0
                     systemctl disable bobarev-l2-watchdog.timer bobarev-l2-ru-watchdog.timer bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-dns.service bobarev-l2-vps.service bobarev-wstunnel.service 2>/dev/null || true
                     rm -rf /etc/bobarev-l2
-                    echo -e "${C_GREEN}Все ключи, токены и конфиги L2 удалены. Можно настраивать с чистого листа.${C_RESET}"
+                    echo -e "${C_GREEN}Все ключи, токены и конфиги L2 удалены.${C_RESET}"
                 fi
                 pause_enter
                 ;;
@@ -21402,7 +21409,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.78"}
+        headers={"User-Agent": "BobarevShell/3.22.79"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

@@ -1,10 +1,11 @@
 #!/bin/bash
-# Bobarev Shell v3.22.83 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Исправляет импорт os в PY_XRAY_CF_EOF, перенос строки в PY_XR_OFF и порядок аргументов generate_random_selfsteal_html в setup_universal_cdn_xhttp_wizard.
+# Bobarev Shell v3.22.84 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Переводит VLESS-outbound в render_xray_cascade_s1_config и render_xray_ygg_entry_config на плоскую схему Xray-core v26.x+ (без vnext).
+# Снижает буферизацию XHTTP в Universal CDN для стабильности на iOS и добавляет проверку версии Xray-core (< v26.x) в ensure_xray_installed.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.83"
+SCRIPT_VERSION="3.22.84"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -6417,8 +6418,8 @@ extra_obj = {
     "downloadHTTPMethod": "GET",
     "noSSEHeader": True,
     "noGRPCHeader": True,
-    "scMaxBufferedPosts": 100,
-    "scMaxEachPostBytes": 3000000,
+    "scMaxBufferedPosts": 30,
+    "scMaxEachPostBytes": 1000000,
     "scMinPostsIntervalMs": "5-10",
     "serverMaxHeaderBytes": 32768,
     "headers": {
@@ -6449,8 +6450,8 @@ cfg = {
                     "path": x_path,
                     "noSSEHeader": True,
                     "noGRPCHeader": True,
-                    "scMaxBufferedPosts": 100,
-                    "scMaxEachPostBytes": 3000000,
+                    "scMaxBufferedPosts": 30,
+                    "scMaxEachPostBytes": 1000000,
                     "scMaxConcurrentPosts": 10,
                     "scMinPostsIntervalMs": 5,
                     "serverMaxHeaderBytes": 32768,
@@ -6545,8 +6546,8 @@ extra = {
     "downloadHTTPMethod": "GET",
     "noSSEHeader": True,
     "noGRPCHeader": True,
-    "scMaxBufferedPosts": 100,
-    "scMaxEachPostBytes": 3000000,
+    "scMaxBufferedPosts": 30,
+    "scMaxEachPostBytes": 1000000,
     "scMinPostsIntervalMs": "5-10",
     "serverMaxHeaderBytes": 32768,
     "headers": {
@@ -8584,7 +8585,25 @@ manage_cascade_hysteria_menu() {
 # ==============================================================================
 ensure_xray_installed() {
     if [ -x "/usr/local/bin/xray" ]; then
-        return 0
+        local x_cur_ver="" x_cur_major=""
+        x_cur_ver=$(/usr/local/bin/xray version 2>/dev/null | sed -n '1p' || true)
+        x_cur_major=$(printf '%s
+' "$x_cur_ver" | sed -nE 's/.*[[:space:]]v?([0-9]+)\.[0-9]+.*//p' | head -n 1 || true)
+        if [ -n "$x_cur_major" ] && [ "$x_cur_major" -ge 26 ] 2>/dev/null; then
+            return 0
+        fi
+        echo -e "${C_YELLOW} Обнаружен устаревший или неопознанный Xray-core: ${x_cur_ver:-не определена версия} (рекомендуется v26.x+ для плоской схемы VLESS-outbound и XDNS).${C_RESET}"
+        if [ "${BOBAREV_XRAY_AUTO_UPGRADE:-0}" = "1" ]; then
+            echo -e "${C_BLUE} Выполняется автоматическое обновление Xray-core до актуального релиза...${C_RESET}"
+        elif [ -t 0 ] && command -v whiptail >/dev/null 2>&1; then
+            if ! prompt_yn "Обнаружен Xray-core ниже v26.x (${x_cur_ver:-неизвестная версия}).
+Обновить /usr/local/bin/xray до последней версии сейчас?" "true"; then
+                return 0
+            fi
+        else
+            echo -e "${C_YELLOW} Неинтерактивный режим: пропускаем автообновление (задайте BOBAREV_XRAY_AUTO_UPGRADE=1 для обновления).${C_RESET}"
+            return 0
+        fi
     fi
     echo -e "${C_BLUE} Скачивание и установка Xray-core с официального репозитория XTLS...${C_RESET}"
     export DEBIAN_FRONTEND=noninteractive
@@ -8615,8 +8634,9 @@ ensure_xray_installed() {
 
     unzip -qo "${tmp_xray}/xray.zip" -d "$tmp_xray"
     if [ -f "${tmp_xray}/xray" ]; then
-        cp -f "${tmp_xray}/xray" /usr/local/bin/xray
-        chmod +x /usr/local/bin/xray
+        cp -f "${tmp_xray}/xray" /usr/local/bin/xray.new
+        chmod +x /usr/local/bin/xray.new
+        mv -f /usr/local/bin/xray.new /usr/local/bin/xray
     else
         rm -rf "$tmp_xray"
         echo -e "${C_RED} Бинарник xray не найден в распакованном архиве!${C_RESET}"
@@ -9008,18 +9028,10 @@ render_xray_cascade_s1_config() {
       \"tag\": \"proxy-v6\",
       \"protocol\": \"vless\",
       \"settings\": {
-        \"vnext\": [
-          {
-            \"address\": \"${s2_ipv6}\",
-            \"port\": ${s2_port},
-            \"users\": [
-              {
-                \"id\": \"${s2_uuid}\",
-                \"encryption\": \"none\"
-              }
-            ]
-          }
-        ]
+        \"address\": \"${s2_ipv6}\",
+        \"port\": ${s2_port},
+        \"id\": \"${s2_uuid}\",
+        \"encryption\": \"none\"
       },
       \"streamSettings\": {
         \"network\": \"xhttp\",
@@ -9140,18 +9152,10 @@ $(render_xhttp_extra_json "          ")
       "tag": "proxy",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "${active_s2_ip}",
-            "port": ${s2_port},
-            "users": [
-              {
-                "id": "${s2_uuid}",
-                "encryption": "none"
-              }
-            ]
-          }
-        ]
+        "address": "${active_s2_ip}",
+        "port": ${s2_port},
+        "id": "${s2_uuid}",
+        "encryption": "none"
       },
       "streamSettings": {
         "network": "xhttp",
@@ -21445,7 +21449,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.83"}
+        headers={"User-Agent": "BobarevShell/3.22.84"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%
@@ -21730,18 +21734,10 @@ $(render_xhttp_extra_json "          ")
       "tag": "to-exit-yggdrasil",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "${exit_ygg_ipv6}",
-            "port": ${ygg_xray_port},
-            "users": [
-              {
-                "id": "${s2_ygg_uuid}",
-                "encryption": "${enc_key}"
-              }
-            ]
-          }
-        ]
+        "address": "${exit_ygg_ipv6}",
+        "port": ${ygg_xray_port},
+        "id": "${s2_ygg_uuid}",
+        "encryption": "${enc_key}"
       },
       "streamSettings": {
         "network": "xhttp",

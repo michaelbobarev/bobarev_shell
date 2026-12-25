@@ -1,11 +1,11 @@
 #!/bin/bash
-# Bobarev Shell v3.22.84 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Переводит VLESS-outbound в render_xray_cascade_s1_config и render_xray_ygg_entry_config на плоскую схему Xray-core v26.x+ (без vnext).
-# Снижает буферизацию XHTTP в Universal CDN для стабильности на iOS и добавляет проверку версии Xray-core (< v26.x) в ensure_xray_installed.
+# Bobarev Shell v3.22.85 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Добавляет 3-уровневую изоляцию РФ-трафика для L2 VXLAN: split-routing и split-DNS через direct-ru (без sendThrough) на RU Entry, а также Xray blackhole и nftables Kill Switch (ct state new в output, полный drop в forward) на зарубежном L2 Master.
+# Включает ensure_xray_geodata, ежедневное обновление RU CIDR с атомарной заменой nft-таблицы и чистый откат в l2_vxlan_switch_to_l3.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.84"
+SCRIPT_VERSION="3.22.85"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -15908,6 +15908,354 @@ L2_RU_WD
     chmod 755 /usr/local/sbin/bobarev-l2-ru-watchdog
 }
 
+ensure_xray_geodata() {
+    local geo_dir="/usr/local/share/xray"
+    if [[ -s "/usr/share/xray/geoip.dat" && -s "/usr/share/xray/geosite.dat" ]]; then
+        geo_dir="/usr/share/xray"
+    fi
+    mkdir -p "$geo_dir"
+    local base_url="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download"
+    local f="" ok=1
+    for f in geoip.dat geosite.dat; do
+        if [[ ! -s "${geo_dir}/${f}" ]]; then
+            echo -e "${C_BLUE} Загрузка ${f} в ${geo_dir}...${C_RESET}"
+            local tmp_f="${geo_dir}/.${f}.tmp.$$"
+            if curl -fsSL --max-time 60 -A "BobarevShell/${SCRIPT_VERSION}" "${base_url}/${f}" -o "$tmp_f" && [[ $(wc -c < "$tmp_f" 2>/dev/null || echo 0) -gt 10240 ]]; then
+                mv -f "$tmp_f" "${geo_dir}/${f}"
+                chmod 644 "${geo_dir}/${f}"
+            else
+                rm -f "$tmp_f"
+                echo -e "${C_YELLOW} Не удалось загрузить валидный ${f}; конфиг Xray не изменён.${C_RESET}"
+                ok=0
+            fi
+        fi
+    done
+    [[ "$ok" -eq 1 ]]
+}
+
+l2_xray_apply_ru_policy() {
+    local mode="${1:-remove}"
+    local cfg="${2:-/etc/xray/config.json}"
+    local wan_if="${3:-}"
+    [[ -f "$cfg" ]] || return 1
+    if [[ -z "$wan_if" ]]; then
+        wan_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)
+    fi
+    local bak="${cfg}.rubak"
+    cp -a "$cfg" "$bak" 2>/dev/null || true
+
+    if ! python3 - "$cfg" "$mode" "$wan_if" <<'PY_RU_POLICY'
+import json, sys
+
+cfg_path, mode, wan_if = sys.argv[1], sys.argv[2], sys.argv[3]
+RU_DOMAINS = ["geosite:category-ru", r"regexp:\.(ru|su|xn--p1ai)$"]
+RU_IPS = ["geoip:ru", "geoip:private"]
+RU_DNS_SERVERS = ["77.88.8.8", "77.88.8.1"]
+RU_TAGS = {"direct-ru", "block-ru"}
+
+with open(cfg_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+def is_our_rule(r):
+    if not isinstance(r, dict):
+        return False
+    tag = r.get("outboundTag")
+    if tag in RU_TAGS:
+        return True
+    if r.get("inboundTag") == ["dns-out"] and r.get("ip") == RU_DNS_SERVERS:
+        return True
+    return False
+
+# Strip previously injected RU isolation artifacts idempotently
+data["outbounds"] = [ob for ob in data.get("outbounds", []) if ob.get("tag") not in RU_TAGS]
+routing = data.setdefault("routing", {})
+rules = [r for r in routing.get("rules", []) if not is_our_rule(r)]
+
+if mode == "ru-entry":
+    routing["domainStrategy"] = "IPIfNonMatch"
+    for ib in data.get("inbounds", []):
+        if ib.get("protocol") in ("vless", "vmess", "trojan", "shadowsocks"):
+            ib["sniffing"] = {
+                "enabled": True,
+                "destOverride": ["http", "tls", "quic"],
+                "routeOnly": True,
+            }
+    so = {"domainStrategy": "UseIPv4"}
+    if wan_if:
+        so["interface"] = wan_if
+    # CRITICAL: direct-ru intentionally has NO sendThrough so it skips table 177 / L2 VXLAN
+    direct_ru_ob = {
+        "tag": "direct-ru",
+        "protocol": "freedom",
+        "settings": {},
+        "streamSettings": {"sockopt": so},
+    }
+    data["outbounds"].append(direct_ru_ob)
+
+    # Split DNS: RU domains -> 77.88.8.8 via direct-ru, everything else -> DoH via direct (sendThrough)
+    data["dns"] = {
+        "tag": "dns-out",
+        "servers": [
+            {
+                "address": "77.88.8.8",
+                "domains": RU_DOMAINS,
+                "skipFallback": True,
+            },
+            "https://1.1.1.1/dns-query",
+            "https://8.8.8.8/dns-query",
+        ],
+        "queryStrategy": "UseIPv4",
+    }
+
+    new_rules = [
+        {"type": "field", "inboundTag": ["dns-out"], "ip": RU_DNS_SERVERS, "outboundTag": "direct-ru"},
+        {"type": "field", "domain": RU_DOMAINS, "outboundTag": "direct-ru"},
+        {"type": "field", "ip": RU_IPS, "outboundTag": "direct-ru"},
+    ]
+    # Keep dns-out -> direct fallback rule right after dns-ru rule
+    has_dns_fb = any(
+        isinstance(r.get("inboundTag"), list) and "dns-out" in r["inboundTag"] and r.get("outboundTag") == "direct"
+        for r in rules
+    )
+    if not has_dns_fb:
+        new_rules.insert(1, {"type": "field", "inboundTag": ["dns-out"], "outboundTag": "direct"})
+    rules = new_rules + rules
+
+elif mode == "exit-block":
+    routing["domainStrategy"] = "IPIfNonMatch"
+    for ib in data.get("inbounds", []):
+        if ib.get("protocol") in ("vless", "vmess", "trojan", "shadowsocks"):
+            ib["sniffing"] = {
+                "enabled": True,
+                "destOverride": ["http", "tls", "quic"],
+                "routeOnly": True,
+            }
+    data["outbounds"].append({
+        "tag": "block-ru",
+        "protocol": "blackhole",
+        "settings": {"response": {"type": "none"}},
+    })
+    new_rules = [
+        {"type": "field", "domain": RU_DOMAINS, "outboundTag": "block-ru"},
+        {"type": "field", "ip": ["geoip:ru"], "outboundTag": "block-ru"},
+    ]
+    rules = new_rules + rules
+
+elif mode == "remove":
+    if isinstance(data.get("dns"), dict) and data["dns"].get("tag") == "dns-out":
+        # Remove RU split server entry cleanly if present
+        srvs = data["dns"].get("servers", [])
+        if isinstance(srvs, list):
+            data["dns"]["servers"] = [
+                s for s in srvs
+                if not (isinstance(s, dict) and s.get("address") == "77.88.8.8" and s.get("domains") == RU_DOMAINS)
+            ]
+
+routing["rules"] = rules
+with open(cfg_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+PY_RU_POLICY
+    then
+        [[ -f "$bak" ]] && mv -f "$bak" "$cfg"
+        echo -e "${C_RED} Ошибка обновления политики RU-изоляции в ${cfg}; выполнен откат.${C_RESET}"
+        return 1
+    fi
+
+    if command -v xray >/dev/null 2>&1; then
+        if ! xray run -test -c "$cfg" >/dev/null 2>&1; then
+            [[ -f "$bak" ]] && mv -f "$bak" "$cfg"
+            echo -e "${C_RED} Xray отклонил обновлённый конфиг ${cfg}; выполнен откат.${C_RESET}"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+l2_ru_killswitch_apply() {
+    if ! command -v nft >/dev/null 2>&1; then
+        echo -e "${C_BLUE} Установка nftables для RU Kill Switch...${C_RESET}"
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nftables >/dev/null 2>&1 || true
+        if ! command -v nft >/dev/null 2>&1; then
+            echo -e "${C_YELLOW} nftables недоступен — RU Kill Switch пропущен.${C_RESET}"
+            return 1
+        fi
+    fi
+    mkdir -p /etc/bobarev-l2
+
+    cat > /usr/local/sbin/bobarev-ru-ks-update <<'EOF_RU_KS_UPD'
+#!/bin/bash
+set -euo pipefail
+
+UA="BobarevShell/3.22.85"
+OUT_NFT="/etc/bobarev-l2/ru-killswitch.nft"
+TMP_DIR=$(mktemp -d /run/bobarev-ru-ks.XXXXXX)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+V4_RAW="${TMP_DIR}/ru-v4.zone"
+V6_RAW="${TMP_DIR}/ru-v6.zone"
+TMP_NFT="${TMP_DIR}/ru-killswitch.nft"
+
+if ! curl -fsSL --max-time 30 -A "$UA" "https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone" -o "$V4_RAW"; then
+    echo "[bobarev-ru-ks] ERROR: failed to download RU IPv4 CIDR list" >&2
+    exit 1
+fi
+curl -fsSL --max-time 30 -A "$UA" "https://www.ipdeny.com/ipv6/ipaddresses/aggregated/ru-aggregated.zone" -o "$V6_RAW" 2>/dev/null || true
+
+python3 - "$V4_RAW" "$V6_RAW" "$TMP_NFT" <<'PY_BUILD_NFT'
+import ipaddress, pathlib, re, sys
+
+v4_path, v6_path, out_path = map(pathlib.Path, sys.argv[1:4])
+
+v4_nets = []
+for ln in v4_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    ln = ln.strip()
+    if not ln or ln.startswith("#"):
+        continue
+    try:
+        n = ipaddress.IPv4Network(ln, strict=False)
+        v4_nets.append(str(n))
+    except ValueError:
+        pass
+
+if len(v4_nets) < 1000:
+    print(f"[bobarev-ru-ks] ERROR: too few valid RU IPv4 CIDRs ({len(v4_nets)}); refusing to swap live table", file=sys.stderr)
+    sys.exit(1)
+
+v6_nets = []
+if v6_path.exists():
+    for ln in v6_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        try:
+            n = ipaddress.IPv6Network(ln, strict=False)
+            v6_nets.append(str(n))
+        except ValueError:
+            pass
+
+# Collect explicit L2 peer IPs from /etc/bobarev-l2/config and /etc/bobarev-l2/peers*
+peer_v4, peer_v6 = set(), set()
+l2_dir = pathlib.Path("/etc/bobarev-l2")
+if l2_dir.is_dir():
+    for p in list(l2_dir.glob("config")) + list(l2_dir.glob("peers*")):
+        if not p.is_file():
+            continue
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+        for m in re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', txt):
+            try:
+                ip = ipaddress.IPv4Address(m)
+                if not ip.is_private and not ip.is_loopback and not ip.is_unspecified:
+                    peer_v4.add(str(ip))
+            except ValueError:
+                pass
+        for m in re.findall(r'\b[0-9a-fA-F:]{6,39}\b', txt):
+            try:
+                ip = ipaddress.IPv6Address(m)
+                if not ip.is_private and not ip.is_loopback and not ip.is_unspecified:
+                    peer_v6.add(str(ip))
+            except ValueError:
+                pass
+
+peer_v4_rule = f"        ip daddr {{ {', '.join(sorted(peer_v4))} }} accept\n" if peer_v4 else ""
+peer_v6_rule = f"        ip6 daddr {{ {', '.join(sorted(peer_v6))} }} accept\n" if peer_v6 else ""
+
+v4_elems = ", ".join(v4_nets)
+v6_block = ""
+v6_out_drop = ""
+v6_fwd_drop = ""
+if v6_nets:
+    v6_block = f"""    set ru_ipv6 {{
+        type ipv6_addr
+        flags interval
+        auto-merge
+        elements = {{ {", ".join(v6_nets)} }}
+    }}\n"""
+    v6_out_drop = "        ct state new ip6 daddr @ru_ipv6 drop\n"
+    v6_fwd_drop = "        ip6 daddr @ru_ipv6 drop\n"
+
+nft_cfg = f"""add table inet bobarev_ru_ks
+delete table inet bobarev_ru_ks
+table inet bobarev_ru_ks {{
+    set ru_ipv4 {{
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = {{ {v4_elems} }}
+    }}
+{v6_block}
+    chain output {{
+        type filter hook output priority 0; policy accept;
+        ct state established,related accept
+        oifname "lo" accept
+        ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 10.77.0.0/24, 10.78.0.0/24 }} accept
+        ip6 daddr {{ ::1/128, fc00::/7, fe80::/10 }} accept
+{peer_v4_rule}{peer_v6_rule}        ct state new ip daddr @ru_ipv4 drop
+{v6_out_drop}    }}
+
+    chain forward {{
+        type filter hook forward priority 0; policy accept;
+        ct state established,related accept
+        ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 10.77.0.0/24, 10.78.0.0/24 }} accept
+        ip6 daddr {{ ::1/128, fc00::/7, fe80::/10 }} accept
+{peer_v4_rule}{peer_v6_rule}        ip daddr @ru_ipv4 drop
+{v6_fwd_drop}    }}
+}}
+"""
+out_path.write_text(nft_cfg, encoding="utf-8")
+print(f"[bobarev-ru-ks] built nft ruleset: {len(v4_nets)} IPv4 CIDRs, {len(v6_nets)} IPv6 CIDRs, {len(peer_v4)} peer IPv4")
+PY_BUILD_NFT
+
+nft -c -f "$TMP_NFT"
+install -m 644 "$TMP_NFT" "$OUT_NFT"
+nft -f "$OUT_NFT"
+EOF_RU_KS_UPD
+    chmod 755 /usr/local/sbin/bobarev-ru-ks-update
+
+    cat > /etc/systemd/system/bobarev-ru-ks-update.service <<'UNIT_RU_KS'
+[Unit]
+Description=Update Bobarev RU Kill Switch nftables CIDR sets
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bobarev-ru-ks-update
+UNIT_RU_KS
+
+    cat > /etc/systemd/system/bobarev-ru-ks-update.timer <<'TIMER_RU_KS'
+[Unit]
+Description=Daily update of Bobarev RU Kill Switch nftables CIDR sets
+
+[Timer]
+OnBootSec=2m
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+TIMER_RU_KS
+
+    systemctl daemon-reload
+    if /usr/local/sbin/bobarev-ru-ks-update; then
+        systemctl enable --now bobarev-ru-ks-update.timer
+        echo -e "${C_GREEN} RU Kill Switch (nftables table inet bobarev_ru_ks + daily timer) активирован.${C_RESET}"
+        return 0
+    else
+        echo -e "${C_YELLOW} Не удалось применить RU Kill Switch сейчас — проверьте доступность ipdeny.com.${C_RESET}"
+        return 1
+    fi
+}
+
+l2_ru_killswitch_remove() {
+    systemctl disable --now bobarev-ru-ks-update.timer bobarev-ru-ks-update.service 2>/dev/null || true
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet bobarev_ru_ks 2>/dev/null || true
+    fi
+    rm -f /etc/bobarev-l2/ru-killswitch.nft
+}
+
 l2_vxlan_bind_xray() {
     local bind_ip="${1:-}"
     local cfg="/etc/xray/config.json"
@@ -15920,7 +16268,7 @@ with open(cfg_path, "r", encoding="utf-8") as f:
     data = json.load(f)
 if bind_ip:
     for ob in data.get("outbounds", []):
-        if ob.get("protocol") == "freedom":
+        if ob.get("protocol") == "freedom" and ob.get("tag") != "direct-ru":
             ob["sendThrough"] = bind_ip
             if isinstance(ob.get("settings"), dict) and "domainStrategy" in ob["settings"]:
                 del ob["settings"]["domainStrategy"]
@@ -15960,6 +16308,19 @@ with open(cfg_path, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2, ensure_ascii=False)
     f.write("\n")
 PY_XRAY_L2
+    if [[ -n "$bind_ip" ]]; then
+        local ru_iso="0"
+        [[ -r /etc/bobarev-l2/config ]] && ru_iso=$(grep -E '^L2_RU_ISOLATION=' /etc/bobarev-l2/config | cut -d'"' -f2 || true)
+        if [[ "$ru_iso" == "1" ]]; then
+            if ensure_xray_geodata; then
+                l2_xray_apply_ru_policy "ru-entry" "$cfg" || true
+            else
+                echo -e "${C_YELLOW} Geodata отсутствует — RU split-routing/split-DNS пропущены (L2-привязка сохранена).${C_RESET}"
+            fi
+        fi
+    else
+        l2_xray_apply_ru_policy "remove" "$cfg" >/dev/null 2>&1 || true
+    fi
     if systemctl is-active --quiet bobarev-xray.service 2>/dev/null || systemctl is-enabled --quiet bobarev-xray.service 2>/dev/null; then
         systemctl restart bobarev-xray.service 2>/dev/null || true
     fi
@@ -17252,6 +17613,11 @@ L2_GW_IP="${gw_ip}"
 L2_BW_DOWN="0"
 L2_BW_UP="0"
 CONF_L2_RU
+    local ru_iso="0"
+    if prompt_yn "Включить 3-уровневую изоляцию РФ-трафика (direct-ru + split-DNS) до входа в L2 VXLAN?" "true"; then
+        ru_iso="1"
+    fi
+    l2_vxlan_cfg_set "L2_RU_ISOLATION" "$ru_iso"
     if [[ "$t_choice" == "wg-wstunnel" ]]; then
         l2_vxlan_restore_ws_opts "ru-relay"
         [[ -n "$ws_tls_cert" ]] && l2_vxlan_cfg_set "WS_TLS_CERT" "$ws_tls_cert"
@@ -17859,6 +18225,22 @@ UNIT_L2_VPS
     systemctl enable bobarev-l2-vps.service
     systemctl restart bobarev-l2-vps.service
 
+    local ru_ks="0"
+    if prompt_yn "Включить жёсткий RU Kill Switch на Master (рекомендуется для зарубежных узлов: nftables output/forward drop + Xray blackhole)?" "false"; then
+        ru_ks="1"
+        l2_vxlan_cfg_set "L2_RU_KS" "1"
+        l2_ru_killswitch_apply || true
+        if [[ -f /etc/xray/config.json ]]; then
+            if ensure_xray_geodata; then
+                l2_xray_apply_ru_policy "exit-block" "/etc/xray/config.json" || true
+            else
+                echo -e "${C_YELLOW} Geodata отсутствует — Xray blackhole-правила пропущены.${C_RESET}"
+            fi
+        fi
+    else
+        l2_vxlan_cfg_set "L2_RU_KS" "0"
+    fi
+
     echo -e "${C_GREEN}L2 VXLAN Master на VPS запущен и перезагружен с новыми параметрами!${C_RESET}"
     if [[ "$t_choice" == "wg-wstunnel" || "$t_choice" == "wireguard" || "$t_choice" == "amneziawg" ]]; then
         echo -e "${C_CYAN}=== ДАННЫЕ ЭТОГО VPS ДЛЯ КЛИЕНТА (NanoPi / VPS РФ) ===${C_RESET}"
@@ -18277,6 +18659,8 @@ l2_vxlan_switch_to_l3() {
         return 0
     fi
     systemctl disable --now bobarev-l2-watchdog.timer bobarev-l2-ru-watchdog.timer bobarev-l2-bridge.service bobarev-l2-ru.service bobarev-l2-dns.service bobarev-l2-vps.service bobarev-wstunnel.service 2>/dev/null || true
+    l2_ru_killswitch_remove
+    [[ -f /etc/xray/config.json ]] && l2_xray_apply_ru_policy "remove" "/etc/xray/config.json" 2>/dev/null || true
     [[ -f /etc/xray/config.json ]] && l2_vxlan_bind_xray "" 2>/dev/null || true
     rm -f /run/bobarev-l2-failover.active /run/bobarev-l2-watchdog.fails
     if [[ -r /etc/bobarev-l2/config ]]; then
@@ -21449,7 +21833,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.84"}
+        headers={"User-Agent": "BobarevShell/3.22.85"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

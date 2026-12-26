@@ -1,11 +1,11 @@
 #!/bin/bash
-# Bobarev Shell v3.22.89 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Bobarev Shell v3.22.90 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
 # Добавляет автосоздание симлинков geoip.dat/geosite.dat в /usr/local/bin/ и передачу XRAY_LOCATION_ASSET при xray run -test.
 # Реализует универсальный поиск и перезапуск активного systemd-юнита Xray (bobarev-xray.service, xray.service или по PID).
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.89"
+SCRIPT_VERSION="3.22.90"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -12259,8 +12259,11 @@ ts_clear_exit_node_state() {
  local clear_ts="${1:-1}"
  systemctl disable --now bobarev-tailscale-exit-restore.service 2>/dev/null || true
  rm -f /etc/bobarev-tailscale/exit-node
- if [[ "$clear_ts" == "1" ]] && command -v tailscale >/dev/null 2>&1; then
-  tailscale set --exit-node= 2>/dev/null || true
+ if [[ "$clear_ts" == "1" ]]; then
+  systemctl disable --now bobarev-cascade-ru.service 2>/dev/null || true
+  if command -v tailscale >/dev/null 2>&1; then
+   tailscale set --exit-node= 2>/dev/null || true
+  fi
  fi
 }
 
@@ -16123,7 +16126,7 @@ l2_ru_killswitch_apply() {
 #!/bin/bash
 set -euo pipefail
 
-UA="BobarevShell/3.22.89"
+UA="BobarevShell/3.22.90"
 OUT_NFT="/etc/bobarev-l2/ru-killswitch.nft"
 TMP_DIR=$(mktemp -d /run/bobarev-ru-ks.XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -16440,7 +16443,7 @@ PY_SUBNET
 set -euo pipefail
 
 MODE="${1:-update}"
-UA="BobarevShell/3.22.89"
+UA="BobarevShell/3.22.90"
 BR_IF="__BR_IF__"
 LAN_IF="__LAN_IF__"
 WAN_IF="__WAN_IF__"
@@ -22300,7 +22303,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.89"}
+        headers={"User-Agent": "BobarevShell/3.22.90"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

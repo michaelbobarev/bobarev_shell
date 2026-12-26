@@ -1,11 +1,11 @@
 #!/bin/bash
-# Bobarev Shell v3.22.88 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Bobarev Shell v3.22.89 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
 # Добавляет автосоздание симлинков geoip.dat/geosite.dat в /usr/local/bin/ и передачу XRAY_LOCATION_ASSET при xray run -test.
 # Реализует универсальный поиск и перезапуск активного systemd-юнита Xray (bobarev-xray.service, xray.service или по PID).
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.88"
+SCRIPT_VERSION="3.22.89"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -1852,8 +1852,8 @@ ExecStart=/usr/local/bin/bobarev-cascade-ru.sh
 [Install]
 WantedBy=multi-user.target
 RU_SVC_EOF
-    if systemctl is-enabled --quiet bobarev-tailscale-exit-restore.service 2>/dev/null || [ -f /etc/systemd/system/bobarev-tailscale-exit-restore.service ]; then
-        silent_run systemctl disable --now bobarev-tailscale-exit-restore.service 2>/dev/null || true
+    if systemctl is-enabled --quiet bobarev-tailscale-exit-restore.service 2>/dev/null || [ -f /etc/systemd/system/bobarev-tailscale-exit-restore.service ] || [ -f /etc/bobarev-tailscale/exit-node ]; then
+        ts_clear_exit_node_state 0
     fi
     silent_run systemctl daemon-reload
     silent_run systemctl enable --now bobarev-cascade-ru.service
@@ -2880,7 +2880,7 @@ fi
 # режим Mullvad,
 #    возвращаем прямой выход через WAN, чтобы сервер не терял связность.
 if command -v tailscale >/dev/null 2>&1 && ip -4 route show table 52 default 2>/dev/null | grep -qE '^default[[:space:]]+dev[[:space:]]+tailscale0([[:space:]]|$)'; then
-    if [ ! -f /var/lib/bobarev-shell-mullvad/config ] && [ ! -f /etc/bobarev-tailscale/exit-node ]; then
+    if [ ! -f /var/lib/bobarev-shell-mullvad/config ] && ! systemctl is-enabled --quiet bobarev-tailscale-exit-restore.service 2>/dev/null; then
         if ! ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 && ! ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1 && ! ping -c 1 -W 3 9.9.9.9 >/dev/null 2>&1; then
             tailscale set --exit-node= 2>/dev/null || true
         fi
@@ -12255,6 +12255,15 @@ DHCP_OWNER=%q
  systemctl restart bobarev-router-v2.service || return 1
 }
 
+ts_clear_exit_node_state() {
+ local clear_ts="${1:-1}"
+ systemctl disable --now bobarev-tailscale-exit-restore.service 2>/dev/null || true
+ rm -f /etc/bobarev-tailscale/exit-node
+ if [[ "$clear_ts" == "1" ]] && command -v tailscale >/dev/null 2>&1; then
+  tailscale set --exit-node= 2>/dev/null || true
+ fi
+}
+
 ts43_install_exit_restore() {
  local node=$1
  [[ "$node" =~ ^[A-Za-z0-9][A-Za-z0-9.:-]*$ ]] || { echo 'Нужен явный IP/hostname, не пустая строка.'; return 1; }
@@ -12265,12 +12274,15 @@ ts43_install_exit_restore() {
  cat > /usr/local/sbin/bobarev-tailscale-exit-restore <<'TS42_RESTORE'
 #!/bin/bash
 set -euo pipefail
+if [ -f /etc/bobarev-l2/config ]; then
+ exit 0
+fi
 if [ -r /etc/default/bobarev-cascade ]; then
-    # shellcheck disable=SC1091
-    source /etc/default/bobarev-cascade || true
-    if [ "${CASCADE_ROLE:-}" = "ru_entry" ] && [ -n "${EXIT_TS_IP:-}" ]; then
-        exit 0
-    fi
+ # shellcheck disable=SC1091
+ source /etc/default/bobarev-cascade || true
+ if [ "${CASCADE_ROLE:-}" = "ru_entry" ]; then
+  exit 0
+ fi
 fi
 [[ -r /etc/bobarev-tailscale/exit-node ]] || exit 0
 read -r node < /etc/bobarev-tailscale/exit-node
@@ -12280,23 +12292,31 @@ for i in {1..60}; do
  [[ "$state" == Running ]] && break
  sleep 2
 done
-[[ "${state:-}" == Running ]] || { echo 'Control plane не готов; exit node не сбрасываем.'; exit 1; }
-current=$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);print(next((ip for p in (d.get("Peer") or {}).values() if p.get("ExitNode") for ip in p.get("TailscaleIPs",[]) if ":" not in ip),""))') || current=''
+[[ "${state:-}" == Running ]] || { echo 'Control plane не готов; exit node не сбрасываем.' >&2; exit 1; }
+current=$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);print(next((ip for p in (d.get("Peer") or {}).values() if p.get("ExitNode") for ip in p.get("TailscaleIPs",[]) if ":" not in ip),""))' 2>/dev/null) || current=''
+ts_out=''
+ts_rc=0
 if [[ "$current" != "$node" ]]; then
- tailscale set --exit-node="$node" --exit-node-allow-lan-access=true
+ ts_out=$(tailscale set --exit-node="$node" --exit-node-allow-lan-access=true 2>&1) || ts_rc=$?
+ if [[ "$ts_rc" -ne 0 ]] || printf '%s' "$ts_out" | grep -Eqi 'exit-node.*(unavailable|not found|offline)|no matching peer|invalid exit node'; then
+  echo "Ошибка: exit-node ${node} недоступен (${ts_out:-rc=${ts_rc}}). Сбрасываю --exit-node для сохранения связи." >&2
+  tailscale set --exit-node= 2>/dev/null || true
+  exit 1
+ fi
 fi
 for i in {1..30}; do
  if ip -4 route show table 52 default 2>/dev/null | grep -Eq '^default dev tailscale0([[:space:]]|$)'; then
-  if ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1; then
-   actual=$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);print(next((p.get("HostName", "?") for p in (d.get("Peer") or {}).values() if p.get("ExitNode")),"не определён"))') || actual='не определён'
+  if ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1 || ping -c 1 -W 3 9.9.9.9 >/dev/null 2>&1; then
+   actual=$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);print(next((p.get("HostName", "?") for p in (d.get("Peer") or {}).values() if p.get("ExitNode")),"не определён"))' 2>/dev/null) || actual='не определён'
    echo "Настройка выхода применена: $node; peer=$actual."
    exit 0
   fi
  fi
  sleep 2
 done
-echo "Предупреждение: exit-node ${node} пока не отвечает по ICMP, но оставлен в приоритете (не сбрасывается)." >&2
-exit 0
+echo "Ошибка: exit-node ${node} недоступен (нет маршрута table 52 или ICMP до 1.1.1.1/8.8.8.8/9.9.9.9). Сбрасываю --exit-node для сохранения связи." >&2
+tailscale set --exit-node= 2>/dev/null || true
+exit 1
 TS42_RESTORE
  chmod 700 /usr/local/sbin/bobarev-tailscale-exit-restore || return 1
  cat > /etc/systemd/system/bobarev-tailscale-exit-restore.service <<'TS42_UNIT'
@@ -12361,8 +12381,7 @@ ts_smart_disconnect_exit_node() {
   echo "Переключение локального маршрутизатора (LAN) на прямой WAN..."
   ts43_router_set_exit wan || return 1
  fi
- systemctl disable --now bobarev-tailscale-exit-restore.service 2>/dev/null || true
- tailscale set --exit-node= 2>/dev/null || true
+ ts_clear_exit_node_state
  if [ -f /etc/default/bobarev-tailscale-state ] && grep -q 'SAVED_ADVERTISE_EXIT="true"' /etc/default/bobarev-tailscale-state 2>/dev/null; then
   rm -f /etc/default/bobarev-tailscale-state
   if prompt_yn "Вернуть этому серверу раздачу собственного интернета (Advertise Exit-Node), которая была активна до подключения к шлюзу?" "true"; then
@@ -12854,7 +12873,7 @@ mod_tailscale() {
                 ;;
             10)
                 if prompt_yn "Полностью сбросить все сетевые параметры к заводским значениям?" "false"; then
-                    systemctl disable --now bobarev-tailscale-exit-restore.service 2>/dev/null || true
+                    ts_clear_exit_node_state
                     remove_wan_exit_ipv6_nft "$(get_wan_if)" || true
                     tailscale up --reset 2>&1 | grep -v "accept-routes" || true
                     rm -f /etc/default/bobarev-netfilter /etc/default/bobarev-tailscale-state 2>/dev/null || true
@@ -16104,7 +16123,7 @@ l2_ru_killswitch_apply() {
 #!/bin/bash
 set -euo pipefail
 
-UA="BobarevShell/3.22.88"
+UA="BobarevShell/3.22.89"
 OUT_NFT="/etc/bobarev-l2/ru-killswitch.nft"
 TMP_DIR=$(mktemp -d /run/bobarev-ru-ks.XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -16421,7 +16440,7 @@ PY_SUBNET
 set -euo pipefail
 
 MODE="${1:-update}"
-UA="BobarevShell/3.22.88"
+UA="BobarevShell/3.22.89"
 BR_IF="__BR_IF__"
 LAN_IF="__LAN_IF__"
 WAN_IF="__WAN_IF__"
@@ -16801,8 +16820,8 @@ l2_vxlan_prepare_clean_slate() {
         ' || true)
         if [[ -n "$active_exit" ]]; then
             echo -e "${C_YELLOW}Обнаружен активный/зависший Tailscale Exit Node (${active_exit}) — отключаю, чтобы не зациклить L2-транспорт...${C_RESET}"
-            tailscale set --exit-node= >/dev/null 2>&1 || true
         fi
+        ts_clear_exit_node_state
     fi
     systemctl stop bobarev-l2-watchdog.timer bobarev-l2-ru-watchdog.timer 2>/dev/null || true
     systemctl stop bobarev-l2-vps.service bobarev-l2-dns.service bobarev-l2-bridge.service bobarev-l2-ru.service 2>/dev/null || true
@@ -17882,9 +17901,11 @@ l2_vxlan_setup_ru_relay() {
         [[ "$MODULE_CANCELED" == true || -z "$ws_remote_host" ]] && return 0
         prompt_default "TCP-порт wstunnel на Зарубежном VPS (443 или 8443):" "443" ws_port
         [[ "$MODULE_CANCELED" == true ]] && return 0
-        if command -v tailscale >/dev/null 2>&1 && tailscale status 2>/dev/null | grep -q "exit node"; then
-            echo -e "${C_YELLOW}Отключаю мешающий Tailscale Exit Node перед проверкой связи...${C_RESET}"
-            tailscale set --exit-node= >/dev/null 2>&1 || true
+        if command -v tailscale >/dev/null 2>&1; then
+            if tailscale status 2>/dev/null | grep -q "exit node"; then
+                echo -e "${C_YELLOW}Отключаю мешающий Tailscale Exit Node перед проверкой связи...${C_RESET}"
+            fi
+            ts_clear_exit_node_state
         fi
         if timeout 3 bash -c "</dev/tcp/${ws_remote_host}/${ws_port}" 2>/dev/null; then
             echo -e "${C_GREEN}✔ TCP ${ws_remote_host}:${ws_port} доступен!${C_RESET}"
@@ -18776,9 +18797,11 @@ l2_vxlan_setup_sbc() {
         [[ "$MODULE_CANCELED" == true || -z "$ws_remote_host" ]] && return 0
         prompt_default "TCP-порт wstunnel на Зарубежном VPS (443 или 8443):" "443" ws_port
         [[ "$MODULE_CANCELED" == true ]] && return 0
-        if command -v tailscale >/dev/null 2>&1 && tailscale status 2>/dev/null | grep -q "exit node"; then
-            echo -e "${C_YELLOW}Отключаю мешающий Tailscale Exit Node перед проверкой связи...${C_RESET}"
-            tailscale set --exit-node= >/dev/null 2>&1 || true
+        if command -v tailscale >/dev/null 2>&1; then
+            if tailscale status 2>/dev/null | grep -q "exit node"; then
+                echo -e "${C_YELLOW}Отключаю мешающий Tailscale Exit Node перед проверкой связи...${C_RESET}"
+            fi
+            ts_clear_exit_node_state
         fi
         if timeout 3 bash -c "</dev/tcp/${ws_remote_host}/${ws_port}" 2>/dev/null; then
             echo -e "${C_GREEN}✔ TCP ${ws_remote_host}:${ws_port} доступен!${C_RESET}"
@@ -20469,7 +20492,7 @@ mod_network_reset() {
     fi
     echo 'LAN-маршрутизатор, DHCP и его NAT/MASQUERADE отключены.' ;;
    TS_EXIT)
-    tailscale set --exit-node="" || true
+    ts_clear_exit_node_state
     echo 'Tailscale exit node отключён.' ;;
    TS_ADV)
     tailscale set --advertise-exit-node=false || true
@@ -22277,7 +22300,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.88"}
+        headers={"User-Agent": "BobarevShell/3.22.89"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

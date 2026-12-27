@@ -1,11 +1,11 @@
 #!/bin/bash
-# Bobarev Shell v3.22.93 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Bobarev Shell v3.22.94 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
 # Добавляет автосоздание симлинков geoip.dat/geosite.dat в /usr/local/bin/ и передачу XRAY_LOCATION_ASSET при xray run -test.
 # Реализует универсальный поиск и перезапуск активного systemd-юнита Xray (bobarev-xray.service, xray.service или по PID).
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.93"
+SCRIPT_VERSION="3.22.94"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -1933,7 +1933,8 @@ PostUp = ip route replace 100.64.0.0/10 dev tailscale0 table main 2>/dev/null ||
 # main):
 # А) Пакеты самого WireGuard (FwMark 51820) — защита от зацикливания туннеля!
 PostUp = ip rule del fwmark 51820 lookup main priority 95 2>/dev/null || true
-PostUp = ip rule add fwmark 51820 lookup main priority 95
+PostUp = ip rule del fwmark 51820/0xffff lookup main priority 95 2>/dev/null || true
+PostUp = ip rule add fwmark 51820/0xffff lookup main priority 95
 
 # Б) Подсеть Tailscale (100.64.0.0/10) — трафик между узлами идет напрямую
 # через таблицу 52 (Tailscale) и main
@@ -1990,6 +1991,7 @@ PostDown = ip rule del fwmark 0x80000/0xff0000 lookup main priority 97 2>/dev/nu
 PostDown = ip rule del sport 41641 lookup main priority 97 2>/dev/null || true
 PostDown = ip rule del to 100.64.0.0/10 lookup 52 priority 96 2>/dev/null || true
 PostDown = ip rule del to 100.64.0.0/10 lookup main priority 96 2>/dev/null || true
+PostDown = ip rule del fwmark 51820/0xffff lookup main priority 95 2>/dev/null || true
 PostDown = ip rule del fwmark 51820 lookup main priority 95 2>/dev/null || true
 PostDown = ip rule del fwmark 0x80000000/0x80000000 lookup main priority 94 2>/dev/null || true
 PostDown = iptables -t mangle -D OUTPUT -m connmark --mark 0x80000000/0x80000000 -j CONNMARK --restore-mark --nfmask 0x80000000 --ctmask 0x80000000 2>/dev/null || true
@@ -2094,6 +2096,7 @@ disable_hybrid_wg_routing() {
     while ip rule del priority 30000 2>/dev/null; do :; done
     while ip rule del priority 1000 2>/dev/null; do :; done
     while ip rule del fwmark 0x80000000/0x80000000 lookup main priority 94 2>/dev/null; do :; done
+    while ip rule del fwmark 51820/0xffff lookup main priority 95 2>/dev/null; do :; done
     while ip rule del fwmark 51820 lookup main priority 95 2>/dev/null; do :; done
     while ip rule del to 100.64.0.0/10 lookup 52 priority 96 2>/dev/null; do :; done
     while ip rule del to 100.64.0.0/10 lookup main priority 96 2>/dev/null; do :; done
@@ -3824,6 +3827,7 @@ WAN_IP4="${wan_ip4}"
 ROUTE_LAN="${route_lan}"
 LAN_IFS="${lan_ifs}"
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null 2>&1 || true
 sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
 USQUE_V4="\${USQUE_IPV4:-}"
 USQUE_V6="\${USQUE_IPV6:-}"
@@ -3871,7 +3875,12 @@ ip -4 rule add fwmark 0x208/0x208 lookup 208 priority 112
 ip -4 rule del priority 108 2>/dev/null || true
 ip -4 rule del priority 113 2>/dev/null || true
 if [ "\${ROUTE_LAN}" = "true" ] && [ -n "\${LAN_IFS}" ]; then
-    for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 100.64.0.0/10; do
+    # 100.64.0.0/10 (Tailscale CGNAT) намеренно не добавляется в pref 108: обслуживается через pref 95 lookup 52
+    if ip link show tailscale0 >/dev/null 2>&1; then
+        while ip -4 rule del to 100.64.0.0/10 lookup 52 priority 95 2>/dev/null; do :; done
+        ip -4 rule add to 100.64.0.0/10 lookup 52 priority 95 2>/dev/null || true
+    fi
+    for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do
         ip -4 rule add to "\$net" lookup main priority 108 2>/dev/null || true
     done
     for lif in \${LAN_IFS}; do
@@ -8299,8 +8308,8 @@ change_cascade_hysteria_exit_server_interactive() {
 
     ensure_hysteria_installed || return 1
 
-    while ip rule del priority 101 2>/dev/null; do :; done
-    while ip -6 rule del priority 101 2>/dev/null; do :; done
+    [ -n "$s2_ipv4" ] && while ip rule del to "${s2_ipv4}" lookup main priority 101 2>/dev/null; do :; done
+    [ -n "$s2_ipv6" ] && while ip -6 rule del to "${s2_ipv6}" lookup main priority 101 2>/dev/null; do :; done
     [ -n "$s2_ipv4" ] && ip rule add to "${s2_ipv4}" lookup main priority 101 2>/dev/null || true
     [ -n "$s2_ipv6" ] && ip -6 rule add to "${s2_ipv6}" lookup main priority 101 2>/dev/null || true
 
@@ -8457,8 +8466,8 @@ toggle_cascade_hysteria_transport_menu() {
         fi
     fi
 
-    while ip rule del priority 101 2>/dev/null; do :; done
-    while ip -6 rule del priority 101 2>/dev/null; do :; done
+    [ -n "$s2_v4" ] && while ip rule del to "$s2_v4" lookup main priority 101 2>/dev/null; do :; done
+    [ -n "$s2_v6" ] && while ip -6 rule del to "$s2_v6" lookup main priority 101 2>/dev/null; do :; done
     [ -n "$s2_v4" ] && ip rule add to "$s2_v4" lookup main priority 101 2>/dev/null || true
     [ -n "$s2_v6" ] && ip -6 rule add to "$s2_v6" lookup main priority 101 2>/dev/null || true
 
@@ -9425,10 +9434,10 @@ setup_cascade_xray_server1_ru() {
     fi
 
     echo -e "${C_BLUE} Запуск каскадного моста VLESS-XHTTP (Finalmask -> ${s2_ip}:${s2_port}, Path: ${s2_path}) без остановки Tailscale...${C_RESET}"
-    while ip rule del priority 101 2>/dev/null; do :; done
-    while ip -6 rule del priority 101 2>/dev/null; do :; done
-    [ -n "$s2_ipv4" ] && ip rule add to "$s2_ipv4" lookup main priority 101 2>/dev/null || true
-    [ -n "$s2_ipv6" ] && ip -6 rule add to "$s2_ipv6" lookup main priority 101 2>/dev/null || true
+    [ -n "$s2_ipv4" ] && while ip rule del to "$s2_ipv4" lookup main priority 102 2>/dev/null; do :; done
+    [ -n "$s2_ipv6" ] && while ip -6 rule del to "$s2_ipv6" lookup main priority 102 2>/dev/null; do :; done
+    [ -n "$s2_ipv4" ] && ip rule add to "$s2_ipv4" lookup main priority 102 2>/dev/null || true
+    [ -n "$s2_ipv6" ] && ip -6 rule add to "$s2_ipv6" lookup main priority 102 2>/dev/null || true
 
     load_global_vless_credentials || true
     local s1_uuid="$GEN_X_UUID"
@@ -9598,10 +9607,10 @@ change_cascade_xray_exit_server_interactive() {
         return 1
     fi
 
-    while ip rule del priority 101 2>/dev/null; do :; done
-    while ip -6 rule del priority 101 2>/dev/null; do :; done
-    [ -n "$s2_ipv4" ] && ip rule add to "${s2_ipv4}" lookup main priority 101 2>/dev/null || true
-    [ -n "$s2_ipv6" ] && ip -6 rule add to "${s2_ipv6}" lookup main priority 101 2>/dev/null || true
+    [ -n "$s2_ipv4" ] && while ip rule del to "${s2_ipv4}" lookup main priority 102 2>/dev/null; do :; done
+    [ -n "$s2_ipv6" ] && while ip -6 rule del to "${s2_ipv6}" lookup main priority 102 2>/dev/null; do :; done
+    [ -n "$s2_ipv4" ] && ip rule add to "${s2_ipv4}" lookup main priority 102 2>/dev/null || true
+    [ -n "$s2_ipv6" ] && ip -6 rule add to "${s2_ipv6}" lookup main priority 102 2>/dev/null || true
 
     local cur_x_trans="${CASCADE_TRANSPORT_MODE:-dualstack}"
     [[ -n "$s2_ipv6" && -z "$s2_ipv4" ]] && cur_x_trans="ipv6_only"
@@ -9733,10 +9742,10 @@ toggle_cascade_xray_transport_menu() {
         fi
     fi
 
-    while ip rule del priority 101 2>/dev/null; do :; done
-    while ip -6 rule del priority 101 2>/dev/null; do :; done
-    [ -n "$s2_v4" ] && ip rule add to "$s2_v4" lookup main priority 101 2>/dev/null || true
-    [ -n "$s2_v6" ] && ip -6 rule add to "$s2_v6" lookup main priority 101 2>/dev/null || true
+    [ -n "$s2_v4" ] && while ip rule del to "$s2_v4" lookup main priority 102 2>/dev/null; do :; done
+    [ -n "$s2_v6" ] && while ip -6 rule del to "$s2_v6" lookup main priority 102 2>/dev/null; do :; done
+    [ -n "$s2_v4" ] && ip rule add to "$s2_v4" lookup main priority 102 2>/dev/null || true
+    [ -n "$s2_v6" ] && ip -6 rule add to "$s2_v6" lookup main priority 102 2>/dev/null || true
 
     local primary_ip="${s2_v4:-$s2_v6}"
     [ "$new_mode" = "ipv6_only" ] && primary_ip="$s2_v6"
@@ -14906,6 +14915,7 @@ net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
+net.ipv4.conf.all.src_valid_mark = 1
 net.ipv4.tcp_mtu_probing = 1
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
@@ -15610,7 +15620,9 @@ EOF_AWG_L2
         ip -4 rule del from "$sbc_xray_ip" lookup 177 priority 177 2>/dev/null || true
         ip -4 rule add from "$sbc_xray_ip" lookup 177 priority 177
     else
-        ip -4 rule del priority 177 2>/dev/null || true
+        if [[ -n "${L2_SBC_XRAY_IP:-}" ]]; then
+            while ip -4 rule del from "${L2_SBC_XRAY_IP}" lookup 177 priority 177 2>/dev/null; do :; done
+        fi
         ip -4 route flush table 177 2>/dev/null || true
         if [[ -n "${L2_SBC_XRAY_IP:-}" ]]; then
             ip addr del "${L2_SBC_XRAY_IP}/24" dev br0 2>/dev/null || true
@@ -15619,7 +15631,9 @@ EOF_AWG_L2
 }
 
 stop_l2() {
-    ip -4 rule del priority 177 2>/dev/null || true
+    if [[ -n "${L2_SBC_XRAY_IP:-}" ]]; then
+        while ip -4 rule del from "${L2_SBC_XRAY_IP}" lookup 177 priority 177 2>/dev/null; do :; done
+    fi
     ip -4 route flush table 177 2>/dev/null || true
     ip link del br0 2>/dev/null || true
     ip link del vxlan0 2>/dev/null || true
@@ -16130,7 +16144,7 @@ l2_ru_killswitch_apply() {
 #!/bin/bash
 set -euo pipefail
 
-UA="BobarevShell/3.22.93"
+UA="BobarevShell/3.22.94"
 OUT_NFT="/etc/bobarev-l2/ru-killswitch.nft"
 TMP_DIR=$(mktemp -d /run/bobarev-ru-ks.XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -16447,7 +16461,7 @@ PY_SUBNET
 set -euo pipefail
 
 MODE="${1:-update}"
-UA="BobarevShell/3.22.93"
+UA="BobarevShell/3.22.94"
 BR_IF="__BR_IF__"
 LAN_IF="__LAN_IF__"
 WAN_IF="__WAN_IF__"
@@ -19356,7 +19370,9 @@ if not matched_dns_rule:
 p.write_text(json.dumps(c, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 PY_XR_ON
     else
-        ip -4 rule del priority 177 2>/dev/null || true
+        if [[ -n "${cur_ip:-}" ]]; then
+            while ip -4 rule del from "${cur_ip}" lookup 177 priority 177 2>/dev/null; do :; done
+        fi
         ip -4 route flush table 177 2>/dev/null || true
         ip addr del "${cur_ip}/24" dev br0 2>/dev/null || true
         python3 - "$xray_cfg" <<'PY_XR_OFF'
@@ -22319,7 +22335,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.93"}
+        headers={"User-Agent": "BobarevShell/3.22.94"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%
@@ -23709,12 +23725,12 @@ setup_transparent_relay_ru_entry() {
         echo -e "${C_YELLOW} ⚠ Не удалось подключиться к ${target_addr}:${target_port} — продолжаем настройку (проверьте UFW на зарубежном сервере).${C_RESET}"
     fi
 
-    while ip rule del priority 101 2>/dev/null; do :; done
-    while ip -6 rule del priority 101 2>/dev/null; do :; done
     if echo "$target_addr" | grep -q ":"; then
-        ip -6 rule add to "$target_addr" lookup main priority 101 2>/dev/null || true
+        while ip -6 rule del to "$target_addr" lookup main priority 103 2>/dev/null; do :; done
+        ip -6 rule add to "$target_addr" lookup main priority 103 2>/dev/null || true
     else
-        ip rule add to "$target_addr" lookup main priority 101 2>/dev/null || true
+        while ip rule del to "$target_addr" lookup main priority 103 2>/dev/null; do :; done
+        ip rule add to "$target_addr" lookup main priority 103 2>/dev/null || true
     fi
 
     render_xray_transparent_relay_config "$local_port" "$target_addr" "$target_port" "tcp,udp"

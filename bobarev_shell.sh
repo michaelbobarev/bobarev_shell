@@ -1,11 +1,11 @@
 #!/bin/bash
-# Bobarev Shell v3.22.94 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Добавляет автосоздание симлинков geoip.dat/geosite.dat в /usr/local/bin/ и передачу XRAY_LOCATION_ASSET при xray run -test.
-# Реализует универсальный поиск и перезапуск активного systemd-юнита Xray (bobarev-xray.service, xray.service или по PID).
+# Bobarev Shell v3.22.96 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Экспорт Stash / Clash YAML для профилей VLESS-XHTTP выводит сниппет узла и полный конфиг напрямую в терминал (stdout) без сохранения файлов на диск, с автоконвертацией не-UUID в RFC 4122 UUIDv5 (nil namespace) и флагом support-x25519mlkem768.
+# Сохранены ортогональные приоритеты PBR (pref 90–30000, fwmark 51820/0xffff, адресная очистка правил) и единый порядок всех меню.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.94"
+SCRIPT_VERSION="3.22.96"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -1409,6 +1409,170 @@ get_wan_global_ipv6() {
     ip -6 -o addr show dev "${wan_dev:-eth0}" scope global 2>/dev/null         | awk '{print $4}' | cut -d/ -f1         | grep -viE '^(fe80:|fc|fd)' | head -n 1 || true
 }
 
+export_vless_stash_yaml() {
+    # Args: node_name server_addr port raw_id sec_mode sni pub_key short_id path [mode] [fp] [enc_client] [wan_ipv4]
+    local node_name="${1:-VLESS-XHTTP}"
+    local server_addr="${2:-}"
+    local port="${3:-443}"
+    local raw_id="${4:-}"
+    local sec_mode="${5:-reality}"
+    local sni="${6:-}"
+    local pub_key="${7:-}"
+    local short_id="${8:-}"
+    local path="${9:-/xhttp-stream}"
+    local xhttp_mode="${10:-stream-one}"
+    local fp="${11:-firefox}"
+    local enc_client="${12:-none}"
+    local wan_ipv4="${13:-}"
+
+    [[ -n "$server_addr" && -n "$raw_id" ]] || return 1
+    [[ "$path" != /* ]] && path="/${path}"
+
+    # Prefer `xray uuid -i` for non-UUID mapping when available; Python fallback uses nil-namespace UUIDv5
+    local mapped_uuid=""
+    if command -v xray >/dev/null 2>&1; then
+        local _is_uuid=0
+        python3 -c 'import sys,uuid; u=uuid.UUID(sys.argv[1]); sys.exit(0 if str(u)==sys.argv[1].lower() else 1)' "$raw_id" 2>/dev/null && _is_uuid=1
+        if [ "$_is_uuid" -eq 0 ]; then
+            mapped_uuid=$(xray uuid -i "$raw_id" 2>/dev/null | tr -d '[:space:]' || true)
+        else
+            mapped_uuid="$raw_id"
+        fi
+    fi
+
+    python3 - "$node_name" "$server_addr" "$port" "$raw_id" "$mapped_uuid" "$sec_mode" "$sni" "$pub_key" "$short_id" "$path" "$xhttp_mode" "$fp" "$enc_client" "$wan_ipv4" <<'PY_STASH_YAML'
+import ipaddress, sys, uuid
+
+(
+    node_name, server_addr, port_s, raw_id, mapped_uuid, sec_mode,
+    sni, pub_key, short_id, path, xhttp_mode, fp, enc_client, wan_ipv4
+) = sys.argv[1:15]
+
+def q(s):
+    return '"' + str(s).replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+def canonical_uuid(val, precomputed=""):
+    try:
+        u = uuid.UUID(val)
+        if str(u) == val.lower():
+            return str(u)
+    except Exception:
+        pass
+    if precomputed:
+        try:
+            u = uuid.UUID(precomputed)
+            return str(u)
+        except Exception:
+            pass
+    return str(uuid.uuid5(uuid.UUID(int=0), val))
+
+final_uuid = canonical_uuid(raw_id, mapped_uuid)
+try:
+    port = int(port_s)
+except Exception:
+    port = 443
+
+if not path.startswith("/"):
+    path = "/" + path
+host_hdr = sni or server_addr
+
+lines = [
+    f"  - name: {q(node_name)}",
+    "    type: vless",
+    f"    server: {q(server_addr)}",
+    f"    port: {port}",
+    f"    uuid: {q(final_uuid)}",
+    "    udp: true",
+    "    tls: true",
+    "    network: xhttp",
+]
+if enc_client and enc_client.lower() != "none":
+    lines.append(f"    encryption: {q(enc_client)}")
+if sni:
+    lines.append(f"    servername: {q(sni)}")
+if fp:
+    lines.append(f"    client-fingerprint: {q(fp)}")
+if sec_mode.lower() == "reality":
+    lines += [
+        "    reality-opts:",
+        f"      public-key: {q(pub_key)}",
+        f"      short-id: {q(short_id)}",
+        "      support-x25519mlkem768: true",
+    ]
+lines += [
+    "    xhttp-opts:",
+    f"      mode: {q(xhttp_mode)}",
+    f"      path: {q(path)}",
+    f"      host: {q(host_hdr)}",
+]
+node_snippet = "\n".join(lines) + "\n"
+
+def is_ipv4(val):
+    try:
+        return isinstance(ipaddress.ip_address(val), ipaddress.IPv4Address)
+    except Exception:
+        return False
+
+anti_loop = []
+if wan_ipv4 and is_ipv4(wan_ipv4):
+    anti_loop.append(f"  - IP-CIDR,{wan_ipv4}/32,DIRECT,no-resolve")
+elif is_ipv4(server_addr):
+    anti_loop.append(f"  - IP-CIDR,{server_addr}/32,DIRECT,no-resolve")
+if sni and not is_ipv4(sni):
+    anti_loop.append(f"  - DOMAIN,{sni},DIRECT")
+
+full_lines = [
+    "ipv6: false",
+    "",
+    "dns:",
+    "  enable: true",
+    "  ipv6: false",
+    "  enhanced-mode: fake-ip",
+    "  fake-ip-range: 198.18.0.1/16",
+    "  nameserver:",
+    "    - https://cloudflare-dns.com/dns-query",
+    "    - https://dns.google/dns-query",
+    "",
+    "proxies:",
+    node_snippet.rstrip("\n"),
+    "  # Optional Tailscale node (uncomment and fill credentials, then uncomment ts rules below):",
+    "  # - name: Tailscale",
+    "  #   type: tailscale",
+    "  #   auth-key: \"<TAILSCALE_AUTH_KEY>\"",
+    "  #   hostname: \"<DEVICE_HOSTNAME>\"",
+    "",
+    "proxy-groups:",
+    "  - name: PROXY",
+    "    type: select",
+    "    proxies:",
+    f"      - {q(node_name)}",
+    "",
+    "rules:",
+]
+full_lines.extend(anti_loop)
+full_lines += [
+    "  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+    "  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+    "  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+    "  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+    "  # Uncomment after enabling the optional Tailscale proxy above:",
+    "  # - DOMAIN-SUFFIX,ts.net,Tailscale",
+    "  # - IP-CIDR,100.64.0.0/10,Tailscale,no-resolve",
+    "  - MATCH,PROXY",
+    "",
+]
+full_cfg = "\n".join(full_lines)
+
+print(f"STASH_UUID={final_uuid}")
+print("===== BEGIN STASH PROXY NODE YAML =====")
+print(node_snippet, end="")
+print("===== END STASH PROXY NODE YAML =====")
+print("===== BEGIN STASH FULL CONFIG YAML =====")
+print(full_cfg, end="")
+print("===== END STASH FULL CONFIG YAML =====")
+PY_STASH_YAML
+}
+
 print_vless_shadowrocket_links() {
     load_global_vless_credentials || true
     if [ -f /etc/default/bobarev-cascade ]; then
@@ -1525,6 +1689,18 @@ print_vless_shadowrocket_links() {
         if [ -n "$xhttp_auto_v6" ]; then
             echo -e "\n ${C_CYAN}4) Резервная ссылка VLESS-XHTTP (IPv6, mode=stream-one, порт ${x_port}/tcp):${C_RESET}"
             echo -e " ${C_CYAN}${xhttp_auto_v6}${C_RESET}"
+        fi
+
+        echo -e "\n${C_CYAN} === ЭКСПОРТ STASH / CLASH YAML (VLESS-XHTTP, только вывод в терминал) ===${C_RESET}"
+        local stash_out=""
+        stash_out=$(export_vless_stash_yaml "${hname}-XHTTP" "$connect_addr" "$x_port" "$x_uuid" "$x_sec" "$x_sni" "$x_pub" "$x_sid" "$x_path" "stream-one" "firefox" "${XRAY_VLESS_ENC:-none}" "${pub_ip4:-}" 2>/dev/null) || stash_out=""
+        if [ -n "$stash_out" ]; then
+            local stash_uuid_val
+            stash_uuid_val=$(printf '%s\n' "$stash_out" | sed -n 's/^STASH_UUID=//p' | head -n 1)
+            echo -e "   • UUID (канонический): ${C_GREEN}${stash_uuid_val}${C_RESET}"
+            printf '%s\n' "$stash_out" | grep -vE '^STASH_UUID='
+        else
+            echo -e "   ${C_YELLOW}Не удалось сгенерировать YAML для Stash.${C_RESET}"
         fi
 
     fi
@@ -16144,7 +16320,7 @@ l2_ru_killswitch_apply() {
 #!/bin/bash
 set -euo pipefail
 
-UA="BobarevShell/3.22.94"
+UA="BobarevShell/3.22.96"
 OUT_NFT="/etc/bobarev-l2/ru-killswitch.nft"
 TMP_DIR=$(mktemp -d /run/bobarev-ru-ks.XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -16461,7 +16637,7 @@ PY_SUBNET
 set -euo pipefail
 
 MODE="${1:-update}"
-UA="BobarevShell/3.22.94"
+UA="BobarevShell/3.22.96"
 BR_IF="__BR_IF__"
 LAN_IF="__LAN_IF__"
 WAN_IF="__WAN_IF__"
@@ -22335,7 +22511,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.94"}
+        headers={"User-Agent": "BobarevShell/3.22.96"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

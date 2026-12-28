@@ -1,11 +1,11 @@
 #!/bin/bash
-# Bobarev Shell v3.22.96 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Экспорт Stash / Clash YAML для профилей VLESS-XHTTP выводит сниппет узла и полный конфиг напрямую в терминал (stdout) без сохранения файлов на диск, с автоконвертацией не-UUID в RFC 4122 UUIDv5 (nil namespace) и флагом support-x25519mlkem768.
-# Сохранены ортогональные приоритеты PBR (pref 90–30000, fwmark 51820/0xffff, адресная очистка правил) и единый порядок всех меню.
+# Bobarev Shell v3.22.97 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# В экспорте Stash / Clash YAML для VLESS-XHTTP режим xhttp-opts.mode берётся из конфига Xray с умолчанием auto, добавлены x-padding-bytes (строкой) и правила Meta CDN при сохранении вывода строго в stdout без записи файлов на диск.
+# Ссылки Shadowrocket, серверная генерация /etc/xray/config.json, приоритеты PBR (pref 90–30000, fwmark 51820/0xffff) и порядок всех меню оставлены без изменений.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.96"
+SCRIPT_VERSION="3.22.97"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -1410,7 +1410,7 @@ get_wan_global_ipv6() {
 }
 
 export_vless_stash_yaml() {
-    # Args: node_name server_addr port raw_id sec_mode sni pub_key short_id path [mode] [fp] [enc_client] [wan_ipv4]
+    # Args: node_name server_addr port raw_id sec_mode sni pub_key short_id path [mode] [fp] [enc_client] [wan_ipv4] [x_padding_bytes]
     local node_name="${1:-VLESS-XHTTP}"
     local server_addr="${2:-}"
     local port="${3:-443}"
@@ -1420,10 +1420,11 @@ export_vless_stash_yaml() {
     local pub_key="${7:-}"
     local short_id="${8:-}"
     local path="${9:-/xhttp-stream}"
-    local xhttp_mode="${10:-stream-one}"
+    local xhttp_mode="${10:-auto}"
     local fp="${11:-firefox}"
     local enc_client="${12:-none}"
     local wan_ipv4="${13:-}"
+    local x_padding_bytes="${14:-}"
 
     [[ -n "$server_addr" && -n "$raw_id" ]] || return 1
     [[ "$path" != /* ]] && path="/${path}"
@@ -1440,13 +1441,13 @@ export_vless_stash_yaml() {
         fi
     fi
 
-    python3 - "$node_name" "$server_addr" "$port" "$raw_id" "$mapped_uuid" "$sec_mode" "$sni" "$pub_key" "$short_id" "$path" "$xhttp_mode" "$fp" "$enc_client" "$wan_ipv4" <<'PY_STASH_YAML'
+    python3 - "$node_name" "$server_addr" "$port" "$raw_id" "$mapped_uuid" "$sec_mode" "$sni" "$pub_key" "$short_id" "$path" "$xhttp_mode" "$fp" "$enc_client" "$wan_ipv4" "$x_padding_bytes" <<'PY_STASH_YAML'
 import ipaddress, sys, uuid
 
 (
     node_name, server_addr, port_s, raw_id, mapped_uuid, sec_mode,
-    sni, pub_key, short_id, path, xhttp_mode, fp, enc_client, wan_ipv4
-) = sys.argv[1:15]
+    sni, pub_key, short_id, path, xhttp_mode, fp, enc_client, wan_ipv4, x_padding_bytes
+) = sys.argv[1:16]
 
 def q(s):
     return '"' + str(s).replace('\\', '\\\\').replace('"', '\\"') + '"'
@@ -1499,12 +1500,17 @@ if sec_mode.lower() == "reality":
         f"      short-id: {q(short_id)}",
         "      support-x25519mlkem768: true",
     ]
+effective_mode = (xhttp_mode or "").strip() or "auto"
 lines += [
     "    xhttp-opts:",
-    f"      mode: {q(xhttp_mode)}",
+    f"      mode: {q(effective_mode)}",
     f"      path: {q(path)}",
     f"      host: {q(host_hdr)}",
 ]
+pad_val = (x_padding_bytes or "").strip()
+if pad_val:
+    pad_sq = pad_val.replace("'", "''")
+    lines.append(f"      x-padding-bytes: '{pad_sq}'")
 node_snippet = "\n".join(lines) + "\n"
 
 def is_ipv4(val):
@@ -1558,6 +1564,12 @@ full_lines += [
     "  # Uncomment after enabling the optional Tailscale proxy above:",
     "  # - DOMAIN-SUFFIX,ts.net,Tailscale",
     "  # - IP-CIDR,100.64.0.0/10,Tailscale,no-resolve",
+    "  - DOMAIN-SUFFIX,fbcdn.net,PROXY",
+    "  - DOMAIN-SUFFIX,fbsbx.com,PROXY",
+    "  - DOMAIN-SUFFIX,facebook.net,PROXY",
+    "  - DOMAIN-SUFFIX,fb.com,PROXY",
+    "  - DOMAIN-SUFFIX,cdninstagram.com,PROXY",
+    "  - DOMAIN-SUFFIX,meta.com,PROXY",
     "  - MATCH,PROXY",
     "",
 ]
@@ -1692,8 +1704,43 @@ print_vless_shadowrocket_links() {
         fi
 
         echo -e "\n${C_CYAN} === ЭКСПОРТ STASH / CLASH YAML (VLESS-XHTTP, только вывод в терминал) ===${C_RESET}"
+        local stash_xhttp_mode="auto" stash_xpadding="${XRAY_XHTTP_PAD:-}"
+        if [ -r /etc/xray/config.json ]; then
+            local _stash_parsed=""
+            _stash_parsed=$(python3 - <<'PY_STASH_XHTTP_READ' 2>/dev/null || true
+import json
+try:
+    with open("/etc/xray/config.json", "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    mode = ""
+    pad = ""
+    for ib in cfg.get("inbounds", []):
+        ss = ib.get("streamSettings") or {}
+        if ss.get("network") == "xhttp":
+            xs = ss.get("xhttpSettings") or {}
+            m = str(xs.get("mode") or "").strip()
+            if m:
+                mode = m
+            ex = xs.get("extra") or {}
+            p = ex.get("xPaddingBytes")
+            if p is not None and str(p).strip() != "":
+                pad = str(p).strip()
+            break
+    print(f"{mode or 'auto'}\t{pad}")
+except Exception:
+    pass
+PY_STASH_XHTTP_READ
+)
+            if [ -n "$_stash_parsed" ]; then
+                stash_xhttp_mode="${_stash_parsed%%$'\t'*}"
+                if [[ "$_stash_parsed" == *$'\t'* ]]; then
+                    stash_xpadding="${_stash_parsed#*$'\t'}"
+                fi
+                [ -z "$stash_xhttp_mode" ] && stash_xhttp_mode="auto"
+            fi
+        fi
         local stash_out=""
-        stash_out=$(export_vless_stash_yaml "${hname}-XHTTP" "$connect_addr" "$x_port" "$x_uuid" "$x_sec" "$x_sni" "$x_pub" "$x_sid" "$x_path" "stream-one" "firefox" "${XRAY_VLESS_ENC:-none}" "${pub_ip4:-}" 2>/dev/null) || stash_out=""
+        stash_out=$(export_vless_stash_yaml "${hname}-XHTTP" "$connect_addr" "$x_port" "$x_uuid" "$x_sec" "$x_sni" "$x_pub" "$x_sid" "$x_path" "$stash_xhttp_mode" "firefox" "${XRAY_VLESS_ENC:-none}" "${pub_ip4:-}" "$stash_xpadding" 2>/dev/null) || stash_out=""
         if [ -n "$stash_out" ]; then
             local stash_uuid_val
             stash_uuid_val=$(printf '%s\n' "$stash_out" | sed -n 's/^STASH_UUID=//p' | head -n 1)
@@ -16320,7 +16367,7 @@ l2_ru_killswitch_apply() {
 #!/bin/bash
 set -euo pipefail
 
-UA="BobarevShell/3.22.96"
+UA="BobarevShell/3.22.97"
 OUT_NFT="/etc/bobarev-l2/ru-killswitch.nft"
 TMP_DIR=$(mktemp -d /run/bobarev-ru-ks.XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -16637,7 +16684,7 @@ PY_SUBNET
 set -euo pipefail
 
 MODE="${1:-update}"
-UA="BobarevShell/3.22.96"
+UA="BobarevShell/3.22.97"
 BR_IF="__BR_IF__"
 LAN_IF="__LAN_IF__"
 WAN_IF="__WAN_IF__"
@@ -22511,7 +22558,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.96"}
+        headers={"User-Agent": "BobarevShell/3.22.97"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

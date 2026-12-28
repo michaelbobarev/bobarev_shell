@@ -1,11 +1,11 @@
 #!/bin/bash
-# Bobarev Shell v3.22.97 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# В экспорте Stash / Clash YAML для VLESS-XHTTP режим xhttp-opts.mode берётся из конфига Xray с умолчанием auto, добавлены x-padding-bytes (строкой) и правила Meta CDN при сохранении вывода строго в stdout без записи файлов на диск.
-# Ссылки Shadowrocket, серверная генерация /etc/xray/config.json, приоритеты PBR (pref 90–30000, fwmark 51820/0xffff) и порядок всех меню оставлены без изменений.
+# Bobarev Shell v3.22.99 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Все 7 SOCKS-исходящих узлов (6 usque-raw и 1 direct) переведены с устаревшего массива settings.servers на плоский формат settings (address, port) для Xray-core v26.12.22 (совместим с v26.11.9).
+# Параметры XHTTP/xmux, ссылки Shadowrocket, вывод Stash YAML в stdout, хелпер apply_ts_mss_and_ip6_opt, защита GLOBAL_VLESS_ENV, циклы while IFS= read -r и порядок всех меню оставлены без изменений.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.97"
+SCRIPT_VERSION="3.22.99"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -378,10 +378,11 @@ apply_wan_exit_nat() {
     local pub_ip=$(echo "$iface_ip_info" | awk '{print $4}' | cut -d/ -f1 | head -n 1 || echo "")
     local is_mask_32=$(echo "$iface_ip_info" | grep -qw "/32" && echo "yes" || echo "no")
 
-    for r_if in $(ip -br link show 2>/dev/null | grep -v "DOWN" | awk '{print $1}' | sed 's/@.*//' | grep -vE "^(lo|${wan_dev}|docker.*|veth.*|br-.*)$" || true); do
+    while IFS= read -r r_if; do
+        [ -z "$r_if" ] && continue
         iptables -C FORWARD -i "$r_if" -o "$wan_dev" -j ACCEPT 2>/dev/null || iptables -A FORWARD -i "$r_if" -o "$wan_dev" -j ACCEPT 2>/dev/null || true
         iptables -C FORWARD -i "$wan_dev" -o "$r_if" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -A FORWARD -i "$wan_dev" -o "$r_if" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
-    done
+    done < <(ip -br link show 2>/dev/null | grep -v "DOWN" | awk '{print $1}' | sed 's/@.*//' | grep -vE "^(lo|${wan_dev}|docker.*|veth.*|br-.*)$" || true)
 
     iptables -t nat -D POSTROUTING -s 100.64.0.0/10 -o "$wan_dev" -j MASQUERADE 2>/dev/null || true
     iptables -t nat -D POSTROUTING -s 10.144.144.0/24 -o "$wan_dev" -j MASQUERADE 2>/dev/null || true
@@ -550,10 +551,11 @@ TS_EOF
         clean_tailscale_iptables_chains
 
         if [ -n "$wan_dev" ]; then
-            for r_if in $(ip -br link show 2>/dev/null | grep -v "DOWN" | awk '{print $1}' | sed 's/@.*//' | grep -vE "^(lo|${wan_dev}|docker.*|veth.*|br-.*)$" || true); do
+            while IFS= read -r r_if; do
+                [ -z "$r_if" ] && continue
                 silent_run ufw route allow in on "$r_if" out on "$wan_dev" comment "Route $r_if to $wan_dev"
                 silent_run ufw route allow in on "$wan_dev" out on "$r_if" comment "Route $wan_dev to $r_if"
-            done
+            done < <(ip -br link show 2>/dev/null | grep -v "DOWN" | awk '{print $1}' | sed 's/@.*//' | grep -vE "^(lo|${wan_dev}|docker.*|veth.*|br-.*)$" || true)
             apply_wan_exit_nat "$wan_dev" "true"
         fi
         flush_and_reload_nat
@@ -608,7 +610,7 @@ audit_and_clean_stale_tunnel_processes() {
         # Не трогаем nginx, если он обслуживает активный локальный Self-steal SNI (127.0.0.1:8443)
         if [ "$comm" = "nginx" ]; then
             local active_dest=""
-            [ -f "$GLOBAL_VLESS_ENV" ] && active_dest=$(awk -F'=' '/^XRAY_REALITY_DEST=/{gsub(/"/, "", $2); print $2; exit}' "$GLOBAL_VLESS_ENV" 2>/dev/null || true)
+            [ -f "${GLOBAL_VLESS_ENV:-/etc/xray/bobarev-vless-global.env}" ] && active_dest=$(awk -F'=' '/^XRAY_REALITY_DEST=/{gsub(/"/, "", $2); print $2; exit}' "${GLOBAL_VLESS_ENV:-/etc/xray/bobarev-vless-global.env}" 2>/dev/null || true)
             if [[ "$active_dest" == 127.0.0.1:* ]] || [ -s /etc/nginx/conf.d/xray-selfsteal.conf ]; then
                 continue
             fi
@@ -1914,6 +1916,53 @@ elif [ "${TS_TRANSPORT_MODE:-ipv4_only}" = "ipv6_only" ]; then
     done
 fi
 
+apply_ts_mss_and_ip6_opt() {
+    local with_nat="${1:-no_nat}"
+    iptables -t mangle -I PREROUTING 1 -i tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
+    iptables -t mangle -I FORWARD 1 -i tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
+    iptables -t mangle -I FORWARD 1 -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
+    iptables -t mangle -I POSTROUTING 1 -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
+    if command -v nft &>/dev/null; then
+        nft delete table ip6 bobarev_ip6_opt 2>/dev/null || true
+        {
+            cat << 'NFT_IP6_HEAD_EOF'
+table ip6 bobarev_ip6_opt {
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+        iifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set 1220
+    }
+    chain forward {
+        type filter hook forward priority mangle; policy accept;
+        iifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set 1220
+        oifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set 1220
+    }
+    chain postrouting {
+        type filter hook postrouting priority mangle; policy accept;
+        oifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set 1220
+    }
+NFT_IP6_HEAD_EOF
+            if [ "$with_nat" = "with_nat" ]; then
+                cat << 'NFT_IP6_NAT_EOF'
+    chain nat_post {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "tailscale0" masquerade
+    }
+NFT_IP6_NAT_EOF
+            fi
+            echo "}"
+        } | nft -f - 2>/dev/null || true
+    elif command -v ip6tables &>/dev/null; then
+        if [ "$with_nat" = "with_nat" ]; then
+            while ip6tables -t nat -D POSTROUTING -o tailscale0 -j MASQUERADE 2>/dev/null; do :; done
+            ip6tables -t nat -C POSTROUTING -o tailscale0 -j MASQUERADE 2>/dev/null || ip6tables -t nat -A POSTROUTING -o tailscale0 -j MASQUERADE 2>/dev/null || true
+        fi
+        ip6tables -t mangle -I PREROUTING 1 -i tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
+        ip6tables -t mangle -I FORWARD 1 -i tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
+        ip6tables -t mangle -I FORWARD 1 -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
+        ip6tables -t mangle -I POSTROUTING 1 -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
+    fi
+}
+
 if [ "${CASCADE_ROLE:-}" = "ru_entry" ]; then
     while ip rule del fwmark 0x80000/0xff0000 lookup main priority 97 2>/dev/null; do :; done
     ip rule add fwmark 0x80000/0xff0000 lookup main priority 97 2>/dev/null || true
@@ -1945,41 +1994,7 @@ if [ "${CASCADE_ROLE:-}" = "ru_entry" ]; then
     fi
     # Симметричный двусторонний TCPMSS 1220 (PREROUTING + FORWARD +
     # POSTROUTING для MTU 1280)
-    iptables -t mangle -I PREROUTING 1 -i tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-    iptables -t mangle -I FORWARD 1 -i tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-    iptables -t mangle -I FORWARD 1 -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-    iptables -t mangle -I POSTROUTING 1 -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-    if command -v nft &>/dev/null; then
-        nft delete table ip6 bobarev_ip6_opt 2>/dev/null || true
-        nft -f - 2>/dev/null << 'NFT_IP6_EOF' || true
-table ip6 bobarev_ip6_opt {
-    chain prerouting {
-        type filter hook prerouting priority mangle; policy accept;
-        iifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set 1220
-    }
-    chain forward {
-        type filter hook forward priority mangle; policy accept;
-        iifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set 1220
-        oifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set 1220
-    }
-    chain postrouting {
-        type filter hook postrouting priority mangle; policy accept;
-        oifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set 1220
-    }
-    chain nat_post {
-        type nat hook postrouting priority srcnat; policy accept;
-        oifname "tailscale0" masquerade
-    }
-}
-NFT_IP6_EOF
-    elif command -v ip6tables &>/dev/null; then
-        while ip6tables -t nat -D POSTROUTING -o tailscale0 -j MASQUERADE 2>/dev/null; do :; done
-        ip6tables -t nat -C POSTROUTING -o tailscale0 -j MASQUERADE 2>/dev/null || ip6tables -t nat -A POSTROUTING -o tailscale0 -j MASQUERADE 2>/dev/null || true
-        ip6tables -t mangle -I PREROUTING 1 -i tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-        ip6tables -t mangle -I FORWARD 1 -i tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-        ip6tables -t mangle -I FORWARD 1 -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-        ip6tables -t mangle -I POSTROUTING 1 -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-    fi
+    apply_ts_mss_and_ip6_opt with_nat
     # Удаляем возможные статические/зависшие маршруты proto boot в таблице 52
     # перед передачей управления tailscaled
     while ip route del default dev tailscale0 table 52 proto boot 2>/dev/null; do :; done
@@ -2023,35 +2038,7 @@ elif [ "${CASCADE_ROLE:-}" = "foreign_warp_exit" ]; then
             ip6tables -t nat -C POSTROUTING -o "$WAN_IF" -j MASQUERADE 2>/dev/null || ip6tables -t nat -A POSTROUTING -o "$WAN_IF" -j MASQUERADE 2>/dev/null || true
         fi
     fi
-    iptables -t mangle -I PREROUTING 1 -i tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-    iptables -t mangle -I FORWARD 1 -i tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-    iptables -t mangle -I FORWARD 1 -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-    iptables -t mangle -I POSTROUTING 1 -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-    if command -v nft &>/dev/null; then
-        nft delete table ip6 bobarev_ip6_opt 2>/dev/null || true
-        nft -f - 2>/dev/null << 'NFT_IP6_FOREIGN_EOF' || true
-table ip6 bobarev_ip6_opt {
-    chain prerouting {
-        type filter hook prerouting priority mangle; policy accept;
-        iifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set 1220
-    }
-    chain forward {
-        type filter hook forward priority mangle; policy accept;
-        iifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set 1220
-        oifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set 1220
-    }
-    chain postrouting {
-        type filter hook postrouting priority mangle; policy accept;
-        oifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set 1220
-    }
-}
-NFT_IP6_FOREIGN_EOF
-    elif command -v ip6tables &>/dev/null; then
-        ip6tables -t mangle -I PREROUTING 1 -i tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-        ip6tables -t mangle -I FORWARD 1 -i tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-        ip6tables -t mangle -I FORWARD 1 -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-        ip6tables -t mangle -I POSTROUTING 1 -o tailscale0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1220 2>/dev/null || true
-    fi
+    apply_ts_mss_and_ip6_opt no_nat
     while iptables -t nat -D PREROUTING -i tailscale0 -p tcp ! -d 100.64.0.0/10 -j REDIRECT --to-ports 10809 2>/dev/null; do :; done
     if [ "${FOREIGN_EXIT_MODE:-warp}" != "direct" ]; then
         iptables -t nat -I PREROUTING 1 -i tailscale0 -p tcp ! -d 100.64.0.0/10 -j REDIRECT --to-ports 10809 2>/dev/null || true
@@ -5387,7 +5374,8 @@ if exit_mode in ("warp", "masque"):
                 "tag": "usque-raw",
                 "protocol": "socks",
                 "settings": {
-                    "servers": [{"address": "127.0.0.1", "port": 1080}]
+                    "address": "127.0.0.1",
+                    "port": 1080
                 },
                 "streamSettings": {
                     "sockopt": {"tcpNoDelay": True}
@@ -5975,7 +5963,7 @@ render_xray_cloudflare_nginx_mtls_config() {
     {
       "tag": "usque-raw",
       "protocol": "socks",
-      "settings": { "servers": [{ "address": "127.0.0.1", "port": 1080 }] }
+      "settings": { "address": "127.0.0.1", "port": 1080 }
     },
     { "tag": "direct", "protocol": "freedom" },
     { "tag": "block", "protocol": "blackhole" }'
@@ -6584,7 +6572,7 @@ render_xray_universal_cdn_config() {
     {
       "tag": "usque-raw",
       "protocol": "socks",
-      "settings": { "servers": [{ "address": "127.0.0.1", "port": 1080 }] }
+      "settings": { "address": "127.0.0.1", "port": 1080 }
     },
     { "tag": "direct", "protocol": "freedom" },
     { "tag": "block", "protocol": "blackhole" }'
@@ -7826,7 +7814,7 @@ apply_foreign_exit_mode() {
     {
       "tag": "usque-raw",
       "protocol": "socks",
-      "settings": { "servers": [{ "address": "127.0.0.1", "port": 1080 }] },
+      "settings": { "address": "127.0.0.1", "port": 1080 },
       "streamSettings": { "sockopt": { "tcpNoDelay": true } }
     }
   ]
@@ -9028,12 +9016,8 @@ $(render_xhttp_extra_json "          ")
       "tag": "usque-raw",
       "protocol": "socks",
       "settings": {
-        "servers": [
-          {
-            "address": "127.0.0.1",
-            "port": 1080
-          }
-        ]
+        "address": "127.0.0.1",
+        "port": 1080
       },
       "streamSettings": {
         "sockopt": {
@@ -9078,12 +9062,8 @@ EOF
       "tag": "direct",
       "protocol": "socks",
       "settings": {
-        "servers": [
-          {
-            "address": "127.0.0.1",
-            "port": 1080
-          }
-        ]
+        "address": "127.0.0.1",
+        "port": 1080
       }
     }'
     elif [ "$exit_mode" = "tailscale_exit" ]; then
@@ -12868,10 +12848,11 @@ mod_tailscale() {
                                 if command -v ufw &>/dev/null; then
                                     silent_run ufw default allow routed
                                     silent_run sed -i 's/DEFAULT_FORWARD_POLICY="DROP"/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
-                                    for r_if in $(ip -br link show 2>/dev/null | grep -v "DOWN" | awk '{print $1}' | sed 's/@.*//' | grep -vE "^(lo|${wan_dev}|docker.*|veth.*|br-.*)$" || true); do
+                                    while IFS= read -r r_if; do
+                                        [ -z "$r_if" ] && continue
                                         silent_run ufw route allow in on "$r_if" out on "$wan_dev" comment "Route $r_if to $wan_dev"
                                         silent_run ufw route allow in on "$wan_dev" out on "$r_if" comment "Route $wan_dev to $r_if"
-                                    done
+                                    done < <(ip -br link show 2>/dev/null | grep -v "DOWN" | awk '{print $1}' | sed 's/@.*//' | grep -vE "^(lo|${wan_dev}|docker.*|veth.*|br-.*)$" || true)
                                 fi
                             fi
                             set_tailscale_netfilter_priority "$active_nf" "true"
@@ -16367,7 +16348,7 @@ l2_ru_killswitch_apply() {
 #!/bin/bash
 set -euo pipefail
 
-UA="BobarevShell/3.22.97"
+UA="BobarevShell/3.22.99"
 OUT_NFT="/etc/bobarev-l2/ru-killswitch.nft"
 TMP_DIR=$(mktemp -d /run/bobarev-ru-ks.XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -16684,7 +16665,7 @@ PY_SUBNET
 set -euo pipefail
 
 MODE="${1:-update}"
-UA="BobarevShell/3.22.97"
+UA="BobarevShell/3.22.99"
 BR_IF="__BR_IF__"
 LAN_IF="__LAN_IF__"
 WAN_IF="__WAN_IF__"
@@ -22558,7 +22539,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.97"}
+        headers={"User-Agent": "BobarevShell/3.22.99"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%
@@ -22670,7 +22651,8 @@ render_xray_ygg_exit_config() {
       "tag": "usque-raw",
       "protocol": "socks",
       "settings": {
-        "servers": [{ "address": "127.0.0.1", "port": 1080 }]
+        "address": "127.0.0.1",
+        "port": 1080
       }
     },
     {

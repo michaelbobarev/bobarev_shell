@@ -1,11 +1,11 @@
 #!/bin/bash
-# Bobarev Shell v3.22.99 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
-# Все 7 SOCKS-исходящих узлов (6 usque-raw и 1 direct) переведены с устаревшего массива settings.servers на плоский формат settings (address, port) для Xray-core v26.12.22 (совместим с v26.11.9).
-# Параметры XHTTP/xmux, ссылки Shadowrocket, вывод Stash YAML в stdout, хелпер apply_ts_mss_and_ip6_opt, защита GLOBAL_VLESS_ENV, циклы while IFS= read -r и порядок всех меню оставлены без изменений.
+# Bobarev Shell v3.23.0 — монолитный скрипт для развёртывания и обслуживания VPS, RU-relay и SBC-шлюзов.
+# Включён disablePathMTUDiscovery: true во всех 3 standalone-конфигах Hysteria 2 и добавлен опциональный клиентский пресет finalmask tlshello ~130 B (lengths 100-150, delays 10-20, maxSplit 3-6) без затрагивания серверных инбаундов.
+# Параметры XHTTP/xmux, ссылки Shadowrocket, вывод Stash YAML в stdout, плоские SOCKS-исходящие для Xray 26.12.22, apply_ts_mss_and_ip6_opt, защита GLOBAL_VLESS_ENV и порядок всех меню оставлены без изменений.
 
 set -euo pipefail
 
-SCRIPT_VERSION="3.22.99"
+SCRIPT_VERSION="3.23.0"
 
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[1;33m'
@@ -1411,6 +1411,20 @@ get_wan_global_ipv6() {
     ip -6 -o addr show dev "${wan_dev:-eth0}" scope global 2>/dev/null         | awk '{print $4}' | cut -d/ -f1         | grep -viE '^(fe80:|fc|fd)' | head -n 1 || true
 }
 
+get_client_finalmask_fragment_preset() {
+    # Client-only Xray-core finalmask fragment preset (do NOT apply to server inbounds).
+    # Args: [preset] -> "tlshello-130b" (default) | "legacy-40-60"
+    local preset="${1:-tlshello-130b}"
+    case "$preset" in
+        legacy-40-60|40-60)
+            printf '%s\n' '{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":"40-60","delay":"30-50"}}]}'
+            ;;
+        tlshello-130b|130b|*)
+            printf '%s\n' '{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","lengths":["100-150"],"delays":["10-20"],"maxSplit":"3-6"}}]}'
+            ;;
+    esac
+}
+
 export_vless_stash_yaml() {
     # Args: node_name server_addr port raw_id sec_mode sni pub_key short_id path [mode] [fp] [enc_client] [wan_ipv4] [x_padding_bytes]
     local node_name="${1:-VLESS-XHTTP}"
@@ -1751,6 +1765,16 @@ PY_STASH_XHTTP_READ
         else
             echo -e "   ${C_YELLOW}Не удалось сгенерировать YAML для Stash.${C_RESET}"
         fi
+
+        local fm130_json fm130_encoded
+        fm130_json=$(get_client_finalmask_fragment_preset "tlshello-130b")
+        fm130_encoded=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$fm130_json" 2>/dev/null || true)
+        echo -e "\n${C_CYAN} === ОПЦИОНАЛЬНЫЙ КЛИЕНТСКИЙ FINALMASK TLSHELLO (~130 B, ТОЛЬКО КЛИЕНТ XRAY 26.6.22+) ===${C_RESET}"
+        echo -e "   • JSON (outbound): ${C_GREEN}${fm130_json}${C_RESET}"
+        if [ -n "$fm130_encoded" ]; then
+            echo -e "   • Параметр URI:    ${C_GREEN}fm=${fm130_encoded}${C_RESET}"
+        fi
+        echo -e "   • Примечание:      только для исходящего клиента; базовый пресет 40-60 / 30-50 выше сохранён без изменений."
 
     fi
 
@@ -7935,7 +7959,7 @@ render_hysteria_server_config() {
         printf '  maxConnReceiveWindow: 67108864\n'
         printf '  maxIdleTimeout: 60s\n'
         printf '  maxIncomingStreams: 1024\n'
-        printf '  disablePathMTUDiscovery: false\n\n'
+        printf '  disablePathMTUDiscovery: true\n\n'
         if [ -n "$obfs_pass" ]; then
             printf 'obfs:\n'
             printf '  type: salamander\n'
@@ -8303,7 +8327,7 @@ setup_cascade_hysteria_server1_ru() {
         printf '  maxConnReceiveWindow: 67108864\n'
         printf '  maxIdleTimeout: 60s\n'
         printf '  keepAlivePeriod: 15s\n'
-        printf '  disablePathMTUDiscovery: false\n\n'
+        printf '  disablePathMTUDiscovery: true\n\n'
         printf 'socks5:\n'
         printf '  listen: "127.0.0.1:1080"\n'
     } > /etc/hysteria/client.yaml
@@ -8445,7 +8469,7 @@ write_hysteria_client_yaml() {
         printf '  maxConnReceiveWindow: 67108864\n'
         printf '  maxIdleTimeout: 60s\n'
         printf '  keepAlivePeriod: 15s\n'
-        printf '  disablePathMTUDiscovery: false\n\n'
+        printf '  disablePathMTUDiscovery: true\n\n'
         printf 'socks5:\n'
         printf '  listen: "127.0.0.1:1080"\n'
     } > /etc/hysteria/client.yaml
@@ -16348,7 +16372,7 @@ l2_ru_killswitch_apply() {
 #!/bin/bash
 set -euo pipefail
 
-UA="BobarevShell/3.22.99"
+UA="BobarevShell/3.23.0"
 OUT_NFT="/etc/bobarev-l2/ru-killswitch.nft"
 TMP_DIR=$(mktemp -d /run/bobarev-ru-ks.XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -16665,7 +16689,7 @@ PY_SUBNET
 set -euo pipefail
 
 MODE="${1:-update}"
-UA="BobarevShell/3.22.99"
+UA="BobarevShell/3.23.0"
 BR_IF="__BR_IF__"
 LAN_IF="__LAN_IF__"
 WAN_IF="__WAN_IF__"
@@ -22539,7 +22563,7 @@ candidates = []
 try:
     req = urllib.request.Request(
         "https://publicpeers.neilalexander.dev/",
-        headers={"User-Agent": "BobarevShell/3.22.99"}
+        headers={"User-Agent": "BobarevShell/3.23.0"}
     )
     html = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore")
     # Parse table rows: strip tags per row and match tls://... + online + 99%/100%

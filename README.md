@@ -67,4 +67,4 @@ bash <(curl -sSL https://raw.githubusercontent.com/michaelbobarev/bobarev_shell/
 
 ## Автор
 
-Michael Bobarev — [bobarev.com](https://www.google.com/search?q=https%3A%2F%2Fwww.bobarev.com)
+Michael Bobarev — [bobarev.com](https://www.bobarev.com)

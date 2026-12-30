@@ -4,7 +4,7 @@ Bash-скрипт для базовой настройки, защиты и се
 
 Работает с TCP BBR/FQ, Tailscale и собственным DERP, Xray-core (VLESS-XHTTP), Hysteria 2, WireGuard и Usque (MASQUE).
 
-Рекомендованная площадка: [VPS / VDS](https://www.google.com/search?q=https%3A%2F%2Fapt.bobarev.com)
+Рекомендованная площадка: [VPS / VDS](https://apt.bobarev.com)
 
 ## Запуск
 
